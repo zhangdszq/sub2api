@@ -648,12 +648,14 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 				logger.LegacyPrintf(logKey, "Create usage log sync fallback failed: %v", syncErr)
 			}
 		}
+		EmitAnyTokenTrace(usageLog)
 		return
 	}
 
 	if _, err := repo.Create(usageCtx, usageLog); err != nil {
 		logger.LegacyPrintf(logKey, "Create usage log failed: %v", err)
 	}
+	EmitAnyTokenTrace(usageLog)
 }
 
 // RecordUsage 记录使用量并扣费（或更新订阅用量）
@@ -1409,6 +1411,12 @@ func (s *GatewayService) buildRecordUsageLog(
 		usageLog.TotalCost = cost.TotalCost
 		usageLog.ActualCost = cost.ActualCost
 		usageLog.LongContextBillingApplied = cost.LongContextBillingApplied
+	}
+	usageLog.User = user
+	usageLog.APIKey = apiKey
+	usageLog.Account = account
+	if apiKey != nil {
+		usageLog.Group = apiKey.Group
 	}
 
 	return usageLog

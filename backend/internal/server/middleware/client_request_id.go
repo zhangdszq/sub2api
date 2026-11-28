@@ -12,6 +12,7 @@ import (
 )
 
 const clientRequestIDHeader = "X-Client-Request-ID"
+const anyTokenTraceIDHeader = "X-AnyToken-Trace-Id"
 
 // ClientRequestID ensures every request has a unique client_request_id in request.Context().
 //
@@ -30,6 +31,7 @@ func ClientRequestID() gin.HandlerFunc {
 				v = uuid.New().String()
 			}
 			c.Header(clientRequestIDHeader, v)
+			c.Header(anyTokenTraceIDHeader, v)
 			ctx := context.WithValue(c.Request.Context(), ctxkey.ClientRequestID, v)
 			c.Request = c.Request.WithContext(ctx)
 			c.Next()
@@ -38,6 +40,7 @@ func ClientRequestID() gin.HandlerFunc {
 
 		id := uuid.New().String()
 		c.Header(clientRequestIDHeader, id)
+		c.Header(anyTokenTraceIDHeader, id)
 		ctx := context.WithValue(c.Request.Context(), ctxkey.ClientRequestID, id)
 		requestLogger := logger.FromContext(ctx).With(zap.String("client_request_id", strings.TrimSpace(id)))
 		ctx = logger.IntoContext(ctx, requestLogger)
