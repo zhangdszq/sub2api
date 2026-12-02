@@ -52,7 +52,7 @@ const (
 	defaultMaxConnsPerHost = 240
 	// defaultIdleConnTimeout: 默认空闲连接超时时间（90秒）
 	// 超时后连接会被关闭，释放系统资源（建议小于上游 LB 超时）
-	defaultIdleConnTimeout = 90 * time.Second
+	defaultIdleConnTimeout = 180 * time.Second
 	// defaultResponseHeaderTimeout: 默认等待响应头超时时间（5分钟）
 	// LLM 请求可能排队较久，需要较长超时
 	defaultResponseHeaderTimeout = 300 * time.Second
@@ -1403,11 +1403,14 @@ func buildUpstreamTransport(settings poolSettings, proxyURL *url.URL, protocolMo
 		IdleConnTimeout:       settings.idleConnTimeout,
 		ResponseHeaderTimeout: settings.responseHeaderTimeout,
 	}
+	if err := proxyutil.ConfigureTransportProxy(transport, proxyURL); err != nil {
+		return nil, err
+	}
 	switch protocolMode {
-	case upstreamProtocolModeLongStreamH2, upstreamProtocolModeOpenAIH2:
+	case upstreamProtocolModeDefault, upstreamProtocolModeLongStreamH2, upstreamProtocolModeOpenAIH2:
 		transport.ForceAttemptHTTP2 = true
-		// 显式配置 http2 并启用 PING 健康探测，剔除代理/NAT 静默掐断的死连接，
-		// 避免请求挂在死连接上直到 TCP 重传超时（分钟级）。
+		// 显式配置 http2 并启用 PING 健康探测，实现同代理多路复用并剔除代理/NAT 静默掐断的死连接，
+		// 避免高并发反复冷建连或请求挂在死连接上直到 TCP 重传超时。
 		if _, err := enableHTTP2KeepAlive(transport, protocolMode); err != nil {
 			return nil, err
 		}
@@ -1418,9 +1421,6 @@ func buildUpstreamTransport(settings poolSettings, proxyURL *url.URL, protocolMo
 		// 显式禁用 HTTP/2，确保代理不兼容场景回退到 HTTP/1.1。
 		transport.ForceAttemptHTTP2 = false
 		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-	}
-	if err := proxyutil.ConfigureTransportProxy(transport, proxyURL); err != nil {
-		return nil, err
 	}
 	return transport, nil
 }
@@ -1440,6 +1440,10 @@ func enableHTTP2KeepAlive(transport *http.Transport, protocolMode string) (*http
 		if protocolMode == upstreamProtocolModeOpenAIH2 {
 			h2.ReadIdleTimeout = openAIHTTP2ReadIdleTimeout
 			h2.PingTimeout = openAIHTTP2PingTimeout
+		} else if protocolMode == upstreamProtocolModeDefault {
+			// Anthropic 默认通道：20s 空闲触发协议层 HTTP/2 PING 保活，10s 无响应即剔除死连接
+			h2.ReadIdleTimeout = 20 * time.Second
+			h2.PingTimeout = 10 * time.Second
 		}
 	}
 	return h2, nil

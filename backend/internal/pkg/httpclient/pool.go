@@ -23,6 +23,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/http2"
+
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
@@ -31,9 +33,9 @@ import (
 
 // Transport 连接池默认配置
 const (
-	defaultMaxIdleConns        = 100              // 最大空闲连接数
-	defaultMaxIdleConnsPerHost = 10               // 每个主机最大空闲连接数
-	defaultIdleConnTimeout     = 90 * time.Second // 空闲连接超时时间（建议小于上游 LB 超时）
+	defaultMaxIdleConns        = 200              // 最大空闲连接数
+	defaultMaxIdleConnsPerHost = 32               // 每个主机最大空闲连接数
+	defaultIdleConnTimeout     = 180 * time.Second // 空闲连接超时时间（建议小于上游 LB 超时）
 	defaultDialTimeout         = 5 * time.Second  // TCP 连接超时（含代理握手），代理不通时快速失败
 	defaultTLSHandshakeTimeout = 5 * time.Second  // TLS 握手超时
 	validatedHostTTL           = 30 * time.Second // DNS Rebinding 校验缓存 TTL
@@ -113,8 +115,10 @@ func buildTransport(opts Options) (*http.Transport, error) {
 
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout: defaultDialTimeout,
+			Timeout:   defaultDialTimeout,
+			KeepAlive: 30 * time.Second,
 		}).DialContext,
+		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
 		MaxIdleConns:          maxIdleConns,
 		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
@@ -138,6 +142,10 @@ func buildTransport(opts Options) (*http.Transport, error) {
 
 	if err := proxyutil.ConfigureTransportProxy(transport, parsed); err != nil {
 		return nil, err
+	}
+	if h2, err := http2.ConfigureTransports(transport); err == nil && h2 != nil {
+		h2.ReadIdleTimeout = 25 * time.Second
+		h2.PingTimeout = 10 * time.Second
 	}
 
 	return transport, nil

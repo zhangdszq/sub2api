@@ -361,6 +361,29 @@ func (s *GatewayService) readUpstreamErrorBody(resp *http.Response) ([]byte, err
 	return io.ReadAll(io.LimitReader(resp.Body, limit))
 }
 
+func extractUpstreamRequestID(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(h.Get("request-id")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(h.Get("x-request-id"))
+}
+
+func writeUpstreamRequestIDHeaders(c *gin.Context, h http.Header) {
+	if c == nil || h == nil {
+		return
+	}
+	upstreamID := extractUpstreamRequestID(h)
+	if upstreamID == "" {
+		return
+	}
+	c.Header("request-id", upstreamID)
+	c.Header("X-Upstream-Request-Id", upstreamID)
+	c.Header("x-request-id", upstreamID)
+}
+
 func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, requestedModel ...string) (*ForwardResult, error) {
 	// Upstream returned a non-success HTTP status; count Ollama Cloud / OpenCode Go activity.
 	scheduleOllamaCloudUsageActivity(s.deferredService, account)
@@ -375,7 +398,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 
 	// 调试日志：打印上游错误响应
 	logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (non-retryable): Account=%d(%s) Status=%d RequestID=%s Body=%s",
-		account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(body), 1000))
+		account.ID, account.Name, resp.StatusCode, extractUpstreamRequestID(resp.Header), truncateString(string(body), 1000))
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
@@ -386,7 +409,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		if line := claudeMimicDebugLineFromContext(c); strings.TrimSpace(line) != "" {
 			logger.LegacyPrintf("service.gateway", "[ClaudeMimicDebugOnError] status=%d request_id=%s %s",
 				resp.StatusCode,
-				resp.Header.Get("x-request-id"),
+				extractUpstreamRequestID(resp.Header),
 				line,
 			)
 		}
@@ -408,7 +431,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		Platform:           account.Platform,
 		AccountID:          account.ID,
 		UpstreamStatusCode: resp.StatusCode,
-		UpstreamRequestID:  resp.Header.Get("x-request-id"),
+		UpstreamRequestID:  extractUpstreamRequestID(resp.Header),
 		Kind:               "http_error",
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
@@ -523,7 +546,8 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		errMsg = "Upstream request failed"
 	}
 
-	// 返回自定义错误响应
+	// 返回自定义错误响应（透传上游 request-id 便于溯源）
+	writeUpstreamRequestIDHeaders(c, resp.Header)
 	writeGatewayErrorResponse(c, statusCode, errType, errMsg)
 
 	if upstreamMsg == "" {
@@ -580,7 +604,7 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 		if line := claudeMimicDebugLineFromContext(c); strings.TrimSpace(line) != "" {
 			logger.LegacyPrintf("service.gateway", "[ClaudeMimicDebugOnError] status=%d request_id=%s %s",
 				resp.StatusCode,
-				resp.Header.Get("x-request-id"),
+				extractUpstreamRequestID(resp.Header),
 				line,
 			)
 		}
@@ -601,7 +625,7 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 		Platform:           account.Platform,
 		AccountID:          account.ID,
 		UpstreamStatusCode: resp.StatusCode,
-		UpstreamRequestID:  resp.Header.Get("x-request-id"),
+		UpstreamRequestID:  extractUpstreamRequestID(resp.Header),
 		Kind:               "retry_exhausted",
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
@@ -617,6 +641,8 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 			truncateForLog(respBody, s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes),
 		)
 	}
+
+	writeUpstreamRequestIDHeaders(c, resp.Header)
 
 	if status, errType, errMsg, matched := applyErrorPassthroughRule(
 		c,
@@ -705,7 +731,7 @@ func partialStreamUsageResult(c *gin.Context, resp *http.Response, streamResult 
 		return nil
 	}
 	return &ForwardResult{
-		RequestID:                     resp.Header.Get("x-request-id"),
+		RequestID:                     extractUpstreamRequestID(resp.Header),
 		UpstreamHeaders:               resp.Header,
 		Usage:                         *streamResult.usage,
 		Model:                         model,
@@ -761,6 +787,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
+	writeUpstreamRequestIDHeaders(c, resp.Header)
 
 	// 设置SSE响应头
 	c.Header("Content-Type", "text/event-stream")
@@ -769,7 +796,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	c.Header("X-Accel-Buffering", "no")
 
 	// 透传其他响应头
-	if v := resp.Header.Get("x-request-id"); v != "" {
+	if v := extractUpstreamRequestID(resp.Header); v != "" {
 		c.Header("x-request-id", v)
 	}
 
@@ -1649,6 +1676,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	body = restoreCompositeClientModel(ctx, body)
 
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	writeUpstreamRequestIDHeaders(c, resp.Header)
 
 	contentType := "application/json"
 	if s.cfg != nil && !s.cfg.Security.ResponseHeaders.Enabled {
