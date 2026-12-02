@@ -347,7 +347,7 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			wantMessagesLen: 1,
 		},
 		{
-			name: "array system with custom blocks - text joined and migrated",
+			name: "array system with custom blocks - blocks preserved and migrated",
 			body: `{"model":"claude-3","messages":[{"role":"user","content":"hello"}]}`,
 			system: []any{
 				map[string]any{"type": "text", "text": "First instruction"},
@@ -356,7 +356,7 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			wantSystemText:   claudeCodeSystemPrompt,
 			wantMessagesLen:  3,
 			wantFirstMsgRole: "user",
-			wantFirstMsgText: "[System Instructions]\nFirst instruction\n\nSecond instruction",
+			wantFirstMsgText: "[System Instructions]\nFirst instruction",
 			wantAckMsgText:   "Understood. I will follow these instructions.",
 		},
 		{
@@ -448,7 +448,7 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 
 				firstContent, ok := firstMsg["content"].([]any)
 				require.True(t, ok)
-				require.Len(t, firstContent, 1)
+				require.NotEmpty(t, firstContent)
 				firstBlock, ok := firstContent[0].(map[string]any)
 				require.True(t, ok)
 				require.Equal(t, tt.wantFirstMsgText, firstBlock["text"])
@@ -534,4 +534,60 @@ func TestRewriteSystemForNonClaudeCodeWithPromptBlocks_UsesConfiguredBlocks(t *t
 	require.False(t, arr[1].Get("cache_control").Exists())
 	require.Equal(t, "tail", arr[2].Get("text").String())
 	require.Equal(t, "1h", arr[2].Get("cache_control.ttl").String())
+}
+
+func TestRewriteSystemForNonClaudeCode_PreservesMultiBlockBoundariesAndBreakpoints(t *testing.T) {
+	body := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"Reply OK"}]}`)
+
+	// 1. Cold start: single system block with cache_control
+	coldSystem := []any{
+		map[string]any{
+			"type":          "text",
+			"text":          "Stable prefix block",
+			"cache_control": map[string]any{"type": "ephemeral", "ttl": "5m"},
+		},
+	}
+	coldOut := rewriteSystemForNonClaudeCode(body, coldSystem)
+
+	// 2. Moved breakpoint: prefix block without cache_control + appended block with cache_control
+	movedSystem := []any{
+		map[string]any{"type": "text", "text": "Stable prefix block"},
+		map[string]any{
+			"type":          "text",
+			"text":          "Appended tail block",
+			"cache_control": map[string]any{"type": "ephemeral", "ttl": "5m"},
+		},
+	}
+	movedOut := rewriteSystemForNonClaudeCode(body, movedSystem)
+
+	require.Equal(t, 2, len(gjson.GetBytes(movedOut, "messages.0.content").Array()))
+	// Block 0 text must stay byte-for-byte identical to cold start so prefix cache lookup hits.
+	require.Equal(t,
+		gjson.GetBytes(coldOut, "messages.0.content.0.text").String(),
+		gjson.GetBytes(movedOut, "messages.0.content.0.text").String(),
+	)
+	require.False(t, gjson.GetBytes(movedOut, "messages.0.content.0.cache_control").Exists())
+	require.Equal(t, "Appended tail block", gjson.GetBytes(movedOut, "messages.0.content.1.text").String())
+	require.Equal(t, "ephemeral", gjson.GetBytes(movedOut, "messages.0.content.1.cache_control.type").String())
+
+	// 3. Keep old breakpoint: both blocks carry distinct cache_control breakpoints
+	keepOldSystem := []any{
+		map[string]any{
+			"type":          "text",
+			"text":          "Stable prefix block",
+			"cache_control": map[string]any{"type": "ephemeral", "ttl": "1h"},
+		},
+		map[string]any{
+			"type":          "text",
+			"text":          "Appended tail block",
+			"cache_control": map[string]any{"type": "ephemeral", "ttl": "5m"},
+		},
+	}
+	keepOldOut := rewriteSystemForNonClaudeCode(body, keepOldSystem)
+
+	require.Equal(t, 2, len(gjson.GetBytes(keepOldOut, "messages.0.content").Array()))
+	require.Equal(t, "[System Instructions]\nStable prefix block", gjson.GetBytes(keepOldOut, "messages.0.content.0.text").String())
+	require.Equal(t, "1h", gjson.GetBytes(keepOldOut, "messages.0.content.0.cache_control.ttl").String())
+	require.Equal(t, "Appended tail block", gjson.GetBytes(keepOldOut, "messages.0.content.1.text").String())
+	require.Equal(t, "5m", gjson.GetBytes(keepOldOut, "messages.0.content.1.cache_control.ttl").String())
 }

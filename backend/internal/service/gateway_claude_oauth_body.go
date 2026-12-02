@@ -878,13 +878,21 @@ func ValidateClaudeOAuthSystemPromptBlocksConfig(raw string) error {
 	return nil
 }
 
-func extractSystemTextAndCacheControl(system any) (string, any) {
+type migratedSystemBlock struct {
+	text         string
+	cacheControl any
+}
+
+func extractSystemBlocksForMigration(system any) []migratedSystemBlock {
 	switch v := system.(type) {
 	case string:
-		return strings.TrimSpace(v), nil
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		return []migratedSystemBlock{{text: trimmed}}
 	case []any:
-		var parts []string
-		var cacheControl any
+		blocks := make([]migratedSystemBlock, 0, len(v))
 		for _, item := range v {
 			m, ok := item.(map[string]any)
 			if !ok {
@@ -894,17 +902,18 @@ func extractSystemTextAndCacheControl(system any) (string, any) {
 			if !ok || strings.TrimSpace(text) == "" {
 				continue
 			}
-			parts = append(parts, text)
-			// system blocks are collapsed into one messages text block below.
-			// Preserve the last original breakpoint as the closest equivalent
-			// boundary, including its client-selected TTL.
+			var cacheControl any
 			if cc, exists := m["cache_control"]; exists && cc != nil {
 				cacheControl = cc
 			}
+			blocks = append(blocks, migratedSystemBlock{
+				text:         text,
+				cacheControl: cacheControl,
+			})
 		}
-		return strings.Join(parts, "\n\n"), cacheControl
+		return blocks
 	default:
-		return "", nil
+		return nil
 	}
 }
 
@@ -912,8 +921,8 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, expa
 	system = normalizeSystemParam(system)
 	expansionPrompt = defaultClaudeOAuthExpansionPrompt(expansionPrompt)
 
-	// 1. 提取原始 system prompt 文本及其缓存断点
-	originalSystemText, originalSystemCacheControl := extractSystemTextAndCacheControl(system)
+	// 1. 提取原始 system prompt 各块及其各自的缓存断点（保留块边界以维护 prompt cache 前缀命中）
+	migratedBlocks := extractSystemBlocksForMigration(system)
 
 	// 2. 构造 system 数组，对齐真实 Claude Code CLI 的 3-block 形态：
 	//    [0] billing attribution block（cc_version={cliVer}.{fp}; cc_entrypoint=cli;）
@@ -943,45 +952,55 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, expa
 	}
 
 	// 3. 将原始 system prompt 作为 user/assistant 消息对注入到 messages 开头
-	//    模型仍通过 messages 接收完整指令，保留客户端功能
+	//    保留每个原始 system 块及其 cache_control，避免合并破坏客户端的缓存断点边界
 	ccPromptTrimmed := strings.TrimSpace(claudeCodeSystemPrompt)
-	if originalSystemText != "" && originalSystemText != ccPromptTrimmed && !hasClaudeCodePrefix(originalSystemText) {
-		instructionBlock := map[string]any{
-			"type": "text",
-			"text": "[System Instructions]\n" + originalSystemText,
-		}
-		if originalSystemCacheControl != nil {
-			instructionBlock["cache_control"] = originalSystemCacheControl
-		}
-		instrMsg, err1 := json.Marshal(map[string]any{
-			"role": "user",
-			"content": []map[string]any{
-				instructionBlock,
-			},
-		})
-		ackMsg, err2 := json.Marshal(map[string]any{
-			"role": "assistant",
-			"content": []map[string]any{
-				{"type": "text", "text": "Understood. I will follow these instructions."},
-			},
-		})
-		if err1 != nil || err2 != nil {
-			logger.LegacyPrintf("service.gateway", "Warning: failed to marshal system-to-messages injection")
-			return out
-		}
-
-		// 重建 messages 数组：[instruction, ack, ...originalMessages]
-		items := [][]byte{instrMsg, ackMsg}
-		messagesResult := gjson.GetBytes(out, "messages")
-		if messagesResult.IsArray() {
-			messagesResult.ForEach(func(_, msg gjson.Result) bool {
-				items = append(items, []byte(msg.Raw))
-				return true
+	if len(migratedBlocks) > 0 {
+		firstTrimmed := strings.TrimSpace(migratedBlocks[0].text)
+		skipMigration := (len(migratedBlocks) == 1 && firstTrimmed == ccPromptTrimmed) || hasClaudeCodePrefix(firstTrimmed)
+		if !skipMigration {
+			contentBlocks := make([]map[string]any, 0, len(migratedBlocks))
+			for i, b := range migratedBlocks {
+				text := b.text
+				if i == 0 {
+					text = "[System Instructions]\n" + text
+				}
+				block := map[string]any{
+					"type": "text",
+					"text": text,
+				}
+				if b.cacheControl != nil {
+					block["cache_control"] = b.cacheControl
+				}
+				contentBlocks = append(contentBlocks, block)
+			}
+			instrMsg, err1 := json.Marshal(map[string]any{
+				"role":    "user",
+				"content": contentBlocks,
 			})
-		}
+			ackMsg, err2 := json.Marshal(map[string]any{
+				"role": "assistant",
+				"content": []map[string]any{
+					{"type": "text", "text": "Understood. I will follow these instructions."},
+				},
+			})
+			if err1 != nil || err2 != nil {
+				logger.LegacyPrintf("service.gateway", "Warning: failed to marshal system-to-messages injection")
+				return out
+			}
 
-		if next, setOk := setJSONRawBytes(out, "messages", buildJSONArrayRaw(items)); setOk {
-			out = next
+			// 重建 messages 数组：[instruction, ack, ...originalMessages]
+			items := [][]byte{instrMsg, ackMsg}
+			messagesResult := gjson.GetBytes(out, "messages")
+			if messagesResult.IsArray() {
+				messagesResult.ForEach(func(_, msg gjson.Result) bool {
+					items = append(items, []byte(msg.Raw))
+					return true
+				})
+			}
+
+			if next, setOk := setJSONRawBytes(out, "messages", buildJSONArrayRaw(items)); setOk {
+				out = next
+			}
 		}
 	}
 

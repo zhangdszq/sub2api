@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -310,4 +311,30 @@ func TestDefaultBetaPolicy_Context1M_Sonnet5Whitelist(t *testing.T) {
 			require.Equal(t, tc.wantAction, action, tc.desc)
 		})
 	}
+}
+
+func TestComputeFinalAnthropicBeta_OAuthMimicPreservesAdvisorAndCompact(t *testing.T) {
+	svc := &GatewayService{}
+	body := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`)
+
+	// Preserves explicitly requested advisor + compact betas while still dropping unknown ones.
+	headers := http.Header{}
+	headers.Set("anthropic-beta", "advisor-tool-2026-03-01,compact-2026-01-12,unknown-client-beta")
+	beta, shouldSet := svc.computeFinalAnthropicBeta("oauth", true, "claude-sonnet-5-5", headers, body, nil)
+	require.True(t, shouldSet)
+	require.True(t, containsBetaToken(beta, claude.BetaAdvisorTool))
+	require.True(t, containsBetaToken(beta, claude.BetaCompact))
+	require.False(t, containsBetaToken(beta, "unknown-client-beta"))
+
+	// Not added when client does not send them.
+	betaNoClient, shouldSet := svc.computeFinalAnthropicBeta("oauth", true, "claude-sonnet-5-5", http.Header{}, body, nil)
+	require.True(t, shouldSet)
+	require.False(t, containsBetaToken(betaNoClient, claude.BetaAdvisorTool))
+	require.False(t, containsBetaToken(betaNoClient, claude.BetaCompact))
+
+	// Policy drop still takes precedence.
+	drop := map[string]struct{}{claude.BetaAdvisorTool: {}}
+	betaDropped, _ := svc.computeFinalAnthropicBeta("oauth", true, "claude-sonnet-5-5", headers, body, drop)
+	require.False(t, containsBetaToken(betaDropped, claude.BetaAdvisorTool))
+	require.True(t, containsBetaToken(betaDropped, claude.BetaCompact))
 }
