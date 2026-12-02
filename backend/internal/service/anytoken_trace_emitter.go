@@ -50,6 +50,7 @@ type AnyTokenTracePayload struct {
 	CacheCreationTokens int     `json:"cache_creation_tokens"`
 	TotalTokens         int     `json:"total_tokens"`
 	CostUSD             float64 `json:"cost_usd"`
+	OriginalCostUSD     float64 `json:"original_cost_usd"`
 	TtftMs              int     `json:"ttft_ms"`
 	TotalLatencyMs      int     `json:"total_latency_ms"`
 	CacheHitPct         float64 `json:"cache_hit_pct"`
@@ -186,7 +187,11 @@ func (e *anyTokenTraceEmitter) deliverWithRetry(payload AnyTokenTracePayload) {
 func buildAnyTokenTracePayload(u *UsageLog) AnyTokenTracePayload {
 	traceID := strings.TrimSpace(u.RequestID)
 	if traceID == "" {
-		traceID = fmt.Sprintf("trc_%d_%d", u.ID, time.Now().UnixNano())
+		if u.ID > 0 {
+			traceID = fmt.Sprintf("trc_usage_%d", u.ID)
+		} else {
+			traceID = fmt.Sprintf("trc_%d_%d", u.ID, time.Now().UnixNano())
+		}
 	}
 
 	model := strings.TrimSpace(u.RequestedModel)
@@ -196,11 +201,6 @@ func buildAnyTokenTracePayload(u *UsageLog) AnyTokenTracePayload {
 	upstreamModel := ""
 	if u.UpstreamModel != nil {
 		upstreamModel = strings.TrimSpace(*u.UpstreamModel)
-	}
-
-	costUSD := u.ActualCost
-	if costUSD <= 0 {
-		costUSD = u.TotalCost
 	}
 
 	ttftMs := 0
@@ -307,7 +307,8 @@ func buildAnyTokenTracePayload(u *UsageLog) AnyTokenTracePayload {
 		CacheReadTokens:     u.CacheReadTokens,
 		CacheCreationTokens: u.CacheCreationTokens,
 		TotalTokens:         totalTokens,
-		CostUSD:             costUSD,
+		CostUSD:             u.ActualCost,
+		OriginalCostUSD:     u.TotalCost,
 		TtftMs:              ttftMs,
 		TotalLatencyMs:      durationMs,
 		CacheHitPct:         cacheHitPct,

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
@@ -371,19 +370,6 @@ func extractUpstreamRequestID(h http.Header) string {
 	return strings.TrimSpace(h.Get("x-request-id"))
 }
 
-func writeUpstreamRequestIDHeaders(c *gin.Context, h http.Header) {
-	if c == nil || h == nil {
-		return
-	}
-	upstreamID := extractUpstreamRequestID(h)
-	if upstreamID == "" {
-		return
-	}
-	c.Header("request-id", upstreamID)
-	c.Header("X-Upstream-Request-Id", upstreamID)
-	c.Header("x-request-id", upstreamID)
-}
-
 func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, requestedModel ...string) (*ForwardResult, error) {
 	// Upstream returned a non-success HTTP status; count Ollama Cloud / OpenCode Go activity.
 	scheduleOllamaCloudUsageActivity(s.deferredService, account)
@@ -547,7 +533,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 	}
 
 	// 返回自定义错误响应（透传上游 request-id 便于溯源）
-	writeUpstreamRequestIDHeaders(c, resp.Header)
+	writeAnthropicResponseIDs(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	writeGatewayErrorResponse(c, statusCode, errType, errMsg)
 
 	if upstreamMsg == "" {
@@ -642,7 +628,7 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 		)
 	}
 
-	writeUpstreamRequestIDHeaders(c, resp.Header)
+	writeAnthropicResponseIDs(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
 	if status, errType, errMsg, matched := applyErrorPassthroughRule(
 		c,
@@ -784,21 +770,13 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	// 更新5h窗口状态
 	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	}
-	writeUpstreamRequestIDHeaders(c, resp.Header)
+	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
 	// 设置SSE响应头
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
-
-	// 透传其他响应头
-	if v := extractUpstreamRequestID(resp.Header); v != "" {
-		c.Header("x-request-id", v)
-	}
 
 	w := c.Writer
 	flusher, ok := w.(http.Flusher)
@@ -1675,8 +1653,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	}
 	body = restoreCompositeClientModel(ctx, body)
 
-	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	writeUpstreamRequestIDHeaders(c, resp.Header)
+	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
 	contentType := "application/json"
 	if s.cfg != nil && !s.cfg.Security.ResponseHeaders.Enabled {

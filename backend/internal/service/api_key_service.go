@@ -65,11 +65,13 @@ const (
 // 若编辑 Key 时无条件整行回写，并发累计的配额与限流计数就会被旧快照覆盖。
 // 因此调用方必须显式声明要改的列。
 type APIKeyUpdateFields struct {
-	Name      bool
-	Status    bool
-	Quota     bool
-	GroupID   bool
-	ExpiresAt bool
+	// PreviousKey guards an in-place credential rotation against concurrent changes.
+	PreviousKey string
+	Name        bool
+	Status      bool
+	Quota       bool
+	GroupID     bool
+	ExpiresAt   bool
 	// QuotaUsed 仅供"重置配额用量"路径声明；常规计费走 IncrementQuotaUsed。
 	QuotaUsed bool
 	// RateLimits 覆盖 rate_limit_5h / _1d / _7d 三个阈值。
@@ -215,11 +217,12 @@ type APIKeyAuthCacheInvalidator interface {
 
 // CreateAPIKeyRequest 创建API Key请求
 type CreateAPIKeyRequest struct {
-	Name        string   `json:"name"`
-	GroupID     *int64   `json:"group_id"`
-	CustomKey   *string  `json:"custom_key"`   // 可选的自定义key
-	IPWhitelist []string `json:"ip_whitelist"` // IP 白名单
-	IPBlacklist []string `json:"ip_blacklist"` // IP 黑名单
+	InitiallyDisabled bool     `json:"-"`
+	Name              string   `json:"name"`
+	GroupID           *int64   `json:"group_id"`
+	CustomKey         *string  `json:"custom_key"`   // 可选的自定义key
+	IPWhitelist       []string `json:"ip_whitelist"` // IP 白名单
+	IPBlacklist       []string `json:"ip_blacklist"` // IP 黑名单
 
 	// Quota fields
 	Quota         float64 `json:"quota"`           // Quota limit in USD (0 = unlimited)
@@ -568,13 +571,18 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 		return nil, err
 	}
 
+	status := StatusActive
+	if req.InitiallyDisabled {
+		status = StatusDisabled
+	}
+
 	// 创建API Key记录
 	apiKey := &APIKey{
 		UserID:      userID,
 		Key:         key,
 		Name:        html.EscapeString(req.Name),
 		GroupID:     req.GroupID,
-		Status:      StatusActive,
+		Status:      status,
 		IPWhitelist: req.IPWhitelist,
 		IPBlacklist: req.IPBlacklist,
 		Quota:       req.Quota,
@@ -943,6 +951,33 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	}
 
 	return apiKey, nil
+}
+
+// Rotate replaces only the credential, retaining the key ID, restrictions and usage.
+func (s *APIKeyService) Rotate(ctx context.Context, id, userID int64) (*APIKey, error) {
+	key, err := s.apiKeyRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if key.UserID != userID {
+		return nil, ErrInsufficientPerms
+	}
+	if key.Key == "" {
+		return nil, ErrAPIKeyNotFound
+	}
+	newKey, err := s.GenerateKey()
+	if err != nil {
+		return nil, err
+	}
+	oldKey := key.Key
+	key.Key = newKey
+	if err := s.apiKeyRepo.Update(ctx, key, APIKeyUpdateFields{PreviousKey: oldKey}); err != nil {
+		return nil, err
+	}
+	cacheCtx := context.WithoutCancel(ctx)
+	s.InvalidateAuthCacheByKey(cacheCtx, oldKey)
+	s.InvalidateAuthCacheByKey(cacheCtx, newKey)
+	return key, nil
 }
 
 // Delete 删除API Key

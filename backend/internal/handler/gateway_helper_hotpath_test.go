@@ -428,9 +428,9 @@ func TestWaitForSlotWithPingTimeout_TimeoutAndStreamPing(t *testing.T) {
 		require.True(t, cErr.IsTimeout)
 	})
 
-	t.Run("stream_mode_sends_ping_before_timeout", func(t *testing.T) {
+	t.Run("responses_stream_sends_ping_before_timeout", func(t *testing.T) {
 		helper := NewConcurrencyHelper(concurrency, SSEPingFormatComment, 10*time.Millisecond)
-		c, rec := newHelperTestContext(http.MethodPost, "/v1/messages")
+		c, rec := newHelperTestContext(http.MethodPost, "/v1/responses")
 		streamStarted := false
 		release, err := helper.waitForSlotWithPingTimeout(c, "account", 101, 2, 70*time.Millisecond, true, &streamStarted, true)
 		require.Nil(t, release)

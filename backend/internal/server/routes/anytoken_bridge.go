@@ -17,12 +17,13 @@ const anyTokenBridgeTokenEnv = "ANYTOKEN_BRIDGE_TOKEN"
 const anyTokenBridgeHeader = "X-AnyToken-Bridge-Token"
 
 type anyTokenCreateAPIKeyReq struct {
-	UserID      int64    `json:"user_id" binding:"required,gt=0"`
-	Name        string   `json:"name" binding:"required"`
-	GroupID     *int64   `json:"group_id"`
-	CustomKey   *string  `json:"custom_key"`
-	IPWhitelist []string `json:"ip_whitelist"`
-	Quota       float64  `json:"quota"`
+	InitiallyDisabled bool     `json:"initially_disabled"`
+	UserID            int64    `json:"user_id" binding:"required,gt=0"`
+	Name              string   `json:"name" binding:"required"`
+	GroupID           *int64   `json:"group_id"`
+	CustomKey         *string  `json:"custom_key"`
+	IPWhitelist       []string `json:"ip_whitelist"`
+	Quota             float64  `json:"quota"`
 }
 
 type anyTokenUpdateAPIKeyReq struct {
@@ -64,17 +65,39 @@ func RegisterAnyTokenBridgeRoutes(v1 *gin.RouterGroup, apiKeyService *service.AP
 			return
 		}
 		created, err := apiKeyService.Create(c.Request.Context(), req.UserID, service.CreateAPIKeyRequest{
-			Name:        req.Name,
-			GroupID:     req.GroupID,
-			CustomKey:   req.CustomKey,
-			IPWhitelist: req.IPWhitelist,
-			Quota:       req.Quota,
+			Name:              req.Name,
+			GroupID:           req.GroupID,
+			CustomKey:         req.CustomKey,
+			InitiallyDisabled: req.InitiallyDisabled,
+			IPWhitelist:       req.IPWhitelist,
+			Quota:             req.Quota,
 		})
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return
 		}
 		response.Success(c, dto.APIKeyFromService(created))
+	})
+
+	bridge.POST("/api-keys/:id/rotate", func(c *gin.Context) {
+		keyID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+		if err != nil || keyID <= 0 {
+			response.BadRequest(c, "invalid api key id")
+			return
+		}
+		var req struct {
+			UserID int64 `json:"user_id" binding:"required,gt=0"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			response.BadRequest(c, "invalid rotation request")
+			return
+		}
+		key, err := apiKeyService.Rotate(c.Request.Context(), keyID, req.UserID)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		response.Success(c, dto.APIKeyFromService(key))
 	})
 
 	bridge.PUT("/api-keys/:id", func(c *gin.Context) {

@@ -22,6 +22,8 @@ var defaultAllowed = map[string]struct{}{
 	"expires":                        {},
 	"vary":                           {},
 	"date":                           {},
+	"anthropic-organization-id":      {},
+	"request-id":                     {},
 	"x-request-id":                   {},
 	"x-ratelimit-limit-requests":     {},
 	"x-ratelimit-limit-tokens":       {},
@@ -85,6 +87,14 @@ func CompileHeaderFilter(cfg config.ResponseHeaderConfig) *CompiledHeaderFilter 
 	}
 }
 
+func (f *CompiledHeaderFilter) IsRemoved(name string) bool {
+	if f == nil {
+		return false
+	}
+	_, removed := f.forceRemove[strings.ToLower(name)]
+	return removed
+}
+
 func FilterHeaders(src http.Header, filter *CompiledHeaderFilter) http.Header {
 	if filter == nil {
 		filter = defaultCompiledHeaderFilter
@@ -105,6 +115,11 @@ func FilterHeaders(src http.Header, filter *CompiledHeaderFilter) http.Header {
 		}
 		for _, value := range values {
 			filtered.Add(key, value)
+		}
+	}
+	if filtered.Get("request-id") == "" && !filter.IsRemoved("request-id") {
+		if id := filtered.Get("x-request-id"); id != "" {
+			filtered.Set("request-id", id)
 		}
 	}
 	return filtered

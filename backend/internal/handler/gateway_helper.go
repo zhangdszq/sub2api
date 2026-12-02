@@ -16,6 +16,16 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// A queue heartbeat commits the HTTP response before the upstream can supply
+// its request and organization IDs. These endpoints wait for upstream headers.
+func canPingBeforeUpstream(c *gin.Context, stream bool) bool {
+	if !stream || c.Request == nil || c.Request.URL == nil {
+		return false
+	}
+	path := strings.TrimSuffix(c.Request.URL.Path, "/")
+	return !strings.HasSuffix(path, "/messages") && !strings.HasSuffix(path, "/chat/completions")
+}
+
 const gatewayStreamHeartbeatBytesKey = "gateway_stream_heartbeat_bytes"
 
 func recordGatewayStreamHeartbeat(c *gin.Context, written int) {
@@ -380,7 +390,7 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 	}
 
 	// Determine if ping is needed (streaming + ping format defined)
-	needPing := isStream && h.pingFormat != "" && h.pingInterval > 0
+	needPing := canPingBeforeUpstream(c, isStream) && h.pingFormat != "" && h.pingInterval > 0
 
 	var flusher http.Flusher
 	if needPing {

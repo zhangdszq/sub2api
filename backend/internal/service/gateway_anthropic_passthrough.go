@@ -875,16 +875,22 @@ func writeAnthropicPassthroughResponseHeaders(dst http.Header, src http.Header, 
 	if dst == nil || src == nil {
 		return
 	}
-	if filter != nil {
-		responseheaders.WriteFilteredHeaders(dst, src, filter)
-		return
-	}
-	if v := strings.TrimSpace(src.Get("Content-Type")); v != "" {
-		dst.Set("Content-Type", v)
-	}
-	if v := extractUpstreamRequestID(src); v != "" {
-		dst.Set("request-id", v)
-		dst.Set("X-Upstream-Request-Id", v)
-		dst.Set("x-request-id", v)
+	responseheaders.WriteFilteredHeaders(dst, src, filter)
+	writeAnthropicResponseIDs(dst, src, filter)
+}
+
+func writeAnthropicResponseIDs(dst, src http.Header, filter *responseheaders.CompiledHeaderFilter) {
+	requestID := extractUpstreamRequestID(src)
+	for _, name := range []string{"request-id", "x-request-id", "X-Upstream-Request-Id", "Anthropic-Organization-Id"} {
+		value := requestID
+		if name == "Anthropic-Organization-Id" {
+			value = strings.TrimSpace(src.Get(name))
+		}
+		// A retry can reach a different organization before the first byte is written.
+		if value == "" || filter.IsRemoved(name) {
+			dst.Del(name)
+		} else {
+			dst.Set(name, value)
+		}
 	}
 }
