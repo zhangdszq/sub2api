@@ -1288,3 +1288,33 @@ func TestMatchModelsDevProviderOfficialHostsWithoutAPI(t *testing.T) {
 	}}
 	require.False(t, upstreamCatalogNeedsRegistry(capabilitySyncModelIDs([]string{"gpt-6-astra", "gpt-image-2"}), metadata))
 }
+
+func TestRelayProbeUsesSavedCredentialsAndReportsOnlyKnownLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name, header, body string
+		status             int
+		known, failed      bool
+	}{
+		{"unlimited", "0", `{"data":[]}`, 200, true, false},
+		{"old gateway", "", `{"data":[]}`, 200, false, false},
+		{"wrong response", "0", `{"message":"ok"}`, 200, false, true},
+		{"denied", "0", `{"error":"denied"}`, 403, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := http.Header{}
+			headers.Set(RelayConcurrencyHeader, tc.header)
+			up := &httpUpstreamRecorder{resp: &http.Response{StatusCode: tc.status, Header: headers, Body: io.NopCloser(strings.NewReader(tc.body))}}
+			svc := &AccountTestService{httpUpstream: up, cfg: upstreamModelSyncTestConfig()}
+			account := &Account{Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test-relay", "base_url": "https://relay.example.com"}}
+			limit, err := svc.ProbeRelayModels(context.Background(), account)
+			require.Equal(t, tc.failed, err != nil)
+			require.Equal(t, tc.known, limit != nil)
+			if tc.known {
+				require.Zero(t, *limit)
+			}
+			require.Equal(t, "test-relay", up.lastReq.Header.Get("x-api-key"))
+			require.Equal(t, "1", up.lastReq.Header.Get(RelayProbeHeader))
+			require.Equal(t, "/v1/models", up.lastReq.URL.Path)
+		})
+	}
+}

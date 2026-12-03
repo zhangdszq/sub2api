@@ -2,6 +2,7 @@ package routes
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -83,6 +84,12 @@ func RegisterGatewayRoutes(
 		dispatchCodexModelsGateway(c, h.OpenAIGateway.CodexModels, h.Gateway.CodexModels)
 	}
 	modelsHandler := func(c *gin.Context) {
+		if c.GetHeader(service.RelayProbeHeader) == "1" {
+			if subject, ok := middleware.GetAuthSubjectFromContext(c); ok {
+				c.Header("Cache-Control", "private, no-store")
+				c.Header(service.RelayConcurrencyHeader, strconv.Itoa(subject.Concurrency))
+			}
+		}
 		if c.Query("client_version") != "" {
 			codexModelsHandler(c)
 			return

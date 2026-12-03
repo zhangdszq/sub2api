@@ -3058,6 +3058,33 @@ func antigravityAccountTestModels(rawMapping any) []antigravity.ClaudeModel {
 	return models
 }
 
+// RelayStatus probes the saved forwarding account on the ingress gateway.
+func (h *AccountHandler) RelayStatus(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id < 1 {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	account, err := h.adminService.GetAccount(c.Request.Context(), id)
+	if err != nil || account == nil {
+		response.NotFound(c, "Account not found")
+		return
+	}
+	if !account.IsAnthropic() || account.Type != service.AccountTypeAPIKey || account.GetCredential("base_url") == "" {
+		response.BadRequest(c, "Expected an Anthropic relay account")
+		return
+	}
+	if h.accountTestService == nil {
+		response.InternalError(c, "Probe service unavailable")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	limit, err := h.accountTestService.ProbeRelayModels(ctx, account)
+	response.Success(c, gin.H{"reachable": err == nil, "relayUserLimit": limit,
+		"ingressLimit": account.Concurrency, "schedulable": account.IsSchedulable()})
+}
+
 // SyncUpstreamModels handles syncing live supported models from an account's upstream.
 // POST /api/v1/admin/accounts/:id/models/sync-upstream
 func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {

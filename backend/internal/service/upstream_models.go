@@ -873,30 +873,65 @@ func (s *AccountTestService) keepGrokCatalogFailure(ctx context.Context, account
 
 // readUpstreamModelsResponse 发送模型列表请求并读取受限大小的响应体；非 2xx 返回带状态码的同步错误。
 func (s *AccountTestService) readUpstreamModelsResponse(req *http.Request, account *Account) ([]byte, error) {
+	body, _, err := s.readUpstreamModelsWithHeaders(req, account)
+	return body, err
+}
+
+func (s *AccountTestService) readUpstreamModelsWithHeaders(req *http.Request, account *Account) ([]byte, http.Header, error) {
 	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
 	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
+		return nil, nil, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	bodyLimit := resolveModelsListReadLimit(s.cfg)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
 	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Failed to read upstream model list", err)
+		return nil, nil, newUpstreamModelSyncUpstreamError("Failed to read upstream model list", err)
 	}
 	if int64(len(body)) > bodyLimit {
-		return nil, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", fmt.Errorf("response exceeds %d bytes", bodyLimit))
+		return nil, nil, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", fmt.Errorf("response exceeds %d bytes", bodyLimit))
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, &UpstreamModelSyncError{
+		return nil, nil, &UpstreamModelSyncError{
 			Kind:       UpstreamModelSyncErrorUpstream,
 			Message:    fmt.Sprintf("Upstream model list request failed with HTTP %d", resp.StatusCode),
 			StatusCode: resp.StatusCode,
 			Err:        fmt.Errorf("upstream model list returned HTTP %d", resp.StatusCode),
 		}
 	}
-	return body, nil
+	return body, resp.Header, nil
+}
+
+const RelayProbeHeader = "X-AnyToken-Relay-Probe"
+const RelayConcurrencyHeader = "X-AnyToken-Relay-Concurrency"
+
+// ProbeRelayModels exercises the saved URL, credentials and proxy without generating tokens.
+func (s *AccountTestService) ProbeRelayModels(ctx context.Context, account *Account) (*int, error) {
+	if s.httpUpstream == nil {
+		return nil, errors.New("upstream HTTP client unavailable")
+	}
+	req, err := s.buildAnthropicUpstreamModelsRequest(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(RelayProbeHeader, "1")
+	body, headers, err := s.readUpstreamModelsWithHeaders(req, account)
+	if err != nil {
+		return nil, err
+	}
+	var list struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil || list.Data == nil {
+		return nil, errors.New("invalid models response")
+	}
+	limit, err := strconv.Atoi(headers.Get(RelayConcurrencyHeader))
+	if err != nil || limit < 0 {
+		return nil, nil
+	}
+	return &limit, nil
 }
 
 // fetchVertexGeminiUpstreamModels 按账号默认区域读取 Vertex 上可用的 Gemini 模型。列表接口不接受 API Key。
