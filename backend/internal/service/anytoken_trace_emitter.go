@@ -61,6 +61,7 @@ type AnyTokenTracePayload struct {
 	IsOverflow          bool    `json:"is_overflow,omitempty"`
 	IsOpusDedicated     bool    `json:"is_opus_dedicated,omitempty"`
 	FailoverCount       int     `json:"failover_count,omitempty"`
+	BackupRestricted    *bool   `json:"backup_tier_restricted,omitempty"`
 	RiskGateBlocked     bool    `json:"risk_gate_blocked,omitempty"`
 	BlockReason         string  `json:"block_reason,omitempty"`
 	CalledAt            string  `json:"called_at"`
@@ -384,12 +385,11 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 	isDualPool := u.Account != nil && u.Account.IsDualPoolEnabled()
 	isDedicated := meta.IsOpusDedicated
 	isOverflow := meta.IsOverflow
-	if !hasMeta && isDualPool && poolTier == "MAX" && u.Account != nil {
-		if u.Account.IsModelDedicatedLane(model) {
-			isDedicated = true
-		} else {
-			isOverflow = true
-		}
+	var backupRestricted *bool
+	if hasMeta {
+		backupRestricted = &meta.BackupTierRestricted
+	} else if isDualPool && poolTier == "MAX" {
+		isDedicated = u.Account.IsModelDedicatedLane(model)
 	}
 
 	return AnyTokenTracePayload{
@@ -428,6 +428,7 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 		IsOpusDedicated:     isDedicated,
 		FailoverCount:       meta.FailoverCount,
 		RiskGateBlocked:     false,
+		BackupRestricted:    backupRestricted,
 		BlockReason:         "",
 		CalledAt:            calledAt.UTC().Format(time.RFC3339),
 	}

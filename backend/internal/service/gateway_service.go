@@ -649,10 +649,11 @@ type AccountWaitPlan struct {
 }
 
 type AccountSelectionResult struct {
-	Account     *Account
-	Acquired    bool
-	ReleaseFunc func()
-	WaitPlan    *AccountWaitPlan // nil means no wait allowed
+	ProCapacityFallback bool // A preferred Pro candidate was unavailable during this selection.
+	Account             *Account
+	Acquired            bool
+	ReleaseFunc         func()
+	WaitPlan            *AccountWaitPlan // nil means no wait allowed
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
@@ -1118,15 +1119,6 @@ func (s *GatewayService) BindStickySessionUnlessReboundWithTTL(ctx context.Conte
 	return s.BindStickySessionWithTTL(ctx, groupID, sessionHash, accountID, ttl)
 }
 
-// bindGatewayStickySessionDuringSelection preserves the normal eager sticky
-// behavior unless a profit gate is installed.
-func (s *GatewayService) bindGatewayStickySessionDuringSelection(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
-	if gatewayProfitControlGateActive(ctx) {
-		return nil
-	}
-	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
-}
-
 func (s *GatewayService) bindGatewayStickySessionForAccountDuringSelection(ctx context.Context, groupID *int64, sessionHash string, account *Account) error {
 	if account == nil || gatewayProfitControlGateActive(ctx) {
 		return nil
@@ -1137,6 +1129,14 @@ func (s *GatewayService) bindGatewayStickySessionForAccountDuringSelection(ctx c
 // BindStickySessionAfterProfitAdmission records a terminally admitted account.
 func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
 	return s.BindStickySessionAfterProfitAdmissionWithTTL(ctx, groupID, sessionHash, accountID, stickySessionTTL)
+}
+
+// BindAdmittedAccountSession stores the same account-specific TTL for every protocol.
+func (s *GatewayService) BindAdmittedAccountSession(ctx context.Context, groupID *int64, sessionHash string, account *Account) error {
+	if account == nil {
+		return nil
+	}
+	return s.BindStickySessionAfterProfitAdmissionWithTTL(ctx, groupID, sessionHash, account.ID, account.GetStickySessionTTL())
 }
 
 // BindStickySessionAfterProfitAdmissionWithTTL is the per-account TTL variant

@@ -143,6 +143,7 @@ type AccountBillingSettingsUpdate struct {
 	RateMultiplier                                  *float64
 	SetName, SetNotes                               bool
 	SkipCredentialsUpdate                           bool
+	PreserveUsageObservations                       bool
 }
 
 type AccountBillingSettingsRepository interface {

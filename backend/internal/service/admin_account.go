@@ -738,6 +738,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				normalizedExtra[key] = v
 			}
 		}
+		if account.Platform == PlatformAnthropic {
+			PreserveAnthropicUsageObservations(normalizedExtra, account.Extra)
+		}
 		normalizedExtra = prepareCodexFingerprintExtraForUpdate(account, normalizedExtra)
 		account.Extra = normalizedExtra
 		if account.Platform == PlatformAntigravity && wasOveragesEnabled && !account.IsOveragesEnabled() {
@@ -918,7 +921,8 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				ProbeEnabled: requestedProbeEnabledUpdate, RateSyncEnabled: requestedRateSyncEnabledUpdate,
 				GroupSyncEnabled: groupSyncUpdate, RateMultiplier: input.RateMultiplier,
 				SetName: input.Name != "", SetNotes: input.Notes != nil,
-				SkipCredentialsUpdate: !credentialsModified,
+				SkipCredentialsUpdate:     !credentialsModified,
+				PreserveUsageObservations: account.Platform == PlatformAnthropic,
 			},
 		); err != nil {
 			return nil, err
@@ -968,6 +972,24 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		return nil, err
 	}
 	return updated, nil
+}
+
+// PreserveAnthropicUsageObservations keeps the gateway's latest samples, including
+// deletions, when an administrator replaces account settings.
+func PreserveAnthropicUsageObservations(dst, latest map[string]any) {
+	isObservation := func(key string) bool {
+		return key == "session_window_utilization" || strings.HasPrefix(key, "passive_usage_")
+	}
+	for key := range dst {
+		if _, present := latest[key]; isObservation(key) && !present {
+			delete(dst, key)
+		}
+	}
+	for key, value := range latest {
+		if isObservation(key) {
+			dst[key] = value
+		}
+	}
 }
 
 // UpdateAccountExtra 仅对 Extra JSONB 做 key 级合并，避免覆盖其它运行态键

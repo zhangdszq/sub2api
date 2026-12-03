@@ -290,7 +290,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		account = latest
 		selection.Account = latest
 		if selection.ProfitGateActive() {
-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, sessionHash, account.ID); err != nil {
+			if err := h.gatewayService.BindAdmittedAccountSession(admissionCtx, apiKey.GroupID, sessionHash, account); err != nil {
 				reqLog.Warn("gateway.responses.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			}
 		}
@@ -335,7 +335,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			sessionID := service.ExtractClientSessionID(c)
 			stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContext(c.Request.Context()))
 			channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
-			dualPoolMeta := fs.BuildDualPoolTraceMeta(account, reqModel)
+			dualPoolMeta := fs.BuildSelectionTraceMeta(selection, reqModel)
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 				ctx = service.WithDualPoolTraceMeta(ctx, dualPoolMeta)
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{

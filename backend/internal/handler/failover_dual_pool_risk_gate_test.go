@@ -38,6 +38,15 @@ func TestFailoverState_ApplyDualPoolRiskGate(t *testing.T) {
 		Priority: 50,
 	}
 
+	t.Run("first choice Max has no overflow without observed fallback", func(t *testing.T) {
+		fs := NewFailoverState(3, false)
+		direct := fs.BuildDualPoolTraceMeta(maxWithOpusOverride, "example")
+		require.False(t, direct.IsOverflow)
+		require.False(t, direct.BackupTierRestricted)
+		selected := &service.AccountSelectionResult{Account: maxWithOpusOverride, ProCapacityFallback: true}
+		require.True(t, fs.BuildSelectionTraceMeta(selected, "example").IsOverflow)
+	})
+
 	t.Run("403 on Pro blocks Max even when Max has Opus priority override 5", func(t *testing.T) {
 		fs := NewFailoverState(3, false)
 		stopNow := fs.ApplyDualPoolRiskGate(proAccount, &service.UpstreamFailoverError{
@@ -56,6 +65,7 @@ func TestFailoverState_ApplyDualPoolRiskGate(t *testing.T) {
 		meta := fs.BuildDualPoolTraceMeta(proAccount, "claude-sonnet-4-6")
 		require.False(t, meta.RiskGateBlocked)
 		require.True(t, meta.RiskGateTriggered)
+		require.True(t, meta.BackupTierRestricted)
 	})
 
 	t.Run("compliance refusal stops immediately even on account without risk_gate_max_priority", func(t *testing.T) {

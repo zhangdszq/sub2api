@@ -481,3 +481,37 @@ func updatedAccountRows(id int64, extra string) *sqlmock.Rows {
 		nil, nil, nil, service.QuotaDimensionGlobal,
 	)
 }
+
+func TestAdminUpdateKeepsUsageRecordedBeforeRowLock(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = client.Close() })
+	repo := newAccountRepositoryWithSQL(client, db, nil)
+	account := &service.Account{ID: 27, Platform: service.PlatformAnthropic, Type: service.AccountTypeOAuth,
+		Status: service.StatusActive, Extra: map[string]any{
+			"session_window_utilization": 0.2, "passive_usage_7d_reset": "deleted", "account_scheduling_threshold": 75,
+		}}
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("(?s)SELECT.*FOR NO KEY UPDATE").
+		WillReturnRows(sqlmock.NewRows([]string{"identity", "ollama_group", "ollama_proxy", "enabled", "rate_sync", "probe", "session", "auto", "snapshot", "opencode_group", "opencode_auto", "opencode_snapshot", "grok", "metadata", "groups"}).
+			AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, nil))
+	mock.ExpectQuery(`(?s)SELECT .*"extra".* FROM "accounts"`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "extra"}).AddRow(27, []byte(`{"session_window_utilization":0.92,"passive_usage_7d_utilization":0.88}`)))
+	mock.ExpectExec(`(?s)UPDATE .*accounts.*SET.*WHERE .*id.*`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" WHERE "id" = \$1`).
+		WillReturnRows(updatedAccountRows(27, `{}`))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+
+	err = repo.UpdateWithAccountBillingSettings(context.Background(), account, service.AccountBillingSettingsUpdate{
+		SkipCredentialsUpdate: true, PreserveUsageObservations: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 0.92, account.Extra["session_window_utilization"])
+	require.Equal(t, 0.88, account.Extra["passive_usage_7d_utilization"])
+	require.NotContains(t, account.Extra, "passive_usage_7d_reset")
+	require.Equal(t, 75, account.Extra["account_scheduling_threshold"])
+	require.NoError(t, mock.ExpectationsWereMet())
+}

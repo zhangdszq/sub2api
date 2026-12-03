@@ -26,12 +26,13 @@ var dualPoolTraceMetaContextKey = dualPoolTraceMetaContextKeyType{}
 // DualPoolTraceMeta carries per-request dual-pool scheduling telemetry from the
 // gateway handler loop into the AnyToken trace emitter.
 type DualPoolTraceMeta struct {
-	FailoverCount     int
-	IsOverflow        bool
-	IsOpusDedicated   bool
-	RiskGateTriggered bool
-	RiskGateBlocked   bool
-	BlockReason       string
+	FailoverCount        int
+	IsOverflow           bool
+	IsOpusDedicated      bool
+	RiskGateTriggered    bool
+	BackupTierRestricted bool
+	RiskGateBlocked      bool
+	BlockReason          string
 }
 
 // WithDualPoolRiskGateConstraint attaches or tightens a dual-pool tier access
@@ -192,16 +193,42 @@ func (a *Account) GetEffectiveConcurrencyForModel(model string) int {
 		return 0
 	}
 	base := a.Concurrency
-	if model != "" && a.Extra != nil {
-		if raw, ok := a.Extra["model_concurrency_limits"]; ok {
-			if limit, matched := matchModelIntRule(raw, model); matched && limit > 0 {
-				if base <= 0 || limit < base {
-					return limit
-				}
-			}
-		}
+	if limit, ok := matchModelIntRule(a.Extra["model_concurrency_limits"], model); ok && (base <= 0 || limit < base) {
+		return limit
 	}
 	return base
+}
+
+// Load weighting is independent of the account's hard slot limit. Only an
+// explicit model cap changes the configured scheduling denominator.
+func (a *Account) loadFactorForModel(model string) int {
+	weight := a.EffectiveLoadFactor()
+	if limit, ok := matchModelIntRule(a.Extra["model_concurrency_limits"], model); ok && limit < weight && (a.Concurrency <= 0 || limit < a.Concurrency) {
+		return limit
+	}
+	return weight
+}
+
+// Record only primary candidates whose capacity was checked by this selection.
+type dualPoolCapacityFallback struct {
+	observed bool
+	priority int
+}
+
+func (f *dualPoolCapacityFallback) unavailable(account *Account, model string) {
+	if !account.IsDualPoolEnabled() || account.GetPoolTier() != "PRO" {
+		return
+	}
+	priority := account.GetEffectivePriorityForModel(model)
+	if !f.observed || priority < f.priority {
+		f.observed = true
+		f.priority = priority
+	}
+}
+
+func (f dualPoolCapacityFallback) appliesTo(account *Account, model string) bool {
+	return f.observed && account.IsDualPoolEnabled() && account.GetPoolTier() == "MAX" &&
+		f.priority < account.GetEffectivePriorityForModel(model)
 }
 
 // IsModelDedicatedLane returns true if the account has an explicit higher

@@ -142,9 +142,10 @@ type FailoverState struct {
 
 	// 双层号池抗封溢流闸门：将账号层级访问约束与模型优先级排序解耦。
 	// RiskGateTriggered 仅表示中途触发过风控约束；只有请求最终被拦截终止时才记为 risk_gate_blocked。
-	RiskGateConstraint *service.DualPoolRiskGateConstraint
-	RiskGateTriggered  bool
-	BlockReason        string
+	RiskGateConstraint   *service.DualPoolRiskGateConstraint
+	RiskGateTriggered    bool
+	failedPrimaryAttempt bool
+	BlockReason          string
 }
 
 // NewFailoverState 创建 failover 状态
@@ -207,22 +208,32 @@ func (s *FailoverState) SelectionContext(ctx context.Context) context.Context {
 // (HTTP 200) forward. Mid-request risk-gate triggers that later succeeded on
 // another same-tier account are NEVER reported as risk_gate_blocked.
 func (s *FailoverState) BuildDualPoolTraceMeta(account *service.Account, reqModel string) service.DualPoolTraceMeta {
-	dualEnabled := account != nil && account.IsDualPoolEnabled()
+	return s.BuildSelectionTraceMeta(&service.AccountSelectionResult{Account: account}, reqModel)
+}
+
+// BuildSelectionTraceMeta includes fallback observed before any upstream attempt.
+func (s *FailoverState) BuildSelectionTraceMeta(selection *service.AccountSelectionResult, reqModel string) service.DualPoolTraceMeta {
+	account := selection.Account
+	dualEnabled := account.IsDualPoolEnabled()
 	isMax := account != nil && account.GetPoolTier() == "MAX"
 	isDedicated := dualEnabled && isMax && account.IsModelDedicatedLane(reqModel)
-	isOverflow := dualEnabled && isMax && !isDedicated
+	usedBackup := selection.ProCapacityFallback
+	restricted := false
 	switches := 0
 	triggered := false
 	if s != nil {
 		switches = s.SwitchCount
 		triggered = s.RiskGateTriggered
+		usedBackup = usedBackup || s.failedPrimaryAttempt
+		restricted = s.RiskGateConstraint != nil && s.RiskGateConstraint.BlockBackupTier
 	}
 	return service.DualPoolTraceMeta{
-		FailoverCount:     switches,
-		IsOverflow:        isOverflow,
-		IsOpusDedicated:   isDedicated,
-		RiskGateTriggered: triggered,
-		RiskGateBlocked:   false,
+		FailoverCount:        switches,
+		IsOverflow:           dualEnabled && isMax && !isDedicated && usedBackup,
+		BackupTierRestricted: restricted,
+		IsOpusDedicated:      isDedicated,
+		RiskGateTriggered:    triggered,
+		RiskGateBlocked:      false,
 	}
 }
 
@@ -233,6 +244,9 @@ func (s *FailoverState) BuildDualPoolTraceMeta(account *service.Account, reqMode
 func (s *FailoverState) ApplyDualPoolRiskGate(account *service.Account, failoverErr *service.UpstreamFailoverError) (stopImmediately bool) {
 	if s == nil || failoverErr == nil {
 		return false
+	}
+	if account.IsDualPoolEnabled() && account.GetPoolTier() == "PRO" {
+		s.failedPrimaryAttempt = true
 	}
 	isRiskOrAuth, isDeterministic, reason := service.ClassifyFailoverRiskGate(failoverErr.StatusCode, failoverErr.ResponseBody)
 	if !isRiskOrAuth {

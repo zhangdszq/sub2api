@@ -1,0 +1,130 @@
+//go:build unit
+
+package service
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+type recordingDualPoolCache struct {
+	*mockConcurrencyCache
+	slotLimit   int
+	loadFactors map[int64]int
+}
+
+func (r *recordingDualPoolCache) AcquireAccountSlot(ctx context.Context, id int64, limit int, requestID string) (bool, error) {
+	r.slotLimit = limit
+	return r.mockConcurrencyCache.AcquireAccountSlot(ctx, id, limit, requestID)
+}
+
+func (r *recordingDualPoolCache) GetAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
+	for _, a := range accounts {
+		r.loadFactors[a.ID] = a.MaxConcurrency
+	}
+	return r.mockConcurrencyCache.GetAccountsLoadBatch(ctx, accounts)
+}
+
+func TestDualPoolRoutedStickyUsesModelSlotLimit(t *testing.T) {
+	const model = "claude-fable-5-1"
+	for _, granted := range []bool{true, false} {
+		f := newLoadAwareRestrictionFixture(t, false, map[string]int64{"session": 1}, map[string][]int64{model: {1}})
+		f.svc.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
+		a := &f.svc.accountRepo.(*mockAccountRepoForPlatform).accounts[0]
+		a.Concurrency = 8
+		a.Extra = map[string]any{"model_concurrency_limits": map[string]any{model: 6}}
+		f.concurrencyCache.acquireResults = map[int64]bool{1: granted}
+		cache := &recordingDualPoolCache{mockConcurrencyCache: f.concurrencyCache, loadFactors: map[int64]int{}}
+		f.svc.concurrencyService = NewConcurrencyService(cache)
+		selected, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "session", model, nil, "", 0)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), selected.Account.ID)
+		require.Equal(t, 6, cache.slotLimit)
+		require.Zero(t, cache.loadBatchCalls)
+		require.Equal(t, granted, selected.Acquired)
+		if !granted {
+			require.Equal(t, 6, selected.WaitPlan.MaxConcurrency)
+		}
+	}
+}
+
+func TestDualPoolSelectionRecordsOnlyObservedCapacityFallback(t *testing.T) {
+	const model = "claude-fable-5-1"
+	for _, tc := range []struct {
+		name     string
+		routed   []int64
+		proLoad  int
+		wantID   int64
+		overflow bool
+	}{
+		{"available primary", nil, 0, 1, false},
+		{"primary at capacity", nil, 100, 2, true},
+		{"explicit backup only", []int64{2}, 100, 2, false},
+		{"routed full primary", []int64{1, 2}, 100, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var routes map[string][]int64
+			if tc.routed != nil {
+				routes = map[string][]int64{model: tc.routed}
+			}
+			f := newLoadAwareRestrictionFixture(t, false, nil, routes)
+			accounts := f.svc.accountRepo.(*mockAccountRepoForPlatform).accounts
+			factor := 32
+			accounts[0].Concurrency = 8
+			accounts[0].LoadFactor = &factor
+			for i, tier := range []string{"PRO", "MAX"} {
+				accounts[i].Extra = map[string]any{"anytoken_pool_tier": tier, "anytoken_dual_pool_enabled": true}
+			}
+			f.concurrencyCache.loadMap = map[int64]*AccountLoadInfo{1: {AccountID: 1, LoadRate: tc.proLoad}}
+			cache := &recordingDualPoolCache{mockConcurrencyCache: f.concurrencyCache, loadFactors: map[int64]int{}}
+			f.svc.concurrencyService = NewConcurrencyService(cache)
+			selected, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "", model, nil, "", 0)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantID, selected.Account.ID)
+			require.Equal(t, tc.overflow, selected.ProCapacityFallback)
+			if weight, ok := cache.loadFactors[1]; ok {
+				require.Equal(t, factor, weight)
+			}
+		})
+	}
+}
+
+func TestAdminPolicyUpdatePreservesGatewayUsage(t *testing.T) {
+	repo := &updateAccountCredsRepoStub{account: &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive, Extra: map[string]any{
+		"session_window_utilization": 0.8, "passive_usage_7d_utilization": 0.85, "passive_usage_7d_reset": "2030-01-01T00:00:00Z",
+	}}}
+	svc := &adminServiceImpl{accountRepo: repo}
+	updated, err := svc.UpdateAccount(context.Background(), 1, &UpdateAccountInput{Extra: map[string]any{"account_scheduling_threshold": 75, "passive_usage_7d_utilization": 0.1, "passive_usage_sampled_at": "stale"}})
+	require.NoError(t, err)
+	require.Equal(t, 0.8, updated.Extra["session_window_utilization"])
+	require.Equal(t, 0.85, updated.Extra["passive_usage_7d_utilization"])
+	require.Equal(t, "2030-01-01T00:00:00Z", updated.Extra["passive_usage_7d_reset"])
+	require.NotContains(t, updated.Extra, "passive_usage_sampled_at")
+}
+
+type ttlRecordingGatewayCache struct {
+	*sentinelMissGatewayCache
+	ttl time.Duration
+}
+
+func (c *ttlRecordingGatewayCache) SetSessionAccountID(ctx context.Context, groupID int64, key string, id int64, ttl time.Duration) error {
+	c.ttl = ttl
+	return c.mockGatewayCacheForPlatform.SetSessionAccountID(ctx, groupID, key, id, ttl)
+}
+
+func TestAdmittedAccountSessionUsesConfiguredTTL(t *testing.T) {
+	groupID := int64(1)
+	base := &mockGatewayCacheForPlatform{sessionBindings: map[string]int64{}}
+	cache := &ttlRecordingGatewayCache{sentinelMissGatewayCache: &sentinelMissGatewayCache{base}}
+	svc := &GatewayService{cache: cache}
+	ctx := context.WithValue(context.Background(), openAIProfitControlGateCtxKey{}, &openAIProfitControlGate{groupID: groupID, platform: PlatformAnthropic, threshold: 0.5})
+	a := &Account{ID: 12, Extra: map[string]any{"sticky_session_ttl_minutes": 12}}
+	require.NoError(t, svc.BindAdmittedAccountSession(ctx, &groupID, "known-ttl", a))
+	require.Equal(t, 12*time.Minute, cache.ttl)
+	a.Extra = nil
+	require.NoError(t, svc.BindAdmittedAccountSession(ctx, &groupID, "default-ttl", a))
+	require.Equal(t, stickySessionTTL, cache.ttl)
+}

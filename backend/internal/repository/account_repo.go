@@ -529,6 +529,13 @@ func (r *accountRepository) updateLockedAccount(
 	if err != nil {
 		return nil, err
 	}
+	if settings.PreserveUsageObservations {
+		latest, err := client.Account.Query().Where(dbaccount.IDEQ(account.ID)).Select(dbaccount.FieldExtra).Only(ctx)
+		if err != nil {
+			return nil, err
+		}
+		service.PreserveAnthropicUsageObservations(extra, latest.Extra)
+	}
 	account.Extra = extra
 
 	schedulable := account.Schedulable
@@ -602,20 +609,22 @@ func (r *accountRepository) updateLockedAccount(
 	} else {
 		builder.ClearOverloadUntil()
 	}
-	if account.SessionWindowStart != nil {
-		builder.SetSessionWindowStart(*account.SessionWindowStart)
-	} else {
-		builder.ClearSessionWindowStart()
-	}
-	if account.SessionWindowEnd != nil {
-		builder.SetSessionWindowEnd(*account.SessionWindowEnd)
-	} else {
-		builder.ClearSessionWindowEnd()
-	}
-	if account.SessionWindowStatus != "" {
-		builder.SetSessionWindowStatus(account.SessionWindowStatus)
-	} else {
-		builder.ClearSessionWindowStatus()
+	if !settings.PreserveUsageObservations {
+		if account.SessionWindowStart != nil {
+			builder.SetSessionWindowStart(*account.SessionWindowStart)
+		} else {
+			builder.ClearSessionWindowStart()
+		}
+		if account.SessionWindowEnd != nil {
+			builder.SetSessionWindowEnd(*account.SessionWindowEnd)
+		} else {
+			builder.ClearSessionWindowEnd()
+		}
+		if account.SessionWindowStatus != "" {
+			builder.SetSessionWindowStatus(account.SessionWindowStatus)
+		} else {
+			builder.ClearSessionWindowStatus()
+		}
 	}
 	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
 	builder.SetNillableParentAccountID(account.ParentAccountID)
