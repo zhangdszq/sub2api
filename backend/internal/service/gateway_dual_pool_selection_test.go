@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -164,6 +165,69 @@ func TestDualPoolSelectionRecordsSoftSleepAndRateLimitFallback(t *testing.T) {
 			require.Equal(t, int64(2), selected.Account.ID)
 			require.Equal(t, tc.overflow, selected.ProCapacityFallback)
 		})
+	}
+}
+
+func TestDualPoolCapacityAttributionRespectsSelectionPath(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	for _, batch := range []bool{true, false} {
+		for _, tc := range []struct {
+			name     string
+			sticky   bool
+			excluded bool
+			routes   []int64
+			overflow bool
+		}{
+			{name: "preferred Pro cooling", overflow: true},
+			{name: "sticky Max with healthy Pro", sticky: true},
+			{name: "routed sticky Max", sticky: true, routes: []int64{1, 2, 3}},
+			{name: "Pro excluded", excluded: true},
+			{name: "Max-only route", routes: []int64{2}},
+		} {
+			t.Run(fmt.Sprintf("batch=%t/%s", batch, tc.name), func(t *testing.T) {
+				var session string
+				var bindings map[string]int64
+				if tc.sticky {
+					session = "existing"
+					bindings = map[string]int64{session: 2}
+				}
+				var routing map[string][]int64
+				if len(tc.routes) > 0 {
+					routing = map[string][]int64{model: tc.routes}
+				}
+				f := newLoadAwareRestrictionFixture(t, false, bindings, routing)
+				f.svc.cfg.Gateway.Scheduling.LoadBatchEnabled = batch
+				repo := f.svc.accountRepo.(*mockAccountRepoForPlatform)
+				for i, tier := range []string{"PRO", "MAX"} {
+					a := &repo.accounts[i]
+					a.Credentials = nil
+					a.AccountGroups = []AccountGroup{{GroupID: f.groupID}}
+					a.GroupIDs = []int64{f.groupID}
+					a.Extra = map[string]any{"anytoken_pool_tier": tier, "anytoken_dual_pool_enabled": true}
+				}
+				future := time.Now().Add(time.Hour)
+				repo.accounts[0].Priority = 10
+				repo.accounts[0].RateLimitResetAt = &future
+				repo.accounts[1].Priority = 80
+				if tc.sticky {
+					healthy := repo.accounts[0]
+					healthy.ID = 3
+					healthy.RateLimitResetAt = nil
+					repo.accounts = append(repo.accounts, healthy)
+					for i := range repo.accounts {
+						repo.accountsByID[repo.accounts[i].ID] = &repo.accounts[i]
+					}
+				}
+				var excluded map[int64]struct{}
+				if tc.excluded {
+					excluded = map[int64]struct{}{1: {}}
+				}
+				selected, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, session, model, excluded, "", 0)
+				require.NoError(t, err)
+				require.Equal(t, int64(2), selected.Account.ID)
+				require.Equal(t, tc.overflow, selected.ProCapacityFallback)
+			})
+		}
 	}
 }
 

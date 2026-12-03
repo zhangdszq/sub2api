@@ -30,8 +30,23 @@ func (s *GatewayService) SelectAccountForModel(ctx context.Context, groupID *int
 	return s.SelectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, nil)
 }
 
+type legacyAccountChoice struct {
+	*Account
+	sticky           bool
+	routedIDs        []int64
+	capacityFallback bool
+}
+
 // SelectAccountForModelWithExclusions selects an account supporting the requested model while excluding specified accounts.
 func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
+	choice, err := s.selectLegacyAccount(ctx, groupID, sessionHash, requestedModel, excludedIDs, false)
+	if err != nil {
+		return nil, err
+	}
+	return choice.Account, nil
+}
+
+func (s *GatewayService) selectLegacyAccount(ctx context.Context, groupID *int64, sessionHash, requestedModel string, excludedIDs map[int64]struct{}, traceCapacity bool) (*legacyAccountChoice, error) {
 	// 优先检查 context 中的强制平台（/antigravity 路由）
 	var platform string
 	forcePlatform, hasForcePlatform := ctx.Value(ctxkey.ForcePlatform).(string)
@@ -77,21 +92,26 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 
 	// anthropic/gemini 分组支持混合调度（包含启用了 mixed_scheduling 的 antigravity 账户）
 	// 注意：强制平台模式不走混合调度
-	if (platform == PlatformAnthropic || platform == PlatformGemini) && !hasForcePlatform {
-		account, err := s.selectAccountWithMixedScheduling(ctx, groupID, sessionHash, requestedModel, excludedIDs, platform)
-		if err != nil {
-			return nil, err
-		}
-		return s.hydrateSelectedAccount(ctx, account)
+	useMixed := (platform == PlatformAnthropic || platform == PlatformGemini) && !hasForcePlatform
+	var choice *legacyAccountChoice
+	var err error
+	if useMixed {
+		choice, err = s.selectAccountWithMixedScheduling(ctx, groupID, sessionHash, requestedModel, excludedIDs, platform)
+	} else {
+		choice, err = s.selectAccountForModelWithPlatform(ctx, groupID, sessionHash, requestedModel, excludedIDs, platform)
 	}
-
-	// antigravity 分组、强制平台模式或无分组使用单平台选择
-	// 注意：强制平台模式也必须遵守分组限制，不再回退到全平台查询
-	account, err := s.selectAccountForModelWithPlatform(ctx, groupID, sessionHash, requestedModel, excludedIDs, platform)
 	if err != nil {
 		return nil, err
 	}
-	return s.hydrateSelectedAccount(ctx, account)
+	choice.Account, err = s.hydrateSelectedAccount(ctx, choice.Account)
+	if err != nil {
+		return nil, err
+	}
+	if traceCapacity && !choice.sticky && choice.IsDualPoolEnabled() && choice.GetPoolTier() == "MAX" && !choice.IsModelDedicatedLane(requestedModel) {
+		restricted := func(a *Account) bool { return s.isStickyAccountUpstreamRestricted(ctx, groupID, a, requestedModel) }
+		choice.capacityFallback = s.hasTemporarilyUnavailablePrimaryPool(ctx, groupID, platform, useMixed, requestedModel, choice.routedIDs, excludedIDs, restricted, choice.Account)
+	}
+	return choice, nil
 }
 
 // SelectAccountWithLoadAwareness selects account with load-awareness and wait plan.
@@ -99,6 +119,8 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
 func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (selection *AccountSelectionResult, selectionErr error) {
 	var (
+		stickyHit         bool
+		legacyFallback    bool
 		capacityFallback  dualPoolCapacityFallback
 		selectedPlatform  string
 		selectedUseMixed  bool
@@ -106,19 +128,19 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		channelRestricted func(*Account) bool
 	)
 	defer func() {
-		if selection == nil || selection.Account == nil {
+		if selection == nil || selection.Account == nil || stickyHit {
 			return
 		}
-		if capacityFallback.appliesTo(selection.Account, requestedModel) {
+		if legacyFallback || capacityFallback.appliesTo(selection.Account, requestedModel) {
 			selection.ProCapacityFallback = true
 			return
 		}
-		if selection.Account.IsDualPoolEnabled() &&
+		if selectedPlatform != "" && selection.Account.IsDualPoolEnabled() &&
 			selection.Account.GetPoolTier() == "MAX" &&
 			!selection.Account.IsModelDedicatedLane(requestedModel) {
 			selection.ProCapacityFallback = s.hasTemporarilyUnavailablePrimaryPool(
 				ctx, groupID, selectedPlatform, selectedUseMixed,
-				requestedModel, selectedRouteIDs, channelRestricted, selection.Account,
+				requestedModel, selectedRouteIDs, excludedIDs, channelRestricted, selection.Account,
 			)
 		}
 	}()
@@ -194,10 +216,12 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		}
 
 		for {
-			account, err := s.SelectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, localExcluded)
+			choice, err := s.selectLegacyAccount(ctx, groupID, sessionHash, requestedModel, localExcluded, true)
 			if err != nil {
 				return nil, err
 			}
+			account := choice.Account
+			stickyHit, legacyFallback = choice.sticky, choice.capacityFallback
 			if !account.IsAllowedByDualPoolRiskGate(ctx) {
 				localExcluded[account.ID] = struct{}{}
 				continue
@@ -435,6 +459,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 									if s.debugModelRoutingEnabled() {
 										logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), stickyAccountID)
 									}
+									stickyHit = true
 									return s.newSelectionResult(ctx, stickyAccount, true, result.ReleaseFunc, nil)
 								}
 							}
@@ -450,6 +475,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 										// 必须走 newSelectionResult 以 hydrate 账号凭证：
 										// 调度快照中的账号是精简版（OAuth token 等被剥离），
 										// 直接返回会导致后续转发缺少凭证而鉴权失败。
+										stickyHit = true
 										return s.newSelectionResult(ctx, stickyAccount, false, nil, &AccountWaitPlan{
 											AccountID:      stickyAccountID,
 											MaxConcurrency: modelLimit,
@@ -656,6 +682,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 							if s.cache != nil {
 								_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), sessionHash, account.GetStickySessionTTL())
 							}
+							stickyHit = true
 							return s.newSelectionResult(ctx, account, true, result.ReleaseFunc, nil)
 						}
 					} else {
@@ -676,6 +703,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 								"session", shortSessionHash(sessionHash),
 								"result", "wait_plan",
 							)
+							stickyHit = true
 							return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
 								AccountID:      accountID,
 								MaxConcurrency: effConc,
@@ -714,6 +742,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	}
 
 	// ============ Layer 2: 负载感知选择 ============
+	selectedRouteIDs = nil // All group accounts participate after routed selection falls through.
 	slog.Debug("sticky.layer2_fallback",
 		"session", shortSessionHash(sessionHash),
 		"sticky_account_id", stickyAccountID,
@@ -1306,6 +1335,7 @@ func (s *GatewayService) hasTemporarilyUnavailablePrimaryPool(
 	useMixed bool,
 	requestedModel string,
 	routingAccountIDs []int64,
+	excludedIDs map[int64]struct{},
 	isChannelRestricted func(*Account) bool,
 	selectedMax *Account,
 ) bool {
@@ -1316,13 +1346,17 @@ func (s *GatewayService) hasTemporarilyUnavailablePrimaryPool(
 	if useMixed && platform != PlatformAntigravity {
 		platforms = append(platforms, PlatformAntigravity)
 	}
-	configured, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, platforms, false)
+	includeGrouped := s.cfg != nil && s.cfg.RunMode == config.RunModeSimple
+	configured, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, platforms, includeGrouped)
 	if err != nil || len(configured) == 0 {
 		return false
 	}
 	var fallback dualPoolCapacityFallback
 	for i := range configured {
 		acc := &configured[i]
+		if _, excluded := excludedIDs[acc.ID]; excluded {
+			continue
+		}
 		if len(routingAccountIDs) > 0 && !containsInt64(routingAccountIDs, acc.ID) {
 			continue
 		}
@@ -2090,7 +2124,7 @@ func shuffleWithinPriority(accounts []*Account) {
 }
 
 // selectAccountForModelWithPlatform 选择单平台账户（完全隔离）
-func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, platform string) (*Account, error) {
+func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, platform string) (*legacyAccountChoice, error) {
 	preferOAuth := platform == PlatformGemini
 	routingAccountIDs := s.routingAccountIDsForRequest(ctx, groupID, requestedModel, platform)
 
@@ -2127,7 +2161,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 							if s.debugModelRoutingEnabled() {
 								logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), accountID)
 							}
-							return account, nil
+							return &legacyAccountChoice{Account: account, sticky: true}, nil
 						}
 					}
 				}
@@ -2228,7 +2262,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 			if s.debugModelRoutingEnabled() {
 				logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), selected.ID)
 			}
-			return selected, nil
+			return &legacyAccountChoice{Account: selected, routedIDs: routingAccountIDs}, nil
 		}
 		logger.LegacyPrintf("service.gateway", "[ModelRouting] No routed accounts available for model=%s, falling back to normal selection", requestedModel)
 	}
@@ -2246,7 +2280,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 						_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 					}
 					if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && account.Platform == platform && (requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) {
-						return account, nil
+						return &legacyAccountChoice{Account: account, sticky: true}, nil
 					}
 				}
 			}
@@ -2351,12 +2385,12 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 		}
 	}
 
-	return selected, nil
+	return &legacyAccountChoice{Account: selected}, nil
 }
 
 // selectAccountWithMixedScheduling 选择账户（支持混合调度）
 // 查询原生平台账户 + 启用 mixed_scheduling 的 antigravity 账户
-func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, nativePlatform string) (*Account, error) {
+func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, nativePlatform string) (*legacyAccountChoice, error) {
 	preferOAuth := nativePlatform == PlatformGemini
 	routingAccountIDs := s.routingAccountIDsForRequest(ctx, groupID, requestedModel, nativePlatform)
 
@@ -2392,7 +2426,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 								if s.debugModelRoutingEnabled() {
 									logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy mixed routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), accountID)
 								}
-								return account, nil
+								return &legacyAccountChoice{Account: account, sticky: true}, nil
 							}
 						}
 					}
@@ -2494,7 +2528,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 			if s.debugModelRoutingEnabled() {
 				logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy mixed routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), selected.ID)
 			}
-			return selected, nil
+			return &legacyAccountChoice{Account: selected, routedIDs: routingAccountIDs}, nil
 		}
 		logger.LegacyPrintf("service.gateway", "[ModelRouting] No routed accounts available for model=%s, falling back to normal selection", requestedModel)
 	}
@@ -2513,7 +2547,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 					}
 					if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && (requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) && !s.isStickyAccountUpstreamRestricted(ctx, groupID, account, requestedModel) {
 						if account.Platform == nativePlatform || (account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled()) {
-							return account, nil
+							return &legacyAccountChoice{Account: account, sticky: true}, nil
 						}
 					}
 				}
@@ -2618,7 +2652,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 		}
 	}
 
-	return selected, nil
+	return &legacyAccountChoice{Account: selected}, nil
 }
 
 type selectionFailureStats struct {
