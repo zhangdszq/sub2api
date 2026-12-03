@@ -275,7 +275,7 @@ func TestGenerateSessionHash_ResponsesInputDoesNotOverrideHigherPrioritySources(
 		body := `{"system":[{"type":"text","text":"stable cache anchor","cache_control":{"type":"ephemeral"}}],"input":"hello"}`
 		first := mustParseResponsesSessionHashRequest(t, body, ctx)
 		second := mustParseResponsesSessionHashRequest(t, body, &SessionContext{ClientIP: "9.8.7.6", UserAgent: "other", APIKeyID: 2})
-		require.Equal(t, svc.GenerateSessionHash(first), svc.GenerateSessionHash(second))
+		require.NotEqual(t, svc.GenerateSessionHash(first), svc.GenerateSessionHash(second), "cached responses are scoped to the API key")
 	})
 }
 
@@ -461,7 +461,7 @@ func TestGenerateSessionHash_ArraySystemPrompt(t *testing.T) {
 	require.NotEmpty(t, h, "array system prompt should produce a hash")
 }
 
-func TestGenerateSessionHash_CacheControlOverridesSessionContext(t *testing.T) {
+func TestGenerateSessionHash_CacheControlIsKeyScoped(t *testing.T) {
 	svc := &GatewayService{}
 	system := []any{map[string]any{"type": "text", "text": "You are a tool-specific assistant.", "cache_control": map[string]any{"type": "ephemeral"}}}
 	body := anthropicSessionBody(system, []any{msg("user", "hello")}, "")
@@ -470,7 +470,9 @@ func TestGenerateSessionHash_CacheControlOverridesSessionContext(t *testing.T) {
 
 	h1 := svc.GenerateSessionHash(parsed1)
 	h2 := svc.GenerateSessionHash(parsed2)
-	require.Equal(t, h1, h2, "cache_control ephemeral has higher priority, SessionContext should not affect result")
+	require.NotEqual(t, h1, h2)
+	parsed2.SessionContext.APIKeyID = parsed1.SessionContext.APIKeyID
+	require.Equal(t, h1, svc.GenerateSessionHash(parsed2), "network and user agent may change within one conversation")
 }
 
 func TestGenerateSessionHash_EmptyMessages(t *testing.T) {
@@ -645,4 +647,130 @@ func TestGenerateSessionHash_GeminiEndToEnd(t *testing.T) {
 	parsed3 := mustParseGeminiSessionHashRequest(t, body, &SessionContext{ClientIP: "10.0.0.2", UserAgent: "gemini-cli/1.0", APIKeyID: 99})
 	h3 := svc.GenerateSessionHash(parsed3)
 	require.NotEqual(t, h, h3, "different user with same Gemini request should get different hash")
+}
+
+func TestGenerateSessionHash_ClaudeCodeSessionHeaderOverridesCacheControlAndMessages(t *testing.T) {
+	svc := &GatewayService{}
+	ctx := &SessionContext{
+		ClientIP:            "1.2.3.4",
+		UserAgent:           "llm-relay-audit/1.0.0",
+		APIKeyID:            7,
+		ClaudeCodeSessionID: "relay-win-abc123",
+	}
+
+	cold := mustParseSessionHashRequest(t, anthropicSessionBody(
+		[]any{map[string]any{"type": "text", "text": "prefix", "cache_control": map[string]any{"type": "ephemeral"}}},
+		[]any{msg("user", "Reply only OK.")},
+		"",
+	), ctx)
+	newTurn := mustParseSessionHashRequest(t, anthropicSessionBody(
+		[]any{map[string]any{"type": "text", "text": "prefix", "cache_control": map[string]any{"type": "ephemeral"}}},
+		[]any{
+			msg("user", "Reply only OK."),
+			msg("assistant", "OK"),
+			msg("user", []any{map[string]any{"type": "text", "text": "Reference C", "cache_control": map[string]any{"type": "ephemeral"}}}),
+		},
+		"",
+	), ctx)
+	moved := mustParseSessionHashRequest(t, anthropicSessionBody(
+		[]any{
+			map[string]any{"type": "text", "text": "prefix"},
+			map[string]any{"type": "text", "text": "A supplement", "cache_control": map[string]any{"type": "ephemeral"}},
+		},
+		[]any{msg("user", "Reply only OK.")},
+		"",
+	), ctx)
+
+	hCold := svc.GenerateSessionHash(cold)
+	hNewTurn := svc.GenerateSessionHash(newTurn)
+	hMoved := svc.GenerateSessionHash(moved)
+	require.NotEmpty(t, hCold)
+	require.Equal(t, hCold, hNewTurn)
+	require.Equal(t, hCold, hMoved)
+
+	// metadata.user_id still takes highest priority over X-Claude-Code-Session-Id.
+	metadata := "user_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2_account__session_123e4567-e89b-12d3-a456-426614174000"
+	withMetadata := mustParseSessionHashRequest(t, anthropicSessionBody("sys", []any{msg("user", "hi")}, metadata), ctx)
+	require.Equal(t, "123e4567-e89b-12d3-a456-426614174000", svc.GenerateSessionHash(withMetadata))
+
+	// Different API keys with the same header value do not collide.
+	otherKey := mustParseSessionHashRequest(t, anthropicSessionBody("sys", []any{msg("user", "hi")}, ""), &SessionContext{
+		ClientIP:            "1.2.3.4",
+		UserAgent:           "llm-relay-audit/1.0.0",
+		APIKeyID:            8,
+		ClaudeCodeSessionID: "relay-win-abc123",
+	})
+	require.NotEqual(t, hCold, svc.GenerateSessionHash(otherKey))
+}
+
+func TestGenerateSessionHash_SystemCachePrefixStableAcrossSlidingBreakpoints(t *testing.T) {
+	svc := &GatewayService{}
+	ctx := &SessionContext{ClientIP: "1.2.3.4", UserAgent: "llm-relay-audit/1.0.0", APIKeyID: 7}
+
+	cold := mustParseSessionHashRequest(t, anthropicSessionBody(
+		[]any{map[string]any{"type": "text", "text": "Library archive prefix", "cache_control": map[string]any{"type": "ephemeral"}}},
+		[]any{msg("user", "Reply only OK.")},
+		"",
+	), ctx)
+	newTurn := mustParseSessionHashRequest(t, anthropicSessionBody(
+		[]any{map[string]any{"type": "text", "text": "Library archive prefix", "cache_control": map[string]any{"type": "ephemeral"}}},
+		[]any{
+			msg("user", "Reply only OK."),
+			msg("assistant", "OK"),
+			msg("user", []any{map[string]any{"type": "text", "text": "Reference C", "cache_control": map[string]any{"type": "ephemeral"}}}),
+		},
+		"",
+	), ctx)
+	moved := mustParseSessionHashRequest(t, anthropicSessionBody(
+		[]any{
+			map[string]any{"type": "text", "text": "Library archive prefix"},
+			map[string]any{"type": "text", "text": "A supplement", "cache_control": map[string]any{"type": "ephemeral"}},
+		},
+		[]any{msg("user", "Reply only OK.")},
+		"",
+	), ctx)
+	keepOld := mustParseSessionHashRequest(t, anthropicSessionBody(
+		[]any{
+			map[string]any{"type": "text", "text": "Library archive prefix", "cache_control": map[string]any{"type": "ephemeral"}},
+			map[string]any{"type": "text", "text": "B supplement", "cache_control": map[string]any{"type": "ephemeral"}},
+		},
+		[]any{msg("user", "Reply only OK.")},
+		"",
+	), ctx)
+
+	hCold := svc.GenerateSessionHash(cold)
+	require.NotEmpty(t, hCold)
+	require.Equal(t, hCold, svc.GenerateSessionHash(newTurn))
+	require.Equal(t, hCold, svc.GenerateSessionHash(moved))
+	require.Equal(t, hCold, svc.GenerateSessionHash(keepOld))
+}
+
+func TestGenerateSessionHash_CacheBreakpointsDoNotIdentifyConversations(t *testing.T) {
+	const marked = `,"cache_control":{"type":"ephemeral"}`
+	ctx := &SessionContext{APIKeyID: 17}
+	hash := func(systemMarker, userMarker, userText string) string {
+		body := `{"system":[{"type":"text","text":"Shared template"` + systemMarker +
+			`}],"messages":[{"role":"user","content":[{"type":"text","text":"` + userText + `"` + userMarker + `}]}]}`
+		return (&GatewayService{}).GenerateSessionHash(mustParseSessionHashRequest(t, body, ctx))
+	}
+	first := hash(marked, "", "Project A")
+	require.Equal(t, first, hash(marked, marked, "Project A"))
+	require.Equal(t, first, hash("", marked, "Project A"))
+	require.NotEqual(t, first, hash(marked, "", "Project B"))
+	ctx.APIKeyID++
+	require.NotEqual(t, first, hash(marked, "", "Project A"))
+}
+
+func TestGenerateSessionHash_CachedMultimodalFirstMessage(t *testing.T) {
+	const system = `"system":[{"type":"text","text":"Shared template","cache_control":{"type":"ephemeral"}}]`
+	hash := func(content string) string {
+		body := "{" + system + `,"messages":[{"role":"user","content":` + content + `}]}`
+		return (&GatewayService{}).GenerateSessionHash(mustParseSessionHashRequest(t, body, &SessionContext{APIKeyID: 18}))
+	}
+	require.Equal(t, hash(`"hello"`), hash(`[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]`))
+	photoA := hash(`[{"type":"text","text":"Describe this"},{"type":"image","source":{"type":"url","url":"https://example.org/a.jpg"}}]`)
+	reordered := hash(`[{"type":"text","text":"Describe this"},{"source":{"url":"https://example.org/a.jpg","type":"url"},"type":"image","cache_control":{"type":"ephemeral"}}]`)
+	photoB := hash(`[{"type":"text","text":"Describe this"},{"type":"image","source":{"type":"url","url":"https://example.org/b.jpg"}}]`)
+	require.Equal(t, photoA, reordered)
+	require.NotEqual(t, photoA, photoB)
 }

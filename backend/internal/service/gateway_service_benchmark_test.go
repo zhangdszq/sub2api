@@ -202,14 +202,13 @@ func BenchmarkOpenAIResponses_LargeInputFunctionCallValidation(b *testing.B) {
 	}
 }
 
-// BenchmarkExtractCacheableContent_System 关注字符串拼接路径的性能。
-func BenchmarkExtractCacheableContent_System(b *testing.B) {
-	svc := &GatewayService{}
+// BenchmarkCacheAnchoredSessionHash_System measures routing with system cache breakpoints.
+func BenchmarkCacheAnchoredSessionHash_System(b *testing.B) {
 	req := buildSystemCacheableRequest(12)
 
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		benchmarkStringSink = svc.extractCacheableContent(req)
+		benchmarkStringSink = cacheAnchoredSessionHash(req)
 	}
 }
 

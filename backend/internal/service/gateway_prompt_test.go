@@ -521,7 +521,7 @@ func TestRewriteSystemForNonClaudeCodeWithPromptBlocks_UsesConfiguredBlocks(t *t
 		]
 	}`
 
-	result := rewriteSystemForNonClaudeCodeWithPromptBlocks(body, "Project instructions", "", blocks)
+	result := rewriteSystemForNonClaudeCodeWithPromptBlocks(body, "Project instructions", "", "", blocks)
 
 	system := gjson.GetBytes(result, "system")
 	require.True(t, system.IsArray())
@@ -590,4 +590,36 @@ func TestRewriteSystemForNonClaudeCode_PreservesMultiBlockBoundariesAndBreakpoin
 	require.Equal(t, "1h", gjson.GetBytes(keepOldOut, "messages.0.content.0.cache_control.ttl").String())
 	require.Equal(t, "Appended tail block", gjson.GetBytes(keepOldOut, "messages.0.content.1.text").String())
 	require.Equal(t, "5m", gjson.GetBytes(keepOldOut, "messages.0.content.1.cache_control.ttl").String())
+}
+
+func TestFableSystemBlocksPreserveAdminConfiguration(t *testing.T) {
+	const body = `{"model":"claude-fable-5-1","messages":[{"role":"user","content":"hello"}]}`
+	const configured = `{"blocks":[
+		{"type":"text","text":"Use metric units","cache_control":{"type":"ephemeral","ttl":"1h"}},
+		{"type":"text","text":"Skip me","enabled":false},
+		{"type":"text","text":"{claude_code_expansion_prompt}"},
+		{"type":"text","text":"Round to two decimals"}
+	]}`
+	render := func(model, expansion, blocks string) []gjson.Result {
+		out := rewriteSystemForNonClaudeCodeWithPromptBlocks([]byte(body), nil, model, expansion, blocks)
+		return gjson.GetBytes(out, "system").Array()
+	}
+	fable := render("claude-fable-5-1", "", configured)
+	require.Len(t, fable, 2)
+	require.Equal(t, "Use metric units", fable[0].Get("text").String())
+	require.Equal(t, "1h", fable[0].Get("cache_control.ttl").String())
+	require.Equal(t, "Round to two decimals", fable[1].Get("text").String())
+	custom := render("claude-fable-5-1", "Use short sentences", configured)
+	require.Len(t, custom, 3)
+	require.Equal(t, "Use short sentences", custom[1].Get("text").String())
+	other := render("claude-sonnet-5-5", "", configured)
+	require.Len(t, other, 3)
+	require.Equal(t, claudeCodeSystemPromptExpansion, other[1].Get("text").String())
+
+	// The admin UI serializes its default expansion preset as literal text.
+	literal, err := json.Marshal([]map[string]string{{"type": "text", "text": claudeCodeSystemPromptExpansion}, {"type": "text", "text": "Use metric units"}})
+	require.NoError(t, err)
+	fable = render("claude-fable-5", "", string(literal))
+	require.Len(t, fable, 1)
+	require.Equal(t, "Use metric units", fable[0].Get("text").String())
 }

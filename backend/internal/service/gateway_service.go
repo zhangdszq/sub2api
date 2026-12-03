@@ -1018,10 +1018,20 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 		)
 	}
 
+	// 1.5 次高优先级：客户端显式传入的 X-Claude-Code-Session-Id 请求头
+	// 同一对话的多轮/滑动缓存断点请求会携带相同会话头，必须稳定粘在同一个上游账号上。
+	if parsed.SessionContext != nil && parsed.SessionContext.ClaudeCodeSessionID != "" {
+		seed := "cc-session:" + strconv.FormatInt(parsed.SessionContext.APIKeyID, 10) + "|" + parsed.SessionContext.ClaudeCodeSessionID
+		hash := s.hashContent(seed)
+		slog.Info("sticky.hash_source",
+			"source", "claude_code_session_header",
+			"hash", hash,
+		)
+		return hash
+	}
+
 	// 2. 提取带 cache_control: {type: "ephemeral"} 的内容
-	cacheableContent := s.extractCacheableContent(parsed)
-	if cacheableContent != "" {
-		hash := s.hashContent(cacheableContent)
+	if hash := cacheAnchoredSessionHash(parsed); hash != "" {
 		slog.Info("sticky.hash_source",
 			"source", "cacheable_content",
 			"hash", hash,
@@ -1170,16 +1180,66 @@ func (s *GatewayService) SaveAnthropicSession(_ context.Context, groupID int64, 
 	return nil
 }
 
-func (s *GatewayService) extractCacheableContent(parsed *ParsedRequest) string {
-	if parsed == nil {
-		return ""
+// A cache breakpoint opts the conversation into stable routing. Its position and
+// TTL may move from turn to turn, so neither is part of the routing key.
+func cacheAnchoredSessionHash(parsed *ParsedRequest) string {
+	system := parseRawJSONView(parsed.SystemRaw())
+	messages := parseRawJSONView(parsed.MessagesRaw())
+	const marker = `#(cache_control.type=="ephemeral")`
+	if !system.Get(marker).Exists() {
+		marked := false
+		messages.ForEach(func(_, message gjson.Result) bool {
+			marked = message.Get("content." + marker).Exists()
+			return !marked
+		})
+		if !marked {
+			return ""
+		}
 	}
 
-	systemText := extractCacheableTextFromSystemRaw(parsed.SystemRaw())
-	if messageText := extractCacheableTextFromMessagesRaw(parsed.MessagesRaw()); messageText != "" {
-		return messageText
+	digest := xxhash.New()
+	writeField := func(value string) {
+		_, _ = digest.WriteString(strconv.Itoa(len(value)))
+		_, _ = digest.WriteString(":")
+		_, _ = digest.WriteString(value)
 	}
-	return systemText
+	writeField("cache-session-v2")
+	var keyID int64
+	if parsed.SessionContext != nil {
+		keyID = parsed.SessionContext.APIKeyID
+	}
+	writeField(strconv.FormatInt(keyID, 10))
+	// The initial system block survives clients appending later system instructions.
+	if system.IsArray() {
+		system = system.Get(`#(text!="").text`)
+	}
+	writeField(system.String())
+
+	content := messages.Get(`#(role=="user").content`)
+	switch {
+	case content.Type == gjson.String:
+		writeField("text")
+		writeField(content.String())
+	case content.IsArray():
+		content.ForEach(func(_, block gjson.Result) bool {
+			if block.Get("type").String() == "text" {
+				writeField("text")
+				writeField(block.Get("text").String())
+			} else {
+				// Media and tool results also distinguish conversations. Exclude
+				// the mutable marker and normalize JSON field order.
+				blockJSON, _ := sjson.Delete(block.Raw, "cache_control")
+				writeField("block")
+				writeField(normalizeCompatSeedJSON(json.RawMessage(blockJSON)))
+			}
+			return true
+		})
+	default:
+		var input strings.Builder
+		appendResponsesSessionAnchorFromRaw(&input, parsed.InputRaw())
+		writeField(input.String())
+	}
+	return strconv.FormatUint(digest.Sum64(), 36)
 }
 
 func parseRawJSONView(raw []byte) gjson.Result {
@@ -1316,51 +1376,6 @@ func appendResponsesContentText(builder *strings.Builder, content gjson.Result) 
 		}
 		return true
 	})
-}
-
-func extractCacheableTextFromSystemRaw(raw []byte) string {
-	system := parseRawJSONView(raw)
-	if !system.IsArray() {
-		return ""
-	}
-	var builder strings.Builder
-	system.ForEach(func(_, part gjson.Result) bool {
-		if part.Get("cache_control.type").String() == "ephemeral" {
-			if text := part.Get("text").String(); text != "" {
-				_, _ = builder.WriteString(text)
-			}
-		}
-		return true
-	})
-	return builder.String()
-}
-
-func extractCacheableTextFromMessagesRaw(raw []byte) string {
-	messages := parseRawJSONView(raw)
-	if !messages.IsArray() {
-		return ""
-	}
-	var text string
-	messages.ForEach(func(_, msg gjson.Result) bool {
-		content := msg.Get("content")
-		if !content.IsArray() {
-			return true
-		}
-		found := false
-		content.ForEach(func(_, part gjson.Result) bool {
-			if part.Get("cache_control.type").String() == "ephemeral" {
-				found = true
-				return false
-			}
-			return true
-		})
-		if found {
-			text = extractTextFromContentRaw(content)
-			return false
-		}
-		return true
-	})
-	return text
 }
 
 func (s *GatewayService) hashContent(content string) string {

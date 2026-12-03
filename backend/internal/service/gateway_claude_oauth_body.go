@@ -394,8 +394,7 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 
 	systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
 	if systemPromptInjectionEnabled {
-		systemPromptBlocks = claudeOAuthSystemPromptBlocksForModel(model, systemPromptBlocks)
-		body = rewriteSystemForNonClaudeCodeWithPromptBlocks(body, normalizeSystemParam(systemRaw), systemPrompt, systemPromptBlocks)
+		body = rewriteSystemForNonClaudeCodeWithPromptBlocks(body, normalizeSystemParam(systemRaw), model, systemPrompt, systemPromptBlocks)
 	}
 
 	normalizeOpts := claudeOAuthNormalizeOptions{}
@@ -683,11 +682,11 @@ func injectClaudeCodePrompt(body []byte, system any) []byte {
 // 无法通过检测，因为后续内容仍为非 Claude Code 格式。
 // 策略：将原始 system prompt 提取并注入为 user/assistant 消息对，system 仅保留 Claude Code 标识。
 func rewriteSystemForNonClaudeCode(body []byte, system any) []byte {
-	return rewriteSystemForNonClaudeCodeWithPromptBlocks(body, system, "", "")
+	return rewriteSystemForNonClaudeCodeWithPromptBlocks(body, system, "", "", "")
 }
 
 func rewriteSystemForNonClaudeCodeWithPrompt(body []byte, system any, expansionPrompt string) []byte {
-	return rewriteSystemForNonClaudeCodeWithPromptBlocks(body, system, expansionPrompt, "")
+	return rewriteSystemForNonClaudeCodeWithPromptBlocks(body, system, "", expansionPrompt, "")
 }
 
 type claudeOAuthSystemPromptBlockConfig struct {
@@ -699,24 +698,6 @@ type claudeOAuthSystemPromptBlockConfig struct {
 
 type claudeOAuthSystemPromptBlocksEnvelope struct {
 	Blocks []claudeOAuthSystemPromptBlockConfig `json:"blocks"`
-}
-
-// claudeFableOAuthSystemPromptBlocks keeps the Claude Code identity required by
-// OAuth credentials without the generic CLI expansion block. Fable 5 rejects
-// that expansion upstream with stop_reason=refusal and zero output tokens,
-// while the native billing + identity shape is accepted. Original client
-// system instructions are still migrated into the message history by
-// rewriteSystemForNonClaudeCodeWithPromptBlocks.
-const claudeFableOAuthSystemPromptBlocks = `[
-	{"type":"text","text":"{billing_header}"},
-	{"type":"text","text":"{claude_code_system_prompt}"}
-]`
-
-func claudeOAuthSystemPromptBlocksForModel(model, configured string) string {
-	if isAnthropicFableModel(model) {
-		return claudeFableOAuthSystemPromptBlocks
-	}
-	return configured
 }
 
 func defaultClaudeOAuthExpansionPrompt(expansionPrompt string) string {
@@ -814,7 +795,7 @@ func defaultClaudeOAuthSystemPromptBlockConfig() []claudeOAuthSystemPromptBlockC
 	}
 }
 
-func buildClaudeOAuthSystemPromptBlocksJSON(body []byte, expansionPrompt string, blocksConfig string) ([][]byte, error) {
+func buildClaudeOAuthSystemPromptBlocksJSON(body []byte, model, expansionPrompt, blocksConfig string) ([][]byte, error) {
 	blocks, err := parseClaudeOAuthSystemPromptBlocksConfig(blocksConfig)
 	if err != nil {
 		return nil, err
@@ -839,7 +820,9 @@ func buildClaudeOAuthSystemPromptBlocksJSON(body []byte, expansionPrompt string,
 		if err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(text) == "" {
+		// Fable omits the built-in expansion. Preserve administrator-defined
+		// instructions, their order, and their individual cache settings.
+		if strings.TrimSpace(text) == "" || (isAnthropicFableModel(model) && strings.TrimSpace(text) == claudeCodeSystemPromptExpansion) {
 			continue
 		}
 		cacheControl, err := decodeClaudeOAuthSystemPromptCacheControl(block.CacheControl)
@@ -917,7 +900,7 @@ func extractSystemBlocksForMigration(system any) []migratedSystemBlock {
 	}
 }
 
-func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, expansionPrompt string, blocksConfig string) []byte {
+func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, model, expansionPrompt, blocksConfig string) []byte {
 	system = normalizeSystemParam(system)
 	expansionPrompt = defaultClaudeOAuthExpansionPrompt(expansionPrompt)
 
@@ -936,10 +919,10 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, expa
 	//    缺失 billing block 的系统 payload 是 Anthropic 判定第三方的关键信号之一
 	//    （真实 CLI 每个请求都带）。新版 CLI 已取消 cch=... 签名字段，故 block 不再注入
 	//    cch（见 buildBillingAttributionText）。
-	systemBlocks, blockErr := buildClaudeOAuthSystemPromptBlocksJSON(body, expansionPrompt, blocksConfig)
+	systemBlocks, blockErr := buildClaudeOAuthSystemPromptBlocksJSON(body, model, expansionPrompt, blocksConfig)
 	if blockErr != nil {
 		logger.LegacyPrintf("service.gateway", "Warning: failed to build configured Claude OAuth system blocks: %v", blockErr)
-		systemBlocks, blockErr = buildClaudeOAuthSystemPromptBlocksJSON(body, expansionPrompt, "")
+		systemBlocks, blockErr = buildClaudeOAuthSystemPromptBlocksJSON(body, model, expansionPrompt, "")
 	}
 	if blockErr != nil {
 		logger.LegacyPrintf("service.gateway", "Warning: failed to build default Claude OAuth system blocks: %v", blockErr)

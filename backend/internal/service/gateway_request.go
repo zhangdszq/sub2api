@@ -46,12 +46,13 @@ var (
 )
 
 // SessionContext 粘性会话上下文，用于区分不同来源的请求。
-// 仅在 GenerateSessionHash 第 3 级 fallback（消息内容 hash）时混入，
-// 避免不同用户发送相同消息产生相同 hash 导致账号集中。
+// APIKeyID isolates derived routing keys. ClientIP and UserAgent distinguish
+// requests in the full-message fallback when no stable cache or session signal exists.
 type SessionContext struct {
-	ClientIP  string
-	UserAgent string
-	APIKeyID  int64
+	ClientIP            string
+	UserAgent           string
+	APIKeyID            int64
+	ClaudeCodeSessionID string
 }
 
 type jsonRange struct {
