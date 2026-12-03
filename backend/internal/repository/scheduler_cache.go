@@ -1544,6 +1544,15 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"rpm_sticky_buffer",
 		"max_sessions",
 		"session_idle_timeout_minutes",
+		// AnyToken Pro/Max 双层号池抗封调度字段必须进入调度快照投影，否则选号、
+		// 模型专线并发上限、账号级粘性 TTL、软休眠水位与风控闸门会在缓存路径失效。
+		"anytoken_dual_pool_enabled",
+		"anytoken_pool_tier",
+		"account_scheduling_threshold",
+		"sticky_session_ttl_minutes",
+		"risk_gate_max_priority",
+		"model_priority_overrides",
+		"model_concurrency_limits",
 		"openai_oauth_responses_websockets_v2_enabled",
 		"openai_oauth_responses_websockets_v2_mode",
 		"openai_apikey_responses_websockets_v2_enabled",

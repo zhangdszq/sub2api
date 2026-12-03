@@ -539,7 +539,6 @@ func (r *accountRepository) updateLockedAccount(
 	builder := client.Account.UpdateOneID(account.ID).
 		SetPlatform(account.Platform).
 		SetType(account.Type).
-		SetCredentials(normalizeJSONMap(account.Credentials)).
 		SetExtra(extra).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
@@ -547,6 +546,12 @@ func (r *accountRepository) updateLockedAccount(
 		SetErrorMessage(account.ErrorMessage).
 		SetSchedulable(schedulable).
 		SetAutoPauseOnExpired(account.AutoPauseOnExpired)
+
+	// 策略/元数据局部更新（未传 credentials）禁止回写内存快照里的旧 credentials，
+	// 防止与后台并发 OAuth token 刷新产生竞态覆写。
+	if !settings.SkipCredentialsUpdate {
+		builder.SetCredentials(normalizeJSONMap(account.Credentials))
+	}
 
 	if settings.SetName {
 		builder.SetName(account.Name)

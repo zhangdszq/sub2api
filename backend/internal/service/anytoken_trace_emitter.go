@@ -57,6 +57,12 @@ type AnyTokenTracePayload struct {
 	ClientIP            string  `json:"client_ip,omitempty"`
 	StatusCode          int     `json:"status_code"`
 	StatusText          string  `json:"status_text"`
+	PoolTier            string  `json:"pool_tier,omitempty"`
+	IsOverflow          bool    `json:"is_overflow,omitempty"`
+	IsOpusDedicated     bool    `json:"is_opus_dedicated,omitempty"`
+	FailoverCount       int     `json:"failover_count,omitempty"`
+	RiskGateBlocked     bool    `json:"risk_gate_blocked,omitempty"`
+	BlockReason         string  `json:"block_reason,omitempty"`
 	CalledAt            string  `json:"called_at"`
 }
 
@@ -118,6 +124,12 @@ func newAnyTokenTraceEmitter(endpoint, token string, client *http.Client) *anyTo
 // EmitAnyTokenTrace asynchronously pushes a completed UsageLog to AnyToken's
 // end-to-end trace ingestion endpoint. No-op when ANYTOKEN_BRIDGE_URL is unset.
 func EmitAnyTokenTrace(log *UsageLog) {
+	EmitAnyTokenTraceWithContext(context.Background(), log)
+}
+
+// EmitAnyTokenTraceWithContext is like EmitAnyTokenTrace and enriches the
+// payload with dual-pool scheduling telemetry from ctx when present.
+func EmitAnyTokenTraceWithContext(ctx context.Context, log *UsageLog) {
 	if log == nil {
 		return
 	}
@@ -125,11 +137,79 @@ func EmitAnyTokenTrace(log *UsageLog) {
 	if e == nil {
 		return
 	}
-	payload := buildAnyTokenTracePayload(log)
+	payload := buildAnyTokenTracePayloadWithContext(ctx, log)
 	select {
 	case e.ch <- payload:
 	default:
 		slog.Warn("anytoken trace queue full, dropping trace", "trace_id", payload.TraceID)
+	}
+}
+
+// EmitAnyTokenBlockedTrace asynchronously reports a terminally blocked request
+// prevented by the dual-pool risk/compliance gate.
+func EmitAnyTokenBlockedTrace(apiKey *APIKey, account *Account, model string, clientIP string, statusCode int, failoverCount int, blockReason string) {
+	e := getAnyTokenEmitter()
+	if e == nil {
+		return
+	}
+	traceID := fmt.Sprintf("gate-%d-%d", time.Now().UnixNano(), failoverCount)
+	payload := AnyTokenTracePayload{
+		TraceID:         traceID,
+		Model:           strings.TrimSpace(model),
+		ClientIP:        strings.TrimSpace(clientIP),
+		StatusCode:      statusCode,
+		StatusText:      fmt.Sprintf("%d RISK_GATE_BLOCKED", statusCode),
+		PoolTier:        "PRO",
+		FailoverCount:   failoverCount,
+		RiskGateBlocked: true,
+		BlockReason:     strings.TrimSpace(blockReason),
+		CalledAt:        time.Now().UTC().Format(time.RFC3339),
+	}
+	if apiKey != nil {
+		payload.Sub2ApiAPIKeyID = apiKey.ID
+		payload.Sub2ApiUserID = apiKey.UserID
+		payload.APIKeyName = strings.TrimSpace(apiKey.Name)
+		payload.APIKeyPrefix = maskAnyTokenAPIKey(apiKey.Key)
+		payload.Sub2ApiGroupID = apiKey.GroupID
+		if apiKey.Group != nil {
+			payload.ClusterCode = strings.TrimSpace(apiKey.Group.Name)
+		}
+	}
+	if account != nil {
+		payload.Sub2ApiAccountID = account.ID
+		payload.SourceAccountCode = strings.TrimSpace(account.Name)
+		payload.SourceAccountEmail = strings.TrimSpace(account.Name)
+		if tier := account.GetPoolTier(); tier != "" {
+			payload.PoolTier = tier
+		}
+		if account.Extra != nil {
+			if id, ok := anyTokenExtraInt64(account.Extra, "anytoken_account_id"); ok {
+				payload.SourceAccountID = &id
+			}
+			if v := anyTokenExtraStr(account.Extra, "anytoken_account_code"); v != "" {
+				payload.SourceAccountCode = v
+			}
+			if v := anyTokenExtraStr(account.Extra, "anytoken_email"); v != "" {
+				payload.SourceAccountEmail = v
+			}
+			if v := anyTokenExtraStr(account.Extra, "anytoken_plan"); v != "" {
+				payload.SourceAccountPlan = v
+			}
+			if v := anyTokenExtraStr(account.Extra, "anytoken_egress_ip"); v != "" {
+				payload.SourceEgressIP = v
+			}
+			if v := anyTokenExtraStr(account.Extra, "anytoken_region"); v != "" {
+				payload.SourceRegion = v
+			}
+			if v := anyTokenExtraStr(account.Extra, "anytoken_cluster_code"); v != "" && payload.ClusterCode == "" {
+				payload.ClusterCode = v
+			}
+		}
+	}
+	select {
+	case e.ch <- payload:
+	default:
+		slog.Warn("anytoken trace queue full, dropping risk-gate trace", "trace_id", payload.TraceID)
 	}
 }
 
@@ -185,6 +265,10 @@ func (e *anyTokenTraceEmitter) deliverWithRetry(payload AnyTokenTracePayload) {
 }
 
 func buildAnyTokenTracePayload(u *UsageLog) AnyTokenTracePayload {
+	return buildAnyTokenTracePayloadWithContext(context.Background(), u)
+}
+
+func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyTokenTracePayload {
 	traceID := strings.TrimSpace(u.RequestID)
 	if traceID == "" {
 		if u.ID > 0 {
@@ -284,6 +368,30 @@ func buildAnyTokenTracePayload(u *UsageLog) AnyTokenTracePayload {
 		calledAt = time.Now()
 	}
 
+	poolTier := ""
+	if u.Account != nil {
+		poolTier = u.Account.GetPoolTier()
+	}
+	if poolTier == "" {
+		if strings.Contains(strings.ToLower(sourcePlan), "pro") {
+			poolTier = "PRO"
+		} else {
+			poolTier = "MAX"
+		}
+	}
+
+	meta, hasMeta := DualPoolTraceMetaFromContext(ctx)
+	isDualPool := u.Account != nil && u.Account.IsDualPoolEnabled()
+	isDedicated := meta.IsOpusDedicated
+	isOverflow := meta.IsOverflow
+	if !hasMeta && isDualPool && poolTier == "MAX" && u.Account != nil {
+		if u.Account.IsModelDedicatedLane(model) {
+			isDedicated = true
+		} else {
+			isOverflow = true
+		}
+	}
+
 	return AnyTokenTracePayload{
 		TraceID:             traceID,
 		Sub2ApiUsageID:      u.ID,
@@ -315,6 +423,12 @@ func buildAnyTokenTracePayload(u *UsageLog) AnyTokenTracePayload {
 		ClientIP:            clientIP,
 		StatusCode:          200,
 		StatusText:          "200 OK",
+		PoolTier:            poolTier,
+		IsOverflow:          isOverflow,
+		IsOpusDedicated:     isDedicated,
+		FailoverCount:       meta.FailoverCount,
+		RiskGateBlocked:     false,
+		BlockReason:         "",
 		CalledAt:            calledAt.UTC().Format(time.RFC3339),
 	}
 }

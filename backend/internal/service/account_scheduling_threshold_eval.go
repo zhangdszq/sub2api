@@ -121,14 +121,20 @@ func resolveEffectiveAccountSchedulingThreshold(account *Account, thresholds map
 }
 
 func accountSchedulingThresholdOverride(account *Account) (int, bool) {
-	if account == nil || len(account.Credentials) == 0 {
+	if account == nil {
 		return 0, false
 	}
-	raw, ok := account.Credentials[accountSchedulingThresholdCredentialKey]
-	if !ok {
-		return 0, false
+	if len(account.Credentials) > 0 {
+		if raw, ok := account.Credentials[accountSchedulingThresholdCredentialKey]; ok {
+			return parseAccountSchedulingThresholdValue(raw)
+		}
 	}
-	return parseAccountSchedulingThresholdValue(raw)
+	if len(account.Extra) > 0 {
+		if raw, ok := account.Extra[accountSchedulingThresholdCredentialKey]; ok {
+			return parseAccountSchedulingThresholdValue(raw)
+		}
+	}
+	return 0, false
 }
 
 func parseAccountSchedulingThresholdValue(raw any) (int, bool) {

@@ -1073,33 +1073,53 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 
 // BindStickySession sets session -> account binding with standard TTL.
 func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
+	return s.BindStickySessionWithTTL(ctx, groupID, sessionHash, accountID, stickySessionTTL)
+}
+
+// BindStickySessionWithTTL sets session -> account binding with a custom TTL.
+func (s *GatewayService) BindStickySessionWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return nil
 	}
-	return s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, stickySessionTTL)
+	if ttl <= 0 {
+		ttl = stickySessionTTL
+	}
+	return s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, ttl)
+}
+
+// BindStickySessionForAccount sets session -> account binding using the
+// account's configured sticky session TTL (falling back to stickySessionTTL).
+func (s *GatewayService) BindStickySessionForAccount(ctx context.Context, groupID *int64, sessionHash string, account *Account) error {
+	if account == nil {
+		return nil
+	}
+	return s.BindStickySessionWithTTL(ctx, groupID, sessionHash, account.ID, account.GetStickySessionTTL())
 }
 
 // BindStickySessionUnlessRebound writes the terminal session -> account binding
-// unless another request rebound the key while this one was forwarding. The
-// write only covers values this request may have written itself: a missing key,
-// accountID (only the TTL is refreshed) and the accounts it failed over from.
-// Any other value belongs to another request and survives. Caches without the
-// compare capability fall back to the unconditional write.
+// unless another request rebound the key while this one was forwarding.
 func (s *GatewayService) BindStickySessionUnlessRebound(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64) error {
+	return s.BindStickySessionUnlessReboundWithTTL(ctx, groupID, sessionHash, accountID, replaceableAccountIDs, stickySessionTTL)
+}
+
+// BindStickySessionUnlessReboundWithTTL is the per-account TTL variant of
+// BindStickySessionUnlessRebound.
+func (s *GatewayService) BindStickySessionUnlessReboundWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) error {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return nil
 	}
+	if ttl <= 0 {
+		ttl = stickySessionTTL
+	}
 	if cache, ok := s.cache.(GatewayStickySessionCompareCache); ok {
-		_, err := cache.CompareAndBindSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, replaceableAccountIDs, stickySessionTTL)
+		_, err := cache.CompareAndBindSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, replaceableAccountIDs, ttl)
 		return err
 	}
-	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
+	return s.BindStickySessionWithTTL(ctx, groupID, sessionHash, accountID, ttl)
 }
 
 // bindGatewayStickySessionDuringSelection preserves the normal eager sticky
-// behavior unless a profit gate is installed. Profit-controlled requests bind
-// only after the terminal post-slot check, otherwise a rejected candidate could
-// overwrite a healthy pre-existing sticky binding.
+// behavior unless a profit gate is installed.
 func (s *GatewayService) bindGatewayStickySessionDuringSelection(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
 	if gatewayProfitControlGateActive(ctx) {
 		return nil
@@ -1107,29 +1127,39 @@ func (s *GatewayService) bindGatewayStickySessionDuringSelection(ctx context.Con
 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
 }
 
-// BindStickySessionAfterProfitAdmission records a terminally admitted
-// account. Without a profit gate it preserves the pre-existing eager binding
-// behavior at the handler bind points. With a gate it never replaces a
-// different binding that already exists: a temporarily ineligible sticky
-// account remains bound and automatically becomes eligible again if its
-// account rate recovers.
+func (s *GatewayService) bindGatewayStickySessionForAccountDuringSelection(ctx context.Context, groupID *int64, sessionHash string, account *Account) error {
+	if account == nil || gatewayProfitControlGateActive(ctx) {
+		return nil
+	}
+	return s.BindStickySessionForAccount(ctx, groupID, sessionHash, account)
+}
+
+// BindStickySessionAfterProfitAdmission records a terminally admitted account.
 func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
+	return s.BindStickySessionAfterProfitAdmissionWithTTL(ctx, groupID, sessionHash, accountID, stickySessionTTL)
+}
+
+// BindStickySessionAfterProfitAdmissionWithTTL is the per-account TTL variant
+// of BindStickySessionAfterProfitAdmission.
+func (s *GatewayService) BindStickySessionAfterProfitAdmissionWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return nil
 	}
+	if ttl <= 0 {
+		ttl = stickySessionTTL
+	}
 	if !gatewayProfitControlGateActive(ctx) {
-		return s.BindStickySession(ctx, groupID, sessionHash, accountID)
+		return s.BindStickySessionWithTTL(ctx, groupID, sessionHash, accountID, ttl)
 	}
 	existingAccountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 	if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
-		// 读失败时无法判断既有绑定，保守跳过而不是冒着覆盖健康绑定的风险写入。
 		slog.Warn("profit_control_sticky_binding_read_failed", "group_id", derefGroupID(groupID), "account_id", accountID, "error", err)
 		return nil
 	}
 	if existingAccountID > 0 && existingAccountID != accountID {
 		return nil
 	}
-	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
+	return s.BindStickySessionWithTTL(ctx, groupID, sessionHash, accountID, ttl)
 }
 
 // GetCachedSessionAccountID retrieves the account ID bound to a sticky session.

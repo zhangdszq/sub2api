@@ -142,6 +142,7 @@ type AccountBillingSettingsUpdate struct {
 	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
 	RateMultiplier                                  *float64
 	SetName, SetNotes                               bool
+	SkipCredentialsUpdate                           bool
 }
 
 type AccountBillingSettingsRepository interface {

@@ -139,6 +139,12 @@ type FailoverState struct {
 	profitVetoedAccountIDs map[int64]struct{}
 	// profitVetoCount 本次请求累计的利润否决次数，用于 maxProfitVetoAttempts 上限。
 	profitVetoCount int
+
+	// 双层号池抗封溢流闸门：将账号层级访问约束与模型优先级排序解耦。
+	// RiskGateTriggered 仅表示中途触发过风控约束；只有请求最终被拦截终止时才记为 risk_gate_blocked。
+	RiskGateConstraint *service.DualPoolRiskGateConstraint
+	RiskGateTriggered  bool
+	BlockReason        string
 }
 
 // NewFailoverState 创建 failover 状态
@@ -186,6 +192,87 @@ func (s *FailoverState) allExclusionsAreProfitVetoed() bool {
 		}
 	}
 	return true
+}
+
+// SelectionContext applies the active dual-pool risk-gate access constraint
+// (if any) to the selection context.
+func (s *FailoverState) SelectionContext(ctx context.Context) context.Context {
+	if s == nil || s.RiskGateConstraint == nil {
+		return ctx
+	}
+	return service.WithDualPoolRiskGateConstraint(ctx, *s.RiskGateConstraint)
+}
+
+// BuildDualPoolTraceMeta produces accurate trace telemetry for a completed
+// (HTTP 200) forward. Mid-request risk-gate triggers that later succeeded on
+// another same-tier account are NEVER reported as risk_gate_blocked.
+func (s *FailoverState) BuildDualPoolTraceMeta(account *service.Account, reqModel string) service.DualPoolTraceMeta {
+	dualEnabled := account != nil && account.IsDualPoolEnabled()
+	isMax := account != nil && account.GetPoolTier() == "MAX"
+	isDedicated := dualEnabled && isMax && account.IsModelDedicatedLane(reqModel)
+	isOverflow := dualEnabled && isMax && !isDedicated
+	switches := 0
+	triggered := false
+	if s != nil {
+		switches = s.SwitchCount
+		triggered = s.RiskGateTriggered
+	}
+	return service.DualPoolTraceMeta{
+		FailoverCount:     switches,
+		IsOverflow:        isOverflow,
+		IsOpusDedicated:   isDedicated,
+		RiskGateTriggered: triggered,
+		RiskGateBlocked:   false,
+	}
+}
+
+// ApplyDualPoolRiskGate evaluates whether an upstream failover error must
+// immediately terminate retries (deterministic content/usage policy refusal)
+// or tighten the tier access constraint so front-line Pro risk/auth errors
+// cannot escalate into the protected Max backup pool.
+func (s *FailoverState) ApplyDualPoolRiskGate(account *service.Account, failoverErr *service.UpstreamFailoverError) (stopImmediately bool) {
+	if s == nil || failoverErr == nil {
+		return false
+	}
+	isRiskOrAuth, isDeterministic, reason := service.ClassifyFailoverRiskGate(failoverErr.StatusCode, failoverErr.ResponseBody)
+	if !isRiskOrAuth {
+		return false
+	}
+	// 确定性的内容安全/合规拒答：无论是否配置了双层号池或优先级上限，均立即终止重试。
+	if isDeterministic {
+		s.RiskGateTriggered = true
+		if reason != "" {
+			s.BlockReason = reason
+		}
+		return true
+	}
+	if account == nil {
+		return false
+	}
+	maxP := account.GetRiskGateMaxPriority()
+	isProShield := account.GetPoolTier() == "PRO" && account.IsDualPoolEnabled()
+	if maxP <= 0 && !isProShield {
+		return false
+	}
+	s.RiskGateTriggered = true
+	if reason != "" {
+		s.BlockReason = reason
+	}
+	next := service.DualPoolRiskGateConstraint{
+		MaxBasePriority: maxP,
+		BlockBackupTier: true,
+	}
+	if s.RiskGateConstraint != nil {
+		merged := *s.RiskGateConstraint
+		merged.BlockBackupTier = true
+		if next.MaxBasePriority > 0 && (merged.MaxBasePriority == 0 || next.MaxBasePriority < merged.MaxBasePriority) {
+			merged.MaxBasePriority = next.MaxBasePriority
+		}
+		s.RiskGateConstraint = &merged
+	} else {
+		s.RiskGateConstraint = &next
+	}
+	return false
 }
 
 // HandleFailoverError 处理 UpstreamFailoverError，返回下一步动作。

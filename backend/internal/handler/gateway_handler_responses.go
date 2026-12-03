@@ -203,7 +203,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		if failoverClientGone(c) {
 			return
 		}
-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(requestCtx, apiKey.GroupID, sessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
+		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(fs.SelectionContext(requestCtx), apiKey.GroupID, sessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("gateway.responses.account_select_aborted_client_disconnected", zap.Error(err))
@@ -230,6 +230,13 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				failoverClientGone(c)
 				return
 			default:
+				if fs.RiskGateTriggered {
+					status := http.StatusForbidden
+					if fs.LastFailoverErr != nil && fs.LastFailoverErr.StatusCode > 0 {
+						status = fs.LastFailoverErr.StatusCode
+					}
+					service.EmitAnyTokenBlockedTrace(apiKey, nil, reqModel, c.ClientIP(), status, fs.SwitchCount, fs.BlockReason)
+				}
 				if fs.LastFailoverErr != nil {
 					h.handleResponsesFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
 				} else {
@@ -328,7 +335,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			sessionID := service.ExtractClientSessionID(c)
 			stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContext(c.Request.Context()))
 			channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
+			dualPoolMeta := fs.BuildDualPoolTraceMeta(account, reqModel)
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+				ctx = service.WithDualPoolTraceMeta(ctx, dualPoolMeta)
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 					Result:             result,
 					QuotaPlatform:      quotaPlatform,
@@ -362,11 +371,19 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 					h.handleResponsesFailoverExhausted(c, failoverErr, true)
 					return
 				}
+				if fs.ApplyDualPoolRiskGate(account, failoverErr) {
+					service.EmitAnyTokenBlockedTrace(apiKey, account, reqModel, c.ClientIP(), failoverErr.StatusCode, fs.SwitchCount, fs.BlockReason)
+					h.handleResponsesFailoverExhausted(c, failoverErr, streamStarted)
+					return
+				}
 				action := fs.HandleFailoverError(requestCtx, h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 				switch action {
 				case FailoverContinue:
 					continue
 				case FailoverExhausted:
+					if fs.RiskGateTriggered {
+						service.EmitAnyTokenBlockedTrace(apiKey, account, reqModel, c.ClientIP(), failoverErr.StatusCode, fs.SwitchCount, fs.BlockReason)
+					}
 					h.handleResponsesFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
 					return
 				case FailoverCanceled:

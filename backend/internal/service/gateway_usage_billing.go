@@ -648,14 +648,14 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 				logger.LegacyPrintf(logKey, "Create usage log sync fallback failed: %v", syncErr)
 			}
 		}
-		EmitAnyTokenTrace(usageLog)
+		EmitAnyTokenTraceWithContext(ctx, usageLog)
 		return
 	}
 
 	if _, err := repo.Create(usageCtx, usageLog); err != nil {
 		logger.LegacyPrintf(logKey, "Create usage log failed: %v", err)
 	}
-	EmitAnyTokenTrace(usageLog)
+	EmitAnyTokenTraceWithContext(ctx, usageLog)
 }
 
 // RecordUsage 记录使用量并扣费（或更新订阅用量）
