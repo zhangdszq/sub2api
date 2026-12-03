@@ -1388,7 +1388,17 @@ func (s *GatewayService) GetAccessToken(ctx context.Context, account *Account) (
 	switch account.Type {
 	case AccountTypeOAuth, AccountTypeSetupToken:
 		// Both oauth and setup-token use OAuth token flow
-		return s.getOAuthToken(ctx, account)
+		if account.ClaudeCredentialHeld() {
+			return "", "", &UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable}
+		}
+		token, kind, err := s.getOAuthToken(ctx, account)
+		if store, ok := s.accountRepo.(ClaudeCredentialHoldRepository); ok && account.isClaudeOAuthAccount() && err == nil {
+			token, err = store.ClaudeDispatchToken(ctx, account.ID)
+			if err != nil || token == "" {
+				return "", "", &UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable}
+			}
+		}
+		return token, kind, err
 	case AccountTypeAPIKey:
 		apiKey := account.GetCredential("api_key")
 		if apiKey == "" {
