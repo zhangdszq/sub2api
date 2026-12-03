@@ -87,3 +87,80 @@ func TestMessagesStreamForwardsUpstreamIdentifiers(t *testing.T) {
 	require.Equal(t, "messages-org", rec.Result().Header.Get("Anthropic-Organization-Id"))
 	require.Contains(t, rec.Body.String(), "message_stop")
 }
+
+func TestPassthroughAndNativeAnthropicRespectForceRemoveAndExtractRequestID(t *testing.T) {
+	t.Parallel()
+
+	filter := responseheaders.CompileHeaderFilter(config.ResponseHeaderConfig{
+		Enabled:     true,
+		ForceRemove: []string{"x-request-id"},
+	})
+	streamBody := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":2}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+	t.Run("passthrough_stream_honors_force_remove", func(t *testing.T) {
+		svc := &GatewayService{cfg: &config.Config{}, responseHeaderFilter: filter}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Request-Id": {"pass-rid"}, "Anthropic-Organization-Id": {"pass-org"}},
+			Body:       io.NopCloser(strings.NewReader(streamBody)),
+		}
+		_, err := svc.handleStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model")
+		require.NoError(t, err)
+		require.Equal(t, "pass-rid", rec.Result().Header.Get("Request-Id"))
+		require.Equal(t, "pass-org", rec.Result().Header.Get("Anthropic-Organization-Id"))
+		require.Empty(t, rec.Result().Header.Get("X-Request-Id"))
+	})
+
+	t.Run("native_anthropic_stream_extracts_request_id_and_honors_force_remove", func(t *testing.T) {
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, responseHeaderFilter: filter}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Request-Id": {"native-rid"}, "Anthropic-Organization-Id": {"native-org"}},
+			Body:       io.NopCloser(strings.NewReader(streamBody)),
+		}
+		res, err := svc.handleNativeAnthropicStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, "model", "model", "model", nil, time.Now())
+		require.NoError(t, err)
+		require.Equal(t, "native-rid", res.RequestID)
+		require.Equal(t, "native-rid", rec.Result().Header.Get("Request-Id"))
+		require.Equal(t, "native-org", rec.Result().Header.Get("Anthropic-Organization-Id"))
+		require.Empty(t, rec.Result().Header.Get("X-Request-Id"))
+	})
+
+	t.Run("native_anthropic_buffered_extracts_request_id", func(t *testing.T) {
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, responseHeaderFilter: filter}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Request-Id": {"native-buf-rid"}, "Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"m","type":"message","role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":4}}`)),
+		}
+		res, err := svc.handleNativeAnthropicBufferedResponse(context.Background(), resp, c, &Account{ID: 1}, "model", "model", "model", nil, time.Now())
+		require.NoError(t, err)
+		require.Equal(t, "native-buf-rid", res.RequestID)
+		require.Equal(t, "native-buf-rid", rec.Result().Header.Get("Request-Id"))
+		require.Empty(t, rec.Result().Header.Get("X-Request-Id"))
+	})
+
+	t.Run("chat_buffered_empty_stream_error_forwards_request_id", func(t *testing.T) {
+		svc := &GatewayService{responseHeaderFilter: responseheaders.CompileHeaderFilter(config.ResponseHeaderConfig{})}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Request-Id": {"err-buf-rid"}, "Anthropic-Organization-Id": {"err-org"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}
+		_, err := svc.handleCCBufferedFromAnthropic(resp, c, "k3", "k3", nil, time.Now())
+		require.Error(t, err)
+		require.Equal(t, "err-buf-rid", rec.Result().Header.Get("Request-Id"))
+		require.Equal(t, "err-org", rec.Result().Header.Get("Anthropic-Organization-Id"))
+	})
+}

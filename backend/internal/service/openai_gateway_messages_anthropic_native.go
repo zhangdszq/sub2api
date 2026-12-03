@@ -284,7 +284,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	c.Data(resp.StatusCode, contentType, body)
 
 	return &OpenAIForwardResult{
-		RequestID:                     resp.Header.Get("x-request-id"),
+		RequestID:                     extractUpstreamRequestID(resp.Header),
 		UpstreamHeaders:               resp.Header,
 		Usage:                         claudeUsageToOpenAIUsage(usage),
 		Model:                         originalModel,
@@ -336,9 +336,6 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 		c.Header("Connection", "keep-alive")
 	}
 	c.Header("X-Accel-Buffering", "no")
-	if v := resp.Header.Get("x-request-id"); v != "" {
-		c.Header("x-request-id", v)
-	}
 
 	w := c.Writer
 	flusher, ok := w.(http.Flusher)
@@ -570,7 +567,7 @@ func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 		usage = &ClaudeUsage{}
 	}
 	return &OpenAIForwardResult{
-		RequestID:                     resp.Header.Get("x-request-id"),
+		RequestID:                     extractUpstreamRequestID(resp.Header),
 		UpstreamHeaders:               resp.Header,
 		Usage:                         claudeUsageToOpenAIUsage(usage),
 		Model:                         originalModel,
