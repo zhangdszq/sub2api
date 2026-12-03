@@ -900,6 +900,58 @@ func extractSystemBlocksForMigration(system any) []migratedSystemBlock {
 	}
 }
 
+const maxDirectOAuthSystemAppendChars = 4096
+
+var thirdPartyAgentSystemMarkers = []string{
+	"x-anthropic-billing-header",
+	"openclaw",
+	"opencode",
+	"cline",
+	"roo code",
+	"roocode",
+	"kilo code",
+	"kilocode",
+	"cursor",
+	"windsurf",
+	"aider",
+	"continue.dev",
+}
+
+// shouldKeepClientSystemInSystemArray reports whether custom client system blocks
+// can be safely appended to the outbound system[] array after the Claude Code
+// blocks instead of being demoted to synthetic user/assistant messages.
+//
+// Keeping clean, uncached system instructions in system[] preserves true
+// system-over-user instruction hierarchy (required by Claude 5.5 models).
+// Cached requests always take the separate-turn messages migration path so
+// sliding/appended system cache breakpoints stay prefix-compatible across turns,
+// and known third-party coding-agent prompts still migrate to messages.
+func shouldKeepClientSystemInSystemArray(body []byte, blocks []migratedSystemBlock) bool {
+	if len(blocks) == 0 {
+		return false
+	}
+	if bytes.Contains(body, cacheControlKeyBytes) {
+		return false
+	}
+	totalLen := 0
+	for _, b := range blocks {
+		if b.cacheControl != nil {
+			return false
+		}
+		totalLen += len(b.text)
+		if totalLen > maxDirectOAuthSystemAppendChars {
+			return false
+		}
+		lower := strings.ToLower(b.text)
+		for _, marker := range thirdPartyAgentSystemMarkers {
+			if strings.Contains(lower, marker) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, model, expansionPrompt, blocksConfig string) []byte {
 	system = normalizeSystemParam(system)
 	expansionPrompt = defaultClaudeOAuthExpansionPrompt(expansionPrompt)
@@ -928,62 +980,86 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, mode
 		logger.LegacyPrintf("service.gateway", "Warning: failed to build default Claude OAuth system blocks: %v", blockErr)
 		return body
 	}
+
+	ccPromptTrimmed := strings.TrimSpace(claudeCodeSystemPrompt)
+	shouldMigrate := false
+	if len(migratedBlocks) > 0 {
+		firstTrimmed := strings.TrimSpace(migratedBlocks[0].text)
+		skipMigration := (len(migratedBlocks) == 1 && firstTrimmed == ccPromptTrimmed) || hasClaudeCodePrefix(firstTrimmed)
+		if !skipMigration {
+			if shouldKeepClientSystemInSystemArray(body, migratedBlocks) {
+				appended := make([][]byte, 0, len(migratedBlocks))
+				for _, b := range migratedBlocks {
+					rawBlock, marshalErr := marshalAnthropicSystemTextBlockWithCacheControl(sanitizeSystemText(b.text), nil)
+					if marshalErr != nil {
+						logger.LegacyPrintf("service.gateway", "Warning: failed to marshal appended client system block: %v", marshalErr)
+						shouldMigrate = true
+						break
+					}
+					appended = append(appended, rawBlock)
+				}
+				if !shouldMigrate {
+					systemBlocks = append(systemBlocks, appended...)
+				}
+			} else {
+				shouldMigrate = true
+			}
+		}
+	}
+
 	out, ok := setJSONRawBytes(body, "system", buildJSONArrayRaw(systemBlocks))
 	if !ok {
 		logger.LegacyPrintf("service.gateway", "Warning: failed to set Claude Code system prompt")
 		return body
 	}
 
-	// 3. 将原始 system prompt 作为 user/assistant 消息对注入到 messages 开头
-	//    保留每个原始 system 块及其 cache_control，避免合并破坏客户端的缓存断点边界
-	ccPromptTrimmed := strings.TrimSpace(claudeCodeSystemPrompt)
-	if len(migratedBlocks) > 0 {
-		firstTrimmed := strings.TrimSpace(migratedBlocks[0].text)
-		skipMigration := (len(migratedBlocks) == 1 && firstTrimmed == ccPromptTrimmed) || hasClaudeCodePrefix(firstTrimmed)
-		if !skipMigration {
-			contentBlocks := make([]map[string]any, 0, len(migratedBlocks))
-			for i, b := range migratedBlocks {
-				text := b.text
-				if i == 0 {
-					text = "[System Instructions]\n" + text
-				}
-				block := map[string]any{
-					"type": "text",
-					"text": text,
-				}
-				if b.cacheControl != nil {
-					block["cache_control"] = b.cacheControl
-				}
-				contentBlocks = append(contentBlocks, block)
+	// 3. 将需要迁移的原始 system prompt 逐块映射为独立的 user/assistant 消息对注入到 messages 开头。
+	//    每个原始 system 块独占一轮单块 user 消息，避免多块拼入同一 messages[0].content 时
+	//    改变首块末尾的 turn/block 边界 token（导致 moved / keep_old 断点全部 cache miss）。
+	if shouldMigrate {
+		items := make([][]byte, 0, len(migratedBlocks)*2+4)
+		for i, b := range migratedBlocks {
+			text := b.text
+			ackText := "Understood."
+			if i == 0 {
+				text = "[System Instructions]\n" + text
+				ackText = "Understood. I will follow these instructions."
+			}
+			block := map[string]any{
+				"type": "text",
+				"text": text,
+			}
+			if b.cacheControl != nil {
+				block["cache_control"] = b.cacheControl
 			}
 			instrMsg, err1 := json.Marshal(map[string]any{
 				"role":    "user",
-				"content": contentBlocks,
+				"content": []map[string]any{block},
 			})
 			ackMsg, err2 := json.Marshal(map[string]any{
 				"role": "assistant",
 				"content": []map[string]any{
-					{"type": "text", "text": "Understood. I will follow these instructions."},
+					{"type": "text", "text": ackText},
 				},
 			})
 			if err1 != nil || err2 != nil {
 				logger.LegacyPrintf("service.gateway", "Warning: failed to marshal system-to-messages injection")
 				return out
 			}
+			items = append(items, instrMsg, ackMsg)
+		}
 
-			// 重建 messages 数组：[instruction, ack, ...originalMessages]
-			items := [][]byte{instrMsg, ackMsg}
-			messagesResult := gjson.GetBytes(out, "messages")
-			if messagesResult.IsArray() {
-				messagesResult.ForEach(func(_, msg gjson.Result) bool {
-					items = append(items, []byte(msg.Raw))
-					return true
-				})
-			}
+		// 重建 messages 数组：[...migratedPairs, ...originalMessages]
+		messagesResult := gjson.GetBytes(out, "messages")
+		if messagesResult.IsArray() {
+			messagesResult.ForEach(func(_, msg gjson.Result) bool {
+				items = append(items, []byte(msg.Raw))
+				return true
+			})
+		}
 
-			if next, setOk := setJSONRawBytes(out, "messages", buildJSONArrayRaw(items)); setOk {
-				out = next
-			}
+		if next, setOk := setJSONRawBytes(out, "messages", buildJSONArrayRaw(items)); setOk {
+			out = next
 		}
 	}
 

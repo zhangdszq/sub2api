@@ -309,7 +309,8 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 		name             string
 		body             string
 		system           any
-		wantSystemText   string // system array 第一个 block 的 text
+		wantSystemText   string // system[1].text
+		wantExtraSystem  []string
 		wantMessagesLen  int    // messages 数组长度
 		wantFirstMsgRole string // 第一条消息的 role
 		wantFirstMsgText string // 第一条消息的 content[0].text
@@ -330,7 +331,7 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			wantMessagesLen: 1,
 		},
 		{
-			name:             "custom string system - migrated to messages",
+			name:             "third-party agent string system - migrated to messages",
 			body:             `{"model":"claude-3","messages":[{"role":"user","content":"hello"}]}`,
 			system:           "You are a personal assistant running inside OpenClaw.",
 			wantSystemText:   claudeCodeSystemPrompt,
@@ -347,17 +348,15 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			wantMessagesLen: 1,
 		},
 		{
-			name: "array system with custom blocks - blocks preserved and migrated",
+			name: "array system with clean uncached blocks - appended to system array",
 			body: `{"model":"claude-3","messages":[{"role":"user","content":"hello"}]}`,
 			system: []any{
 				map[string]any{"type": "text", "text": "First instruction"},
 				map[string]any{"type": "text", "text": "Second instruction"},
 			},
-			wantSystemText:   claudeCodeSystemPrompt,
-			wantMessagesLen:  3,
-			wantFirstMsgRole: "user",
-			wantFirstMsgText: "[System Instructions]\nFirst instruction",
-			wantAckMsgText:   "Understood. I will follow these instructions.",
+			wantSystemText:  claudeCodeSystemPrompt,
+			wantExtraSystem: []string{"First instruction", "Second instruction"},
+			wantMessagesLen: 1,
 		},
 		{
 			name:            "empty array system - no messages injected",
@@ -367,14 +366,12 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			wantMessagesLen: 1,
 		},
 		{
-			name:             "json.RawMessage string system",
-			body:             `{"model":"claude-3","system":"Custom prompt","messages":[{"role":"user","content":"hello"}]}`,
-			system:           json.RawMessage(`"Custom prompt"`),
-			wantSystemText:   claudeCodeSystemPrompt,
-			wantMessagesLen:  3,
-			wantFirstMsgRole: "user",
-			wantFirstMsgText: "[System Instructions]\nCustom prompt",
-			wantAckMsgText:   "Understood. I will follow these instructions.",
+			name:            "json.RawMessage clean string system - appended to system array",
+			body:            `{"model":"claude-3","system":"Custom prompt","messages":[{"role":"user","content":"hello"}]}`,
+			system:          json.RawMessage(`"Custom prompt"`),
+			wantSystemText:  claudeCodeSystemPrompt,
+			wantExtraSystem: []string{"Custom prompt"},
+			wantMessagesLen: 1,
 		},
 		{
 			name:            "json.RawMessage nil system",
@@ -384,14 +381,12 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			wantMessagesLen: 1,
 		},
 		{
-			name:             "multiple original messages preserved",
-			body:             `{"model":"claude-3","messages":[{"role":"user","content":"msg1"},{"role":"assistant","content":"resp1"},{"role":"user","content":"msg2"}]}`,
-			system:           "Be helpful",
-			wantSystemText:   claudeCodeSystemPrompt,
-			wantMessagesLen:  5, // 2 injected + 3 original
-			wantFirstMsgRole: "user",
-			wantFirstMsgText: "[System Instructions]\nBe helpful",
-			wantAckMsgText:   "Understood. I will follow these instructions.",
+			name:            "multiple original messages preserved with clean uncached system",
+			body:            `{"model":"claude-3","messages":[{"role":"user","content":"msg1"},{"role":"assistant","content":"resp1"},{"role":"user","content":"msg2"}]}`,
+			system:          "Be helpful",
+			wantSystemText:  claudeCodeSystemPrompt,
+			wantExtraSystem: []string{"Be helpful"},
+			wantMessagesLen: 3,
 		},
 	}
 
@@ -407,9 +402,10 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			//   [0] billing attribution block (x-anthropic-billing-header: cc_version=...;)
 			//   [1] Claude Code 身份前缀 block (不带 cache_control)
 			//   [2] 工具无关的通用提示词扩充 block (带 cache_control，作为缓存断点)
+			//   [3...] 干净且未带缓存断点的短客户端 system 块（保留真实 system 优先级）
 			systemArr, ok := parsed["system"].([]any)
 			require.True(t, ok, "system should be an array, got %T", parsed["system"])
-			require.Len(t, systemArr, 3, "system array should have exactly 3 blocks (billing + cc prompt + expansion)")
+			require.Len(t, systemArr, 3+len(tt.wantExtraSystem))
 
 			billingBlock, ok := systemArr[0].(map[string]any)
 			require.True(t, ok)
@@ -434,6 +430,15 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			cc, ok := expansionBlock["cache_control"].(map[string]any)
 			require.True(t, ok, "expansion block should have cache_control")
 			require.Equal(t, "ephemeral", cc["type"])
+
+			for i, wantExtra := range tt.wantExtraSystem {
+				extraBlock, ok := systemArr[3+i].(map[string]any)
+				require.True(t, ok)
+				require.Equal(t, "text", extraBlock["type"])
+				require.Equal(t, wantExtra, extraBlock["text"])
+				_, extraCC := extraBlock["cache_control"]
+				require.False(t, extraCC)
+			}
 
 			// 检查 messages
 			messages, ok := parsed["messages"].([]any)
@@ -477,9 +482,10 @@ func TestRewriteSystemForNonClaudeCodeWithPrompt_UsesCustomExpansionPrompt(t *te
 
 	system := gjson.GetBytes(result, "system")
 	require.True(t, system.IsArray())
-	require.Len(t, system.Array(), 3)
+	require.Len(t, system.Array(), 4)
 	require.Equal(t, customPrompt, system.Array()[2].Get("text").String())
 	require.Equal(t, "ephemeral", system.Array()[2].Get("cache_control.type").String())
+	require.Equal(t, "Project instructions", system.Array()[3].Get("text").String())
 }
 
 func TestRewriteSystemForNonClaudeCode_PreservesSystemCacheControlOnMigratedMessage(t *testing.T) {
@@ -500,13 +506,14 @@ func TestRewriteSystemForNonClaudeCode_PreservesSystemCacheControlOnMigratedMess
 }
 
 func TestRewriteSystemForNonClaudeCode_LeavesMigratedMessageUncachedWithoutSystemBreakpoint(t *testing.T) {
-	body := []byte(`{"model":"claude-3","system":[{"type":"text","text":"Project instructions"}],"messages":[{"role":"user","content":"hello"}]}`)
+	body := []byte(`{"model":"claude-3","system":[{"type":"text","text":"Project instructions"}],"messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]}]}`)
 	system := []any{
 		map[string]any{"type": "text", "text": "Project instructions"},
 	}
 
 	result := rewriteSystemForNonClaudeCode(body, system)
 
+	require.Equal(t, "[System Instructions]\nProject instructions", gjson.GetBytes(result, "messages.0.content.0.text").String())
 	require.False(t, gjson.GetBytes(result, "messages.0.content.0.cache_control").Exists())
 }
 
@@ -526,7 +533,7 @@ func TestRewriteSystemForNonClaudeCodeWithPromptBlocks_UsesConfiguredBlocks(t *t
 	system := gjson.GetBytes(result, "system")
 	require.True(t, system.IsArray())
 	arr := system.Array()
-	require.Len(t, arr, 3)
+	require.Len(t, arr, 4)
 	require.Contains(t, arr[0].Get("text").String(), "prefix "+claude.CLICurrentVersion+".")
 	require.Equal(t, "ephemeral", arr[0].Get("cache_control.type").String())
 	require.Equal(t, claude.DefaultCacheControlTTL, arr[0].Get("cache_control.ttl").String())
@@ -534,6 +541,7 @@ func TestRewriteSystemForNonClaudeCodeWithPromptBlocks_UsesConfiguredBlocks(t *t
 	require.False(t, arr[1].Get("cache_control").Exists())
 	require.Equal(t, "tail", arr[2].Get("text").String())
 	require.Equal(t, "1h", arr[2].Get("cache_control.ttl").String())
+	require.Equal(t, "Project instructions", arr[3].Get("text").String())
 }
 
 func TestRewriteSystemForNonClaudeCode_PreservesMultiBlockBoundariesAndBreakpoints(t *testing.T) {
@@ -550,6 +558,8 @@ func TestRewriteSystemForNonClaudeCode_PreservesMultiBlockBoundariesAndBreakpoin
 	coldOut := rewriteSystemForNonClaudeCode(body, coldSystem)
 
 	// 2. Moved breakpoint: prefix block without cache_control + appended block with cache_control
+	// Each migrated system block must get its own (user, assistant) turn pair so messages[0]
+	// remains a single-block user message with identical turn-end framing to cold start.
 	movedSystem := []any{
 		map[string]any{"type": "text", "text": "Stable prefix block"},
 		map[string]any{
@@ -560,17 +570,24 @@ func TestRewriteSystemForNonClaudeCode_PreservesMultiBlockBoundariesAndBreakpoin
 	}
 	movedOut := rewriteSystemForNonClaudeCode(body, movedSystem)
 
-	require.Equal(t, 2, len(gjson.GetBytes(movedOut, "messages.0.content").Array()))
-	// Block 0 text must stay byte-for-byte identical to cold start so prefix cache lookup hits.
+	require.Len(t, gjson.GetBytes(movedOut, "messages").Array(), 5)
+	require.Len(t, gjson.GetBytes(movedOut, "messages.0.content").Array(), 1)
 	require.Equal(t,
 		gjson.GetBytes(coldOut, "messages.0.content.0.text").String(),
 		gjson.GetBytes(movedOut, "messages.0.content.0.text").String(),
 	)
 	require.False(t, gjson.GetBytes(movedOut, "messages.0.content.0.cache_control").Exists())
-	require.Equal(t, "Appended tail block", gjson.GetBytes(movedOut, "messages.0.content.1.text").String())
-	require.Equal(t, "ephemeral", gjson.GetBytes(movedOut, "messages.0.content.1.cache_control.type").String())
+	require.Equal(t,
+		gjson.GetBytes(coldOut, "messages.1").Raw,
+		gjson.GetBytes(movedOut, "messages.1").Raw,
+	)
+	require.Equal(t, "user", gjson.GetBytes(movedOut, "messages.2.role").String())
+	require.Equal(t, "Appended tail block", gjson.GetBytes(movedOut, "messages.2.content.0.text").String())
+	require.Equal(t, "ephemeral", gjson.GetBytes(movedOut, "messages.2.content.0.cache_control.type").String())
+	require.Equal(t, "assistant", gjson.GetBytes(movedOut, "messages.3.role").String())
+	require.Equal(t, "Reply OK", gjson.GetBytes(movedOut, "messages.4.content").String())
 
-	// 3. Keep old breakpoint: both blocks carry distinct cache_control breakpoints
+	// 3. Keep old breakpoint: both blocks carry distinct cache_control breakpoints in separate turns
 	keepOldSystem := []any{
 		map[string]any{
 			"type":          "text",
@@ -585,11 +602,12 @@ func TestRewriteSystemForNonClaudeCode_PreservesMultiBlockBoundariesAndBreakpoin
 	}
 	keepOldOut := rewriteSystemForNonClaudeCode(body, keepOldSystem)
 
-	require.Equal(t, 2, len(gjson.GetBytes(keepOldOut, "messages.0.content").Array()))
+	require.Len(t, gjson.GetBytes(keepOldOut, "messages").Array(), 5)
+	require.Len(t, gjson.GetBytes(keepOldOut, "messages.0.content").Array(), 1)
 	require.Equal(t, "[System Instructions]\nStable prefix block", gjson.GetBytes(keepOldOut, "messages.0.content.0.text").String())
 	require.Equal(t, "1h", gjson.GetBytes(keepOldOut, "messages.0.content.0.cache_control.ttl").String())
-	require.Equal(t, "Appended tail block", gjson.GetBytes(keepOldOut, "messages.0.content.1.text").String())
-	require.Equal(t, "5m", gjson.GetBytes(keepOldOut, "messages.0.content.1.cache_control.ttl").String())
+	require.Equal(t, "Appended tail block", gjson.GetBytes(keepOldOut, "messages.2.content.0.text").String())
+	require.Equal(t, "5m", gjson.GetBytes(keepOldOut, "messages.2.content.0.cache_control.ttl").String())
 }
 
 func TestFableSystemBlocksPreserveAdminConfiguration(t *testing.T) {

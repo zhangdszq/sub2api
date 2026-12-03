@@ -400,10 +400,10 @@ func TestApplyClaudeCodeOAuthMimicryToBody_HaikuRewritesSystem(t *testing.T) {
 	)
 
 	system := gjson.GetBytes(out, "system").Array()
-	require.Len(t, system, 3)
+	require.Len(t, system, 4)
 	require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
 	require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
-	require.Contains(t, gjson.GetBytes(out, "messages.0.content.0.text").String(), "Pi project instructions")
+	require.Equal(t, "Pi project instructions", system[3].Get("text").String())
 	require.Equal(t, "claude-haiku-4-5-20251001", gjson.GetBytes(out, "model").String())
 }
 
@@ -417,13 +417,12 @@ func TestApplyClaudeCodeOAuthMimicryToBody_FableOmitsRefusedExpansion(t *testing
 	)
 
 	system := gjson.GetBytes(out, "system").Array()
-	require.Len(t, system, 2)
+	require.Len(t, system, 3)
 	require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
 	require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
+	require.Equal(t, "Project instructions", system[2].Get("text").String())
 	require.NotContains(t, string(out), claudeCodeSystemPromptExpansion)
-	require.Contains(t, gjson.GetBytes(out, "messages.0.content.0.text").String(), "Project instructions")
-	require.Equal(t, "Understood. I will follow these instructions.", gjson.GetBytes(out, "messages.1.content.0.text").String())
-	require.Equal(t, "hello", gjson.GetBytes(out, "messages.2.content").String())
+	require.Equal(t, "hello", gjson.GetBytes(out, "messages.0.content").String())
 }
 
 // ============================================================================
