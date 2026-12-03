@@ -1020,6 +1020,15 @@ func (h *AccountHandler) CheckMixedChannel(c *gin.Context) {
 // Create handles creating a new account
 // POST /api/v1/admin/accounts
 func (h *AccountHandler) Create(c *gin.Context) {
+	h.createAccount(c, false)
+}
+
+// CreateStaged provisions a migration target without admitting traffic before handover.
+func (h *AccountHandler) CreateStaged(c *gin.Context) {
+	h.createAccount(c, true)
+}
+
+func (h *AccountHandler) createAccount(c *gin.Context, staged bool) {
 	var req CreateAccountRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -1047,8 +1056,13 @@ func (h *AccountHandler) Create(c *gin.Context) {
 	// 幂等重放时闭包不会执行 → createdAccount 为 nil → 不重复调度。
 	var createdAccount *service.Account
 
-	result, err := executeAdminIdempotent(c, "admin.accounts.create", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+	operation := "admin.accounts.create"
+	if staged {
+		operation = "admin.accounts.create.staged"
+	}
+	result, err := executeAdminIdempotent(c, operation, req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
 		account, execErr := h.adminService.CreateAccount(ctx, &service.CreateAccountInput{
+			StartPaused:           staged,
 			Name:                  req.Name,
 			Notes:                 req.Notes,
 			Platform:              req.Platform,

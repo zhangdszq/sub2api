@@ -34,6 +34,7 @@ func TestAccountHandler_Create_AnthropicAPIKeyPassthroughExtraForwarded(t *testi
 
 	router := gin.New()
 	router.POST("/api/v1/admin/accounts", handler.Create)
+	router.POST("/api/v1/admin/accounts/staged", handler.CreateStaged)
 
 	body := map[string]any{
 		"name":     "anthropic-key-1",
@@ -65,4 +66,13 @@ func TestAccountHandler_Create_AnthropicAPIKeyPassthroughExtraForwarded(t *testi
 	require.Equal(t, "apikey", created.Type)
 	require.NotNil(t, created.Extra)
 	require.Equal(t, true, created.Extra["anthropic_passthrough"])
+	require.False(t, created.StartPaused)
+
+	staged := httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/staged", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(staged, req)
+	require.Equal(t, http.StatusOK, staged.Code)
+	require.Len(t, adminSvc.createdAccounts, 2)
+	require.True(t, adminSvc.createdAccounts[1].StartPaused)
 }

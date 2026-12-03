@@ -116,6 +116,20 @@ func (r *longContextBillingRepoStub) BulkUpdate(_ context.Context, _ []int64, _ 
 	return 1, nil
 }
 
+func TestAccountCreationStartsStagedTargetsPaused(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		repo := &longContextBillingRepoStub{}
+		svc := &adminServiceImpl{accountRepo: repo}
+		account, err := svc.CreateAccount(context.Background(), &CreateAccountInput{
+			Platform: PlatformAnthropic, Type: AccountTypeOAuth,
+			StartPaused: staged, SkipDefaultGroupBind: true,
+		})
+		require.NoError(t, err)
+		require.Same(t, account, repo.createdAccount)
+		require.Equal(t, !staged, repo.createdAccount.Schedulable)
+	}
+}
+
 func TestAdminServiceCreateAccountDefaultsOpenAILongContextBillingDisabled(t *testing.T) {
 	repo := &longContextBillingRepoStub{}
 	svc := &adminServiceImpl{accountRepo: repo}
