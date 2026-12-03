@@ -40,6 +40,9 @@ func TestFailoverState_ApplyDualPoolRiskGate(t *testing.T) {
 
 	t.Run("first choice Max has no overflow without observed fallback", func(t *testing.T) {
 		fs := NewFailoverState(3, false)
+		nilMeta := fs.BuildSelectionTraceMeta(nil, "example")
+		require.False(t, nilMeta.IsOverflow)
+		require.False(t, nilMeta.IsOpusDedicated)
 		direct := fs.BuildDualPoolTraceMeta(maxWithOpusOverride, "example")
 		require.False(t, direct.IsOverflow)
 		require.False(t, direct.BackupTierRestricted)

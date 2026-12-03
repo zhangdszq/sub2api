@@ -98,10 +98,28 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 // metadataUserID: 用于客户端亲和调度，从中提取客户端 ID
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
 func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (selection *AccountSelectionResult, selectionErr error) {
-	var capacityFallback dualPoolCapacityFallback
+	var (
+		capacityFallback  dualPoolCapacityFallback
+		selectedPlatform  string
+		selectedUseMixed  bool
+		selectedRouteIDs  []int64
+		channelRestricted func(*Account) bool
+	)
 	defer func() {
-		if selection != nil {
-			selection.ProCapacityFallback = capacityFallback.appliesTo(selection.Account, requestedModel)
+		if selection == nil || selection.Account == nil {
+			return
+		}
+		if capacityFallback.appliesTo(selection.Account, requestedModel) {
+			selection.ProCapacityFallback = true
+			return
+		}
+		if selection.Account.IsDualPoolEnabled() &&
+			selection.Account.GetPoolTier() == "MAX" &&
+			!selection.Account.IsModelDedicatedLane(requestedModel) {
+			selection.ProCapacityFallback = s.hasTemporarilyUnavailablePrimaryPool(
+				ctx, groupID, selectedPlatform, selectedUseMixed,
+				requestedModel, selectedRouteIDs, channelRestricted, selection.Account,
+			)
 		}
 	}()
 
@@ -238,6 +256,8 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	if err != nil {
 		return nil, err
 	}
+	selectedPlatform = platform
+	selectedUseMixed = useMixed
 	if len(accounts) == 0 {
 		return nil, ErrNoAvailableAccounts
 	}
@@ -263,12 +283,14 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	isChannelRestricted := func(account *Account) bool {
 		return needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel)
 	}
+	channelRestricted = isChannelRestricted
 
 	// 获取模型路由配置（anthropic / openai 目标平台；composite 分组按目标平台判断）
 	var routingAccountIDs []int64
 	if group != nil && requestedModel != "" &&
 		modelRoutingAppliesToPlatform(platform, group.Platform) {
 		routingAccountIDs = group.GetRoutingAccountIDs(requestedModel)
+		selectedRouteIDs = routingAccountIDs
 		if s.debugModelRoutingEnabled() {
 			logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] context group routing: group_id=%d model=%s enabled=%v rules=%d matched_ids=%v session=%s sticky_account=%d",
 				group.ID, requestedModel, group.ModelRoutingEnabled, len(group.ModelRouting), routingAccountIDs, shortSessionHash(sessionHash), stickyAccountID)
@@ -304,6 +326,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					filteredMissing++
 				} else {
 					filteredUnsched++
+					if account.isTemporarilyUnavailableForCapacity() && s.isEligibleForDualPoolCapacityFallback(ctx, account, platform, useMixed, requestedModel, isChannelRestricted) {
+						capacityFallback.unavailable(account, requestedModel)
+					}
 				}
 				continue
 			}
@@ -325,19 +350,31 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			if !s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) {
 				filteredModelScope++
 				modelScopeSkippedIDs = append(modelScopeSkippedIDs, account.ID)
+				if account.IsAllowedByDualPoolRiskGate(ctx) {
+					capacityFallback.unavailable(account, requestedModel)
+				}
 				continue
 			}
 			// 配额检查
 			if !s.isAccountSchedulableForQuota(account) {
+				if account.IsAllowedByDualPoolRiskGate(ctx) {
+					capacityFallback.unavailable(account, requestedModel)
+				}
 				continue
 			}
 			// 窗口费用检查（非粘性会话路径）
 			if !s.isAccountSchedulableForWindowCost(ctx, account, false) {
 				filteredWindowCost++
+				if account.IsAllowedByDualPoolRiskGate(ctx) {
+					capacityFallback.unavailable(account, requestedModel)
+				}
 				continue
 			}
 			// RPM 检查（非粘性会话路径）
 			if !s.isAccountSchedulableForRPM(ctx, account, false) {
+				if account.IsAllowedByDualPoolRiskGate(ctx) {
+					capacityFallback.unavailable(account, requestedModel)
+				}
 				continue
 			}
 			routingCandidates = append(routingCandidates, account)
@@ -694,6 +731,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		// re-check schedulability here so recently rate-limited/overloaded accounts
 		// are not selected again before the bucket is rebuilt.
 		if !s.isAccountSchedulableForSelection(acc) {
+			if acc.isTemporarilyUnavailableForCapacity() && s.isEligibleForDualPoolCapacityFallback(ctx, acc, platform, useMixed, requestedModel, isChannelRestricted) {
+				capacityFallback.unavailable(acc, requestedModel)
+			}
 			continue
 		}
 		if !s.isGatewayAccountProfitEligible(ctx, acc) {
@@ -710,14 +750,23 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			continue
 		}
 		if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
+			if acc.IsAllowedByDualPoolRiskGate(ctx) {
+				capacityFallback.unavailable(acc, requestedModel)
+			}
 			continue
 		}
 		// 配额检查
 		if !s.isAccountSchedulableForQuota(acc) {
+			if acc.IsAllowedByDualPoolRiskGate(ctx) {
+				capacityFallback.unavailable(acc, requestedModel)
+			}
 			continue
 		}
 		// 窗口费用检查（非粘性会话路径）
 		if !s.isAccountSchedulableForWindowCost(ctx, acc, false) {
+			if acc.IsAllowedByDualPoolRiskGate(ctx) {
+				capacityFallback.unavailable(acc, requestedModel)
+			}
 			continue
 		}
 		// 双层号池风控溢流闸门：按账号层级与基础优先级严格隔离受保护池（不受模型优先级覆写绕过）
@@ -726,6 +775,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		}
 		// RPM 检查（非粘性会话路径）
 		if !s.isAccountSchedulableForRPM(ctx, acc, false) {
+			capacityFallback.unavailable(acc, requestedModel)
 			continue
 		}
 		candidates = append(candidates, acc)
@@ -1212,6 +1262,78 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 		return false
 	}
 	return account.IsSchedulable()
+}
+
+func (s *GatewayService) isEligibleForDualPoolCapacityFallback(
+	ctx context.Context,
+	acc *Account,
+	platform string,
+	useMixed bool,
+	requestedModel string,
+	isChannelRestricted func(*Account) bool,
+) bool {
+	if !acc.IsDualPoolEnabled() || acc.GetPoolTier() != "PRO" {
+		return false
+	}
+	if !acc.IsAllowedByDualPoolRiskGate(ctx) {
+		return false
+	}
+	if !s.isGatewayAccountProfitEligible(ctx, acc) {
+		return false
+	}
+	if !s.isAccountAllowedForPlatform(acc, platform, useMixed) {
+		return false
+	}
+	if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel) {
+		return false
+	}
+	if isChannelRestricted != nil && isChannelRestricted(acc) {
+		return false
+	}
+	return true
+}
+
+// hasTemporarilyUnavailablePrimaryPool checks whether the persistent account
+// pool contains at least one preferred Pro shield account that was excluded
+// upstream by ListSchedulable* solely because of transient capacity/watermark
+// cooldown (e.g., 85% 5h soft-sleep TempUnschedulableUntil, 429 RateLimitResetAt,
+// or 529 OverloadUntil). Invoked only when a non-dedicated dual-pool Max backup
+// account is chosen without an already-observed in-memory Pro capacity miss.
+func (s *GatewayService) hasTemporarilyUnavailablePrimaryPool(
+	ctx context.Context,
+	groupID *int64,
+	platform string,
+	useMixed bool,
+	requestedModel string,
+	routingAccountIDs []int64,
+	isChannelRestricted func(*Account) bool,
+	selectedMax *Account,
+) bool {
+	if s == nil || s.accountRepo == nil || selectedMax == nil || platform == "" {
+		return false
+	}
+	platforms := []string{platform}
+	if useMixed && platform != PlatformAntigravity {
+		platforms = append(platforms, PlatformAntigravity)
+	}
+	configured, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, platforms, false)
+	if err != nil || len(configured) == 0 {
+		return false
+	}
+	var fallback dualPoolCapacityFallback
+	for i := range configured {
+		acc := &configured[i]
+		if len(routingAccountIDs) > 0 && !containsInt64(routingAccountIDs, acc.ID) {
+			continue
+		}
+		if !acc.isTemporarilyUnavailableForCapacity() {
+			continue
+		}
+		if s.isEligibleForDualPoolCapacityFallback(ctx, acc, platform, useMixed, requestedModel, isChannelRestricted) {
+			fallback.unavailable(acc, requestedModel)
+		}
+	}
+	return fallback.appliesTo(selectedMax, requestedModel)
 }
 
 func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Context, account *Account, requestedModel string) bool {

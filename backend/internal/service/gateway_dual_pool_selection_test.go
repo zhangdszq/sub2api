@@ -92,6 +92,81 @@ func TestDualPoolSelectionRecordsOnlyObservedCapacityFallback(t *testing.T) {
 	}
 }
 
+func TestDualPoolSelectionRecordsSoftSleepAndRateLimitFallback(t *testing.T) {
+	future := time.Now().Add(15 * time.Minute)
+	for _, tc := range []struct {
+		name     string
+		model    string
+		routed   []int64
+		setupPro func(*Account)
+		setupMax func(*Account)
+		overflow bool
+	}{
+		{
+			name:  "pro soft-sleeping via temp unschedulable overflows to max",
+			model: "claude-sonnet-4-6",
+			setupPro: func(a *Account) {
+				a.TempUnschedulableUntil = &future
+			},
+			overflow: true,
+		},
+		{
+			name:   "routed pro in 429 cooldown overflows to max",
+			model:  "claude-sonnet-4-6",
+			routed: []int64{1, 2},
+			setupPro: func(a *Account) {
+				a.RateLimitResetAt = &future
+			},
+			overflow: true,
+		},
+		{
+			name:  "manually paused pro does not count as capacity overflow",
+			model: "claude-sonnet-4-6",
+			setupPro: func(a *Account) {
+				a.Schedulable = false
+			},
+			overflow: false,
+		},
+		{
+			name:  "opus dedicated max lane stays non-overflow even while pro soft-sleeps",
+			model: "claude-opus-4-6",
+			setupPro: func(a *Account) {
+				a.TempUnschedulableUntil = &future
+			},
+			setupMax: func(a *Account) {
+				a.Extra["model_priority_overrides"] = map[string]any{"claude-opus-*": 5}
+			},
+			overflow: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var routes map[string][]int64
+			if tc.routed != nil {
+				routes = map[string][]int64{tc.model: tc.routed}
+			}
+			f := newLoadAwareRestrictionFixture(t, false, nil, routes)
+			accounts := f.svc.accountRepo.(*mockAccountRepoForPlatform).accounts
+			accounts[0].Priority = 10
+			accounts[1].Priority = 80
+			for i, tier := range []string{"PRO", "MAX"} {
+				accounts[i].Credentials = nil
+				accounts[i].AccountGroups = []AccountGroup{{GroupID: f.groupID}}
+				accounts[i].Extra = map[string]any{"anytoken_pool_tier": tier, "anytoken_dual_pool_enabled": true}
+			}
+			if tc.setupPro != nil {
+				tc.setupPro(&accounts[0])
+			}
+			if tc.setupMax != nil {
+				tc.setupMax(&accounts[1])
+			}
+			selected, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "", tc.model, nil, "", 0)
+			require.NoError(t, err)
+			require.Equal(t, int64(2), selected.Account.ID)
+			require.Equal(t, tc.overflow, selected.ProCapacityFallback)
+		})
+	}
+}
+
 func TestAdminPolicyUpdatePreservesGatewayUsage(t *testing.T) {
 	repo := &updateAccountCredsRepoStub{account: &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive, Extra: map[string]any{
 		"session_window_utilization": 0.8, "passive_usage_7d_utilization": 0.85, "passive_usage_7d_reset": "2030-01-01T00:00:00Z",

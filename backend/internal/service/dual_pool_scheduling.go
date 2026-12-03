@@ -215,6 +215,29 @@ type dualPoolCapacityFallback struct {
 	priority int
 }
 
+// isTemporarilyUnavailableForCapacity reports whether an otherwise enabled
+// account is currently cooling down due to soft-sleep threshold, rate limit,
+// overload, or quota exhaustion (rather than being paused, errored, or expired).
+func (a *Account) isTemporarilyUnavailableForCapacity() bool {
+	if a == nil || !a.IsActive() || !a.Schedulable {
+		return false
+	}
+	now := time.Now()
+	if a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt) {
+		return false
+	}
+	if a.OverloadUntil != nil && now.Before(*a.OverloadUntil) {
+		return true
+	}
+	if a.RateLimitResetAt != nil && now.Before(*a.RateLimitResetAt) {
+		return true
+	}
+	if a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) {
+		return true
+	}
+	return a.SupportsAccountQuota() && a.IsQuotaExceeded()
+}
+
 func (f *dualPoolCapacityFallback) unavailable(account *Account, model string) {
 	if !account.IsDualPoolEnabled() || account.GetPoolTier() != "PRO" {
 		return

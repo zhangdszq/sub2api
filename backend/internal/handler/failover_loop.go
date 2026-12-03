@@ -213,11 +213,15 @@ func (s *FailoverState) BuildDualPoolTraceMeta(account *service.Account, reqMode
 
 // BuildSelectionTraceMeta includes fallback observed before any upstream attempt.
 func (s *FailoverState) BuildSelectionTraceMeta(selection *service.AccountSelectionResult, reqModel string) service.DualPoolTraceMeta {
-	account := selection.Account
+	var account *service.Account
+	usedBackup := false
+	if selection != nil {
+		account = selection.Account
+		usedBackup = selection.ProCapacityFallback
+	}
 	dualEnabled := account.IsDualPoolEnabled()
 	isMax := account != nil && account.GetPoolTier() == "MAX"
 	isDedicated := dualEnabled && isMax && account.IsModelDedicatedLane(reqModel)
-	usedBackup := selection.ProCapacityFallback
 	restricted := false
 	switches := 0
 	triggered := false
