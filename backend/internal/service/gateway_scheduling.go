@@ -276,7 +276,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] load-aware enabled: group_id=%v model=%s session=%s platform=%s", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), platform)
 	}
 
-	accounts, useMixed, err := s.listSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
+	accounts, thresholdBlocked, useMixed, err := s.listSchedulableAccountsWithThresholdBlocked(ctx, groupID, platform, hasForcePlatform)
 	if err != nil {
 		return nil, err
 	}
@@ -331,6 +331,25 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] context group routing miss: group_id=%d model=%s patterns(sample)=%v", group.ID, requestedModel, keys)
 			}
 		}
+	}
+	// Record Pro accounts filtered in-memory by account_scheduling_threshold before Layer 1/2
+	// so soft-sleep overflow is attributed immediately without a DB lookup.
+	recordThresholdBlockedFallback := func(routeFilter []int64) {
+		for i := range thresholdBlocked {
+			acc := &thresholdBlocked[i]
+			if isExcluded(acc.ID) {
+				continue
+			}
+			if len(routeFilter) > 0 && !containsInt64(routeFilter, acc.ID) {
+				continue
+			}
+			if s.isEligibleForDualPoolCapacityFallback(ctx, acc, platform, useMixed, requestedModel, isChannelRestricted) {
+				capacityFallback.unavailable(acc, requestedModel)
+			}
+		}
+	}
+	if len(routingAccountIDs) > 0 {
+		recordThresholdBlockedFallback(routingAccountIDs)
 	}
 
 	// ============ Layer 1: 模型路由优先选择（优先级高于粘性会话） ============
@@ -743,6 +762,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 	// ============ Layer 2: 负载感知选择 ============
 	selectedRouteIDs = nil // All group accounts participate after routed selection falls through.
+	recordThresholdBlockedFallback(nil)
 	slog.Debug("sticky.layer2_fallback",
 		"session", shortSessionHash(sessionHash),
 		"sticky_account_id", stickyAccountID,
@@ -1140,10 +1160,16 @@ func (s *GatewayService) resolvePlatform(ctx context.Context, groupID *int64, gr
 }
 
 func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, bool, error) {
+	accounts, _, useMixed, err := s.listSchedulableAccountsWithThresholdBlocked(ctx, groupID, platform, hasForcePlatform)
+	return accounts, useMixed, err
+}
+
+func (s *GatewayService) listSchedulableAccountsWithThresholdBlocked(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, []Account, bool, error) {
 	if s.schedulerSnapshot != nil {
 		accounts, useMixed, err := s.schedulerSnapshot.ListSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
+		var blocked []Account
 		if err == nil {
-			accounts = s.filterAccountsBySchedulingThreshold(ctx, accounts)
+			accounts, blocked = s.filterAccountsBySchedulingThresholdWithBlocked(ctx, accounts)
 			if platform == PlatformGrok || strings.EqualFold(platform, PlatformGrok) {
 				accounts = s.filterGrokFreeQuotaAccountsForGateway(ctx, accounts)
 			}
@@ -1164,7 +1190,7 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 				}
 			}
 		}
-		return accounts, useMixed, err
+		return accounts, blocked, useMixed, err
 	}
 	useMixed := (platform == PlatformAnthropic || platform == PlatformGemini) && !hasForcePlatform
 	if useMixed {
@@ -1183,7 +1209,7 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 				"group_id", derefGroupID(groupID),
 				"platform", platform,
 				"error", err)
-			return nil, useMixed, err
+			return nil, nil, useMixed, err
 		}
 		filtered := make([]Account, 0, len(accounts))
 		for _, acc := range accounts {
@@ -1208,7 +1234,8 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 					"tls_fingerprint", acc.IsTLSFingerprintEnabled())
 			}
 		}
-		return s.filterAccountsBySchedulingThreshold(ctx, filtered), useMixed, nil
+		kept, blocked := s.filterAccountsBySchedulingThresholdWithBlocked(ctx, filtered)
+		return kept, blocked, useMixed, nil
 	}
 
 	var accounts []Account
@@ -1226,7 +1253,7 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 			"group_id", derefGroupID(groupID),
 			"platform", platform,
 			"error", err)
-		return nil, useMixed, err
+		return nil, nil, useMixed, err
 	}
 	slog.Debug("account_scheduling_list_single",
 		"group_id", derefGroupID(groupID),
@@ -1243,11 +1270,11 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 				"tls_fingerprint", acc.IsTLSFingerprintEnabled())
 		}
 	}
-	accounts = s.filterAccountsBySchedulingThreshold(ctx, accounts)
+	kept, blocked := s.filterAccountsBySchedulingThresholdWithBlocked(ctx, accounts)
 	if platform == PlatformGrok || strings.EqualFold(platform, PlatformGrok) {
-		accounts = s.filterGrokFreeQuotaAccountsForGateway(ctx, accounts)
+		kept = s.filterGrokFreeQuotaAccountsForGateway(ctx, kept)
 	}
-	return accounts, useMixed, nil
+	return kept, blocked, useMixed, nil
 }
 
 // WithSingleAntigravityAccountGroupProbe 为请求挂载「分组是否只有一个 antigravity 可调度账号」的延迟判定。
@@ -1347,7 +1374,7 @@ func (s *GatewayService) hasTemporarilyUnavailablePrimaryPool(
 		platforms = append(platforms, PlatformAntigravity)
 	}
 	includeGrouped := s.cfg != nil && s.cfg.RunMode == config.RunModeSimple
-	configured, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, platforms, includeGrouped)
+	configured, err := s.listPrimaryPoolAvailabilityCandidates(ctx, groupID, platforms, includeGrouped)
 	if err != nil || len(configured) == 0 {
 		return false
 	}
@@ -1368,6 +1395,74 @@ func (s *GatewayService) hasTemporarilyUnavailablePrimaryPool(
 		}
 	}
 	return fallback.appliesTo(selectedMax, requestedModel)
+}
+
+const defaultPrimaryPoolCandidatesCacheTTL = 5 * time.Second
+
+func (s *GatewayService) effectivePrimaryPoolCandidatesTTL() time.Duration {
+	if s.primaryPoolCandidatesTTL > 0 {
+		return s.primaryPoolCandidatesTTL
+	}
+	if s.schedulerSnapshot != nil {
+		return defaultPrimaryPoolCandidatesCacheTTL
+	}
+	return 0
+}
+
+func (s *GatewayService) listPrimaryPoolAvailabilityCandidates(
+	ctx context.Context,
+	groupID *int64,
+	platforms []string,
+	includeGrouped bool,
+) ([]Account, error) {
+	ttl := s.effectivePrimaryPoolCandidatesTTL()
+	if ttl <= 0 {
+		return s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, platforms, includeGrouped)
+	}
+	key := fmt.Sprintf("g=%d|p=%s|inc=%t", derefGroupID(groupID), strings.Join(platforms, ","), includeGrouped)
+	now := time.Now()
+	s.primaryPoolCandidatesMu.RLock()
+	if entry, ok := s.primaryPoolCandidatesCache[key]; ok && now.Before(entry.expiresAt) {
+		s.primaryPoolCandidatesMu.RUnlock()
+		return entry.accounts, nil
+	}
+	s.primaryPoolCandidatesMu.RUnlock()
+
+	v, err, _ := s.primaryPoolCandidatesSF.Do(key, func() (any, error) {
+		now := time.Now()
+		s.primaryPoolCandidatesMu.RLock()
+		if entry, ok := s.primaryPoolCandidatesCache[key]; ok && now.Before(entry.expiresAt) {
+			s.primaryPoolCandidatesMu.RUnlock()
+			return entry.accounts, nil
+		}
+		s.primaryPoolCandidatesMu.RUnlock()
+
+		loaded, loadErr := s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, platforms, includeGrouped)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		s.primaryPoolCandidatesMu.Lock()
+		if s.primaryPoolCandidatesCache == nil {
+			s.primaryPoolCandidatesCache = make(map[string]primaryPoolCandidatesEntry, 16)
+		} else if len(s.primaryPoolCandidatesCache) >= 512 {
+			for k, e := range s.primaryPoolCandidatesCache {
+				if !now.Before(e.expiresAt) {
+					delete(s.primaryPoolCandidatesCache, k)
+				}
+			}
+		}
+		s.primaryPoolCandidatesCache[key] = primaryPoolCandidatesEntry{
+			accounts:  loaded,
+			expiresAt: now.Add(ttl),
+		}
+		s.primaryPoolCandidatesMu.Unlock()
+		return loaded, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	accounts, _ := v.([]Account)
+	return accounts, nil
 }
 
 func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Context, account *Account, requestedModel string) bool {
@@ -1756,19 +1851,26 @@ func (s *GatewayService) getSchedulableAccount(ctx context.Context, accountID in
 // filterAccountsBySchedulingThreshold 在 accounts 上原地剔除被调度阈值暂停的账号并返回剔除后的切片；
 // accounts 必须由调用方独占，调用后只能使用返回值。
 func (s *GatewayService) filterAccountsBySchedulingThreshold(ctx context.Context, accounts []Account) []Account {
+	kept, _ := s.filterAccountsBySchedulingThresholdWithBlocked(ctx, accounts)
+	return kept
+}
+
+func (s *GatewayService) filterAccountsBySchedulingThresholdWithBlocked(ctx context.Context, accounts []Account) ([]Account, []Account) {
 	if len(accounts) == 0 {
-		return accounts
+		return accounts, nil
 	}
 
+	var blocked []Account
 	filtered := accounts[:0]
 	for i := range accounts {
 		if s.isAccountBlockedBySchedulingThreshold(ctx, &accounts[i]) {
+			blocked = append(blocked, accounts[i])
 			continue
 		}
 		filtered = append(filtered, accounts[i])
 	}
 	clear(accounts[len(filtered):])
-	return filtered
+	return filtered, blocked
 }
 
 func (s *GatewayService) isAccountBlockedBySchedulingThreshold(ctx context.Context, account *Account) bool {

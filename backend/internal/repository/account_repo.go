@@ -3461,6 +3461,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		if updates.Schedulable != nil && !*updates.Schedulable {
 			shouldSync = true
 		}
+		if updates.ProxyID != nil {
+			shouldSync = true
+		}
 		if shouldSync {
 			r.syncSchedulerAccountSnapshots(baseCtx, ids)
 		}

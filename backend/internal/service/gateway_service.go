@@ -904,9 +904,18 @@ type GatewayService struct {
 	resolver              *ModelPricingResolver
 	compositeResolver     *CompositeRouteResolver
 	debugGatewayBodyFile  atomic.Pointer[os.File] // non-nil when SUB2API_DEBUG_GATEWAY_BODY is set
-	tlsFPProfileService   *TLSFingerprintProfileService
-	balanceNotifyService  *BalanceNotifyService
-	userPlatformQuotaRepo UserPlatformQuotaRepository
+	tlsFPProfileService        *TLSFingerprintProfileService
+	balanceNotifyService       *BalanceNotifyService
+	userPlatformQuotaRepo      UserPlatformQuotaRepository
+	primaryPoolCandidatesMu    sync.RWMutex
+	primaryPoolCandidatesCache map[string]primaryPoolCandidatesEntry
+	primaryPoolCandidatesSF    singleflight.Group
+	primaryPoolCandidatesTTL   time.Duration
+}
+
+type primaryPoolCandidatesEntry struct {
+	accounts  []Account
+	expiresAt time.Time
 }
 
 // NewGatewayService creates a new GatewayService

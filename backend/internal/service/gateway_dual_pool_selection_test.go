@@ -267,3 +267,40 @@ func TestAdmittedAccountSessionUsesConfiguredTTL(t *testing.T) {
 	require.NoError(t, svc.BindAdmittedAccountSession(ctx, &groupID, "default-ttl", a))
 	require.Equal(t, stickySessionTTL, cache.ttl)
 }
+
+type countingAvailabilityRepo struct {
+	*mockAccountRepoForPlatform
+	availabilityCalls int
+}
+
+func (r *countingAvailabilityRepo) ListModelAvailabilityCandidates(ctx context.Context, groupID *int64, platforms []string, includeGrouped bool) ([]Account, error) {
+	r.availabilityCalls++
+	return r.mockAccountRepoForPlatform.ListModelAvailabilityCandidates(ctx, groupID, platforms, includeGrouped)
+}
+
+func TestDualPoolPrimaryCooldownLookupUsesShortTTLCache(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	f := newLoadAwareRestrictionFixture(t, false, nil, nil)
+	baseRepo := f.svc.accountRepo.(*mockAccountRepoForPlatform)
+	countingRepo := &countingAvailabilityRepo{mockAccountRepoForPlatform: baseRepo}
+	f.svc.accountRepo = countingRepo
+	f.svc.primaryPoolCandidatesTTL = 5 * time.Second
+
+	future := time.Now().Add(20 * time.Minute)
+	baseRepo.accounts[0].Priority = 10
+	baseRepo.accounts[0].TempUnschedulableUntil = &future
+	baseRepo.accounts[1].Priority = 80
+	for i, tier := range []string{"PRO", "MAX"} {
+		baseRepo.accounts[i].Credentials = nil
+		baseRepo.accounts[i].AccountGroups = []AccountGroup{{GroupID: f.groupID}}
+		baseRepo.accounts[i].Extra = map[string]any{"anytoken_pool_tier": tier, "anytoken_dual_pool_enabled": true}
+	}
+
+	for i := 0; i < 5; i++ {
+		selected, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "", model, nil, "", 0)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), selected.Account.ID)
+		require.True(t, selected.ProCapacityFallback)
+	}
+	require.Equal(t, 1, countingRepo.availabilityCalls, "repeated Max overflow selections within TTL should reuse cached primary pool candidates")
+}
