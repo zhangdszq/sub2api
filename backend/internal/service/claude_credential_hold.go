@@ -14,7 +14,10 @@ import (
 
 const ClaudeCredentialHoldKey = "claude_oauth_refresh_required"
 
-var ErrClaudeUsageUnauthorized = errors.New("Claude usage credential rejected")
+var (
+	ErrClaudeUsageUnauthorized        = errors.New("Claude usage credential rejected")
+	errClaudeCredentialVerdictPersist = errors.New("persist Claude credential verdict")
+)
 
 func (a *Account) isClaudeOAuthAccount() bool {
 	return a != nil && a.Platform == PlatformAnthropic && a.Type == AccountTypeOAuth
@@ -77,5 +80,13 @@ func (s *GatewayService) sendAnthropicRequest(req *http.Request, proxyURL string
 // A successful issuer exchange confirms the new token. The repository checks
 // that it is still current and differs from the last rejected token.
 func (s *RateLimitService) ConfirmRefreshedClaudeToken(ctx context.Context, a *Account, token string) error {
-	return recordClaudeCredentialVerdict(ctx, s.accountRepo, a, token, true)
+	if err := recordClaudeCredentialVerdict(ctx, s.accountRepo, a, token, true); err != nil {
+		return err
+	}
+	if s.tempUnschedCache != nil && a != nil && a.isClaudeOAuthAccount() {
+		if delErr := s.tempUnschedCache.DeleteTempUnsched(ctx, a.ID); delErr != nil {
+			slog.Warn("claude_credential_hold_clear_temp_unsched_cache_failed", "account_id", a.ID, "error", delErr)
+		}
+	}
+	return nil
 }

@@ -14,20 +14,25 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
 type claudeHoldTestRepo struct {
 	rotatedClaudeTokenRepo
-	dispatch string
-	storeErr error
-	digest   []byte
-	accepted bool
-	writes   int
+	dispatch   string
+	storeErr   error
+	verdictErr error
+	digest     []byte
+	accepted   bool
+	writes     int
 }
 
 func (r *claudeHoldTestRepo) SetClaudeCredentialVerdict(_ context.Context, _ int64, digest []byte, accepted bool) error {
+	if r.verdictErr != nil {
+		return r.verdictErr
+	}
 	r.digest, r.accepted = digest, accepted
 	r.writes++
 	if !accepted {
@@ -172,4 +177,44 @@ func TestForcedBatchVerifiesReplacementClaudeCredential(t *testing.T) {
 		require.Equal(t, sum[:], repo.digest)
 		require.Equal(t, !rejected, repo.accepted)
 	}
+}
+
+func TestRestrictedAdminProbeDoesNotPoisonHoldVerificationCache(t *testing.T) {
+	account := &Account{ID: 71, Platform: PlatformAnthropic, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "replacement"}, Extra: map[string]any{ClaudeCredentialHoldKey: true}}
+	repo := &heldBatchRepo{account: account}
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache(), usageFetcher: claudeHoldUsage{}, usageLogRepo: &usageBatchLogRepoStub{}}
+
+	restrictedCtx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{
+		Policy: adminaccess.Policy{
+			Rules: []adminaccess.Rule{{
+				Permissions:      []string{"accounts.usage.read"},
+				Platforms:        []string{PlatformAnthropic},
+				AccountTypes:     []string{AccountTypeOAuth},
+				IncludeUngrouped: true,
+			}},
+		},
+	})
+	_, err := svc.getUsageForAccount(restrictedCtx, account, false)
+	require.NoError(t, err)
+	require.Equal(t, 0, repo.writes, "restricted admin must not clear credential hold")
+
+	// Full admin non-forced call immediately afterward must bypass any restricted result and clear the hold.
+	_, err = svc.getUsageForAccount(context.Background(), account, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.writes, "full admin must verify and clear hold despite prior restricted probe")
+	require.True(t, repo.accepted)
+}
+
+func TestVerdictPersistErrorIsNotNegativeCached(t *testing.T) {
+	account := &Account{ID: 71, Platform: PlatformAnthropic, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "replacement"}, Extra: map[string]any{ClaudeCredentialHoldKey: true}}
+	repo := &heldBatchRepo{account: account}
+	repo.verdictErr = errors.New("transient db error")
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache(), usageFetcher: claudeHoldUsage{}, usageLogRepo: &usageBatchLogRepoStub{}}
+
+	_, err := svc.getUsageForAccount(context.Background(), account, false)
+	require.Error(t, err)
+	_, cached := svc.cache.apiCache.Load(account.ID)
+	require.False(t, cached, "local verdict persistence error must not be negative-cached")
 }

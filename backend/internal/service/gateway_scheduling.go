@@ -2200,9 +2200,9 @@ func sameLastUsedAt(a, b *time.Time) bool {
 // mode: "last_used"(按最后使用时间) 或 "random"(随机)
 func (s *GatewayService) sortCandidatesForFallback(accounts []*Account, preferOAuth bool, mode string, requestedModel string) {
 	if mode == "random" {
-		// 先按模型有效优先级排序，然后在同有效优先级内随机打乱
+		// 先按模型有效优先级排序，然后在同有效优先级内随机打乱（保留 preferOAuth 分段）
 		sortAccountsByPriorityOnly(accounts, preferOAuth, requestedModel)
-		shuffleWithinPriority(accounts, requestedModel)
+		shuffleWithinPriority(accounts, preferOAuth, requestedModel)
 	} else {
 		// 默认按有效优先级与最后使用时间排序
 		sortAccountsByPriorityAndLastUsedForModel(accounts, preferOAuth, requestedModel)
@@ -2224,12 +2224,11 @@ func sortAccountsByPriorityOnly(accounts []*Account, preferOAuth bool, requested
 	})
 }
 
-// shuffleWithinPriority 在同有效优先级内随机打乱顺序
-func shuffleWithinPriority(accounts []*Account, requestedModel string) {
+// shuffleWithinPriority 在同有效优先级内随机打乱顺序（preferOAuth 时保持 OAuth 段在前）
+func shuffleWithinPriority(accounts []*Account, preferOAuth bool, requestedModel string) {
 	if len(accounts) <= 1 {
 		return
 	}
-	r := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
 	start := 0
 	for start < len(accounts) {
 		priority := accounts[start].GetEffectivePriorityForModel(requestedModel)
@@ -2239,9 +2238,29 @@ func shuffleWithinPriority(accounts []*Account, requestedModel string) {
 		}
 		// 对 [start, end) 范围内的账户随机打乱
 		if end-start > 1 {
-			r.Shuffle(end-start, func(i, j int) {
-				accounts[start+i], accounts[start+j] = accounts[start+j], accounts[start+i]
-			})
+			if preferOAuth {
+				oauth := make([]*Account, 0, end-start)
+				others := make([]*Account, 0, end-start)
+				for _, acc := range accounts[start:end] {
+					if acc.Type == AccountTypeOAuth {
+						oauth = append(oauth, acc)
+					} else {
+						others = append(others, acc)
+					}
+				}
+				if len(oauth) > 1 {
+					mathrand.Shuffle(len(oauth), func(i, j int) { oauth[i], oauth[j] = oauth[j], oauth[i] })
+				}
+				if len(others) > 1 {
+					mathrand.Shuffle(len(others), func(i, j int) { others[i], others[j] = others[j], others[i] })
+				}
+				copy(accounts[start:], oauth)
+				copy(accounts[start+len(oauth):], others)
+			} else {
+				mathrand.Shuffle(end-start, func(i, j int) {
+					accounts[start+i], accounts[start+j] = accounts[start+j], accounts[start+i]
+				})
+			}
 		}
 		start = end
 	}

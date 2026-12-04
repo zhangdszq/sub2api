@@ -411,4 +411,13 @@ func TestDualPoolModelPriorityOverridesSurviveShuffleAndFallback(t *testing.T) {
 	chosen, err := f.svc.SelectAccountForModelWithExclusions(f.ctx, &f.groupID, "", opusModel, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(101), chosen.ID)
+
+	// Random fallback mode must preserve preferOAuth ordering within equal-priority groups.
+	oauthAcc := &Account{ID: 201, Platform: PlatformGemini, Type: AccountTypeOAuth, Priority: 50}
+	apiKeyAcc := &Account{ID: 202, Platform: PlatformGemini, Type: AccountTypeAPIKey, Priority: 50}
+	for iter := 0; iter < 50; iter++ {
+		cands := []*Account{apiKeyAcc, oauthAcc}
+		svc.sortCandidatesForFallback(cands, true, "random", "gemini-2.5-pro")
+		require.Equal(t, int64(201), cands[0].ID, "random fallback mode must keep OAuth ahead when preferOAuth=true")
+	}
 }

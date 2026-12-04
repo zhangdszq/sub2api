@@ -1599,6 +1599,14 @@ func (h *AccountHandler) Refresh(c *gin.Context) {
 		return
 	}
 
+	// ConfirmRefreshedClaudeToken runs in AfterAccountCommit after UpdateAccount returns,
+	// so reload held accounts to return the cleared hold/cooldown state in the HTTP response.
+	if updatedAccount != nil && updatedAccount.ClaudeCredentialHeld() {
+		if fresh, reloadErr := h.adminService.GetAccount(c.Request.Context(), updatedAccount.ID); reloadErr == nil && fresh != nil {
+			updatedAccount = fresh
+		}
+	}
+
 	if warning == "missing_project_id_temporary" {
 		response.Success(c, gin.H{
 			"account": h.buildAccountResponseWithRuntime(c.Request.Context(), updatedAccount),

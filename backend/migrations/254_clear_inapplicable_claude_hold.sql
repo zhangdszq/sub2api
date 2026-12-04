@@ -30,7 +30,14 @@ FOR EACH ROW EXECUTE FUNCTION clear_inapplicable_claude_hold();
 
 WITH repaired AS (
     UPDATE accounts SET type = type, updated_at = NOW()
-    WHERE claude_rejected_token_hash IS NOT NULL AND (platform <> 'anthropic' OR type <> 'oauth')
+    WHERE claude_rejected_token_hash IS NOT NULL
+      AND deleted_at IS NULL
+      AND (platform <> 'anthropic' OR type <> 'oauth')
+      AND NOT (
+          platform = 'anthropic' AND type = 'setup-token' AND
+          (coalesce(credentials->>'access_token', '') = '' OR
+           sha256(convert_to(credentials->>'access_token', 'UTF8')) = claude_rejected_token_hash)
+      )
     RETURNING id, claude_rejected_token_hash
 )
 INSERT INTO scheduler_outbox (event_type, account_id)

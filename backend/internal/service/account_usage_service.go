@@ -451,7 +451,8 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 	// 只有oauth类型账号可以通过API获取usage（有profile scope）
 	if account.CanGetUsage() {
 		credentialHash := sha256.Sum256([]byte(account.GetCredential("access_token")))
-		verifyHold := forceProbe && account.ClaudeCredentialHeld()
+		canClearHold := account.ClaudeCredentialHeld() && adminaccess.RestrictedFromContext(ctx) == nil
+		verifyHold := forceProbe && canClearHold
 		cachedUsage := func() (*ClaudeUsageResponse, error) {
 			if verifyHold {
 				return nil, nil
@@ -464,6 +465,10 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 			age := time.Since(cached.timestamp)
 			if cached.err != nil && age < apiErrorCacheTTL {
 				return nil, cached.err
+			}
+			// Do not let an unverified cached 200 OK prevent a full admin from clearing an active hold.
+			if cached.err == nil && canClearHold {
+				return nil, nil
 			}
 			if age < apiCacheTTL {
 				return cached.response, nil
@@ -486,15 +491,19 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 				return nil, ctx.Err()
 			}
 
-			flightKey := fmt.Sprintf("usage:%d:%x:%t", accountID, credentialHash, verifyHold)
+			flightKey := fmt.Sprintf("usage:%d:%x:%t:%t", accountID, credentialHash, verifyHold, canClearHold)
 			result, flightErr, _ := s.cache.apiFlight.Do(flightKey, func() (any, error) {
 				if resp, err := cachedUsage(); resp != nil || err != nil {
 					return resp, err
 				}
 				resp, err := s.fetchOAuthUsageRaw(ctx, account)
-				s.cache.apiCache.Store(accountID, &apiUsageCache{
-					credentialHash: credentialHash, response: resp, err: err, timestamp: time.Now(),
-				})
+				skipCache := (err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errClaudeCredentialVerdictPersist))) ||
+					(err == nil && account.ClaudeCredentialHeld() && !canClearHold)
+				if !skipCache {
+					s.cache.apiCache.Store(accountID, &apiUsageCache{
+						credentialHash: credentialHash, response: resp, err: err, timestamp: time.Now(),
+					})
+				}
 				return resp, err
 			})
 			if flightErr != nil {
@@ -1831,7 +1840,7 @@ func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *A
 	resp, err := s.usageFetcher.FetchUsageWithOptions(ctx, opts)
 	if errors.Is(err, ErrClaudeUsageUnauthorized) || (err == nil && resp != nil && account.ClaudeCredentialHeld() && adminaccess.RestrictedFromContext(ctx) == nil) {
 		if writeErr := recordClaudeCredentialVerdict(ctx, s.accountRepo, account, accessToken, err == nil); writeErr != nil {
-			return nil, errors.Join(err, fmt.Errorf("persist Claude credential verdict: %w", writeErr))
+			return nil, errors.Join(err, fmt.Errorf("%w: %w", errClaudeCredentialVerdictPersist, writeErr))
 		}
 	}
 	return resp, err
