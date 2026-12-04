@@ -260,6 +260,11 @@ func ClaudeCodeOnly(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldClaudeCodeOnly, v))
 }
 
+// PromptPassthrough applies equality check predicate on the "prompt_passthrough" field. It's identical to PromptPassthroughEQ.
+func PromptPassthrough(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldPromptPassthrough, v))
+}
+
 // FallbackGroupID applies equality check predicate on the "fallback_group_id" field. It's identical to FallbackGroupIDEQ.
 func FallbackGroupID(v int64) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldFallbackGroupID, v))
@@ -2113,6 +2118,16 @@ func ClaudeCodeOnlyEQ(v bool) predicate.Group {
 // ClaudeCodeOnlyNEQ applies the NEQ predicate on the "claude_code_only" field.
 func ClaudeCodeOnlyNEQ(v bool) predicate.Group {
 	return predicate.Group(sql.FieldNEQ(FieldClaudeCodeOnly, v))
+}
+
+// PromptPassthroughEQ applies the EQ predicate on the "prompt_passthrough" field.
+func PromptPassthroughEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldPromptPassthrough, v))
+}
+
+// PromptPassthroughNEQ applies the NEQ predicate on the "prompt_passthrough" field.
+func PromptPassthroughNEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldPromptPassthrough, v))
 }
 
 // FallbackGroupIDEQ applies the EQ predicate on the "fallback_group_id" field.

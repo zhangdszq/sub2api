@@ -854,6 +854,20 @@ func (_u *GroupUpdate) SetNillableClaudeCodeOnly(v *bool) *GroupUpdate {
 	return _u
 }
 
+// SetPromptPassthrough sets the "prompt_passthrough" field.
+func (_u *GroupUpdate) SetPromptPassthrough(v bool) *GroupUpdate {
+	_u.mutation.SetPromptPassthrough(v)
+	return _u
+}
+
+// SetNillablePromptPassthrough sets the "prompt_passthrough" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillablePromptPassthrough(v *bool) *GroupUpdate {
+	if v != nil {
+		_u.SetPromptPassthrough(*v)
+	}
+	return _u
+}
+
 // SetFallbackGroupID sets the "fallback_group_id" field.
 func (_u *GroupUpdate) SetFallbackGroupID(v int64) *GroupUpdate {
 	_u.mutation.ResetFallbackGroupID()
@@ -1847,6 +1861,9 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.ClaudeCodeOnly(); ok {
 		_spec.SetField(group.FieldClaudeCodeOnly, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.PromptPassthrough(); ok {
+		_spec.SetField(group.FieldPromptPassthrough, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.FallbackGroupID(); ok {
 		_spec.SetField(group.FieldFallbackGroupID, field.TypeInt64, value)
@@ -3091,6 +3108,20 @@ func (_u *GroupUpdateOne) SetNillableClaudeCodeOnly(v *bool) *GroupUpdateOne {
 	return _u
 }
 
+// SetPromptPassthrough sets the "prompt_passthrough" field.
+func (_u *GroupUpdateOne) SetPromptPassthrough(v bool) *GroupUpdateOne {
+	_u.mutation.SetPromptPassthrough(v)
+	return _u
+}
+
+// SetNillablePromptPassthrough sets the "prompt_passthrough" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillablePromptPassthrough(v *bool) *GroupUpdateOne {
+	if v != nil {
+		_u.SetPromptPassthrough(*v)
+	}
+	return _u
+}
+
 // SetFallbackGroupID sets the "fallback_group_id" field.
 func (_u *GroupUpdateOne) SetFallbackGroupID(v int64) *GroupUpdateOne {
 	_u.mutation.ResetFallbackGroupID()
@@ -4114,6 +4145,9 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if value, ok := _u.mutation.ClaudeCodeOnly(); ok {
 		_spec.SetField(group.FieldClaudeCodeOnly, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.PromptPassthrough(); ok {
+		_spec.SetField(group.FieldPromptPassthrough, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.FallbackGroupID(); ok {
 		_spec.SetField(group.FieldFallbackGroupID, field.TypeInt64, value)

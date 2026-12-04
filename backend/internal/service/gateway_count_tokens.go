@@ -82,7 +82,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	}
 
 	isClaudeCodeCT := IsClaudeCodeClient(ctx) || isClaudeCodeClient(c.GetHeader("User-Agent"), parsed.MetadataUserID)
-	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT
+	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT && !s.isPromptPassthrough(ctx, c, account)
 
 	if shouldMimicClaudeCode {
 		var normalizedBody []byte
