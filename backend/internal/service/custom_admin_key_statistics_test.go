@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -63,7 +64,7 @@ func TestScopedAdminUsageReadDoesNotRecoverAccount(t *testing.T) {
 			a := &Account{ID: 1, Platform: platform, Type: AccountTypeOAuth, GroupIDs: []int64{1}, Status: StatusError, ErrorMessage: "unauthenticated", Credentials: map[string]any{"access_token": "token", "scope": "user:profile"}}
 			repo := &scopedUsageRecoveryRepo{stubQuotaAccountRepo: stubQuotaAccountRepo{accounts: map[int64]*Account{1: a}}}
 			cache := NewUsageCache()
-			cache.apiCache.Store(int64(1), &apiUsageCache{response: &ClaudeUsageResponse{}, timestamp: time.Now()})
+			cache.apiCache.Store(int64(1), &apiUsageCache{credentialHash: sha256.Sum256([]byte(a.GetCredential("access_token"))), response: &ClaudeUsageResponse{}, timestamp: time.Now()})
 			svc := &AccountUsageService{accountRepo: repo, usageLogRepo: &usageBatchLogRepoStub{}, cache: cache}
 			ctx := scopedStatisticsServiceContext("accounts.usage.read")
 			adminaccess.FromContext(ctx).Policy.Rules[0].Platforms = []string{platform}

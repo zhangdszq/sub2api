@@ -61,6 +61,30 @@ func TestDualPoolAccountHelpersAndRiskGateAccessSeparation(t *testing.T) {
 	})
 	require.True(t, pro.IsAllowedByDualPoolRiskGate(riskCtx))
 	require.False(t, maxAcc.IsAllowedByDualPoolRiskGate(riskCtx))
+
+	// A held or expired Claude OAuth credential is an auth outage, not capacity overflow.
+	future := time.Now().Add(30 * time.Minute)
+	past := time.Now().Add(-5 * time.Minute).Format(time.RFC3339)
+	heldPro := &Account{
+		ID:                     3,
+		Platform:               PlatformAnthropic,
+		Type:                   AccountTypeOAuth,
+		Status:                 StatusActive,
+		Schedulable:            true,
+		TempUnschedulableUntil: &future,
+		Extra:                  map[string]any{ClaudeCredentialHoldKey: true},
+	}
+	expiredPro := &Account{
+		ID:                     4,
+		Platform:               PlatformAnthropic,
+		Type:                   AccountTypeOAuth,
+		Status:                 StatusActive,
+		Schedulable:            true,
+		TempUnschedulableUntil: &future,
+		Credentials:            map[string]any{"expires_at": past},
+	}
+	require.False(t, heldPro.isTemporarilyUnavailableForCapacity())
+	require.False(t, expiredPro.isTemporarilyUnavailableForCapacity())
 }
 
 func TestAccountSchedulingThresholdReadsFromExtraFallback(t *testing.T) {

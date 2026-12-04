@@ -9,6 +9,14 @@ type accountCredentialsUpdater interface {
 	UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error
 }
 
+func persistRefreshedAccountCredentials(ctx context.Context, repo AccountRepository, account *Account, credentials map[string]any) error {
+	if err := persistAccountCredentials(ctx, repo, account, credentials); err != nil {
+		return err
+	}
+	token, _ := credentials["access_token"].(string)
+	return recordClaudeCredentialVerdict(ctx, repo, account, token, true)
+}
+
 func persistAccountCredentials(ctx context.Context, repo AccountRepository, account *Account, credentials map[string]any) error {
 	if repo == nil || account == nil {
 		return nil

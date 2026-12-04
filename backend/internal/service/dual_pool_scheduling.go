@@ -222,6 +222,9 @@ func (a *Account) isTemporarilyUnavailableForCapacity() bool {
 	if a == nil || !a.IsActive() || !a.Schedulable {
 		return false
 	}
+	if a.ClaudeCredentialHeld() || a.ClaudeCredentialExpired() {
+		return false
+	}
 	now := time.Now()
 	if a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt) {
 		return false

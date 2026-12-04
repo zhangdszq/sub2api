@@ -233,11 +233,13 @@ func TestDualPoolCapacityAttributionRespectsSelectionPath(t *testing.T) {
 
 func TestAdminPolicyUpdatePreservesGatewayUsage(t *testing.T) {
 	repo := &updateAccountCredsRepoStub{account: &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive, Extra: map[string]any{
+		ClaudeCredentialHoldKey: true,
 		"session_window_utilization": 0.8, "passive_usage_7d_utilization": 0.85, "passive_usage_7d_reset": "2030-01-01T00:00:00Z",
 	}}}
 	svc := &adminServiceImpl{accountRepo: repo}
-	updated, err := svc.UpdateAccount(context.Background(), 1, &UpdateAccountInput{Extra: map[string]any{"account_scheduling_threshold": 75, "passive_usage_7d_utilization": 0.1, "passive_usage_sampled_at": "stale"}})
+	updated, err := svc.UpdateAccount(context.Background(), 1, &UpdateAccountInput{Extra: map[string]any{"account_scheduling_threshold": 75, "passive_usage_7d_utilization": 0.1, "passive_usage_sampled_at": "stale", ClaudeCredentialHoldKey: false}})
 	require.NoError(t, err)
+	require.Equal(t, true, updated.Extra[ClaudeCredentialHoldKey])
 	require.Equal(t, 0.8, updated.Extra["session_window_utilization"])
 	require.Equal(t, 0.85, updated.Extra["passive_usage_7d_utilization"])
 	require.Equal(t, "2030-01-01T00:00:00Z", updated.Extra["passive_usage_7d_reset"])

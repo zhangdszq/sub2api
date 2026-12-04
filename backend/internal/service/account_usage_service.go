@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
@@ -99,9 +101,10 @@ type opsMonitoringStatusReader interface {
 // apiUsageCache 缓存从 Anthropic API 获取的使用率数据（utilization, resets_at）
 // 同时支持缓存错误响应（负缓存），防止 429 等错误导致的重试风暴
 type apiUsageCache struct {
-	response  *ClaudeUsageResponse
-	err       error // 非 nil 表示缓存的错误（负缓存）
-	timestamp time.Time
+	credentialHash [sha256.Size]byte
+	response       *ClaudeUsageResponse
+	err            error // 非 nil 表示缓存的错误（负缓存）
+	timestamp      time.Time
 }
 
 // windowStatsCache 缓存从本地数据库查询的窗口统计（requests, tokens, cost）
@@ -447,20 +450,29 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 
 	// 只有oauth类型账号可以通过API获取usage（有profile scope）
 	if account.CanGetUsage() {
-		var apiResp *ClaudeUsageResponse
-
-		// 1. 检查缓存（成功响应 3 分钟 / 错误响应 1 分钟）
-		if cached, ok := s.cache.apiCache.Load(accountID); ok {
-			if cache, ok := cached.(*apiUsageCache); ok {
-				age := time.Since(cache.timestamp)
-				if cache.err != nil && age < apiErrorCacheTTL {
-					// 负缓存命中：返回缓存的错误，避免重试风暴
-					return nil, cache.err
-				}
-				if cache.response != nil && age < apiCacheTTL {
-					apiResp = cache.response
-				}
+		credentialHash := sha256.Sum256([]byte(account.GetCredential("access_token")))
+		verifyHold := forceProbe && account.ClaudeCredentialHeld()
+		cachedUsage := func() (*ClaudeUsageResponse, error) {
+			if verifyHold {
+				return nil, nil
 			}
+			value, _ := s.cache.apiCache.Load(accountID)
+			cached, _ := value.(*apiUsageCache)
+			if cached == nil || cached.credentialHash != credentialHash {
+				return nil, nil
+			}
+			age := time.Since(cached.timestamp)
+			if cached.err != nil && age < apiErrorCacheTTL {
+				return nil, cached.err
+			}
+			if age < apiCacheTTL {
+				return cached.response, nil
+			}
+			return nil, nil
+		}
+		apiResp, cachedErr := cachedUsage()
+		if cachedErr != nil {
+			return nil, cachedErr
 		}
 
 		// 2. 如果没有有效缓存，通过 singleflight 从 API 获取（防止并发击穿）
@@ -474,35 +486,16 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 				return nil, ctx.Err()
 			}
 
-			flightKey := fmt.Sprintf("usage:%d", accountID)
+			flightKey := fmt.Sprintf("usage:%d:%x:%t", accountID, credentialHash, verifyHold)
 			result, flightErr, _ := s.cache.apiFlight.Do(flightKey, func() (any, error) {
-				// 再次检查缓存（可能在等待 singleflight 期间被其他请求填充）
-				if cached, ok := s.cache.apiCache.Load(accountID); ok {
-					if cache, ok := cached.(*apiUsageCache); ok {
-						age := time.Since(cache.timestamp)
-						if cache.err != nil && age < apiErrorCacheTTL {
-							return nil, cache.err
-						}
-						if cache.response != nil && age < apiCacheTTL {
-							return cache.response, nil
-						}
-					}
+				if resp, err := cachedUsage(); resp != nil || err != nil {
+					return resp, err
 				}
-				resp, fetchErr := s.fetchOAuthUsageRaw(ctx, account)
-				if fetchErr != nil {
-					// 负缓存：缓存错误响应，防止后续请求重复触发 429
-					s.cache.apiCache.Store(accountID, &apiUsageCache{
-						err:       fetchErr,
-						timestamp: time.Now(),
-					})
-					return nil, fetchErr
-				}
-				// 缓存成功响应
+				resp, err := s.fetchOAuthUsageRaw(ctx, account)
 				s.cache.apiCache.Store(accountID, &apiUsageCache{
-					response:  resp,
-					timestamp: time.Now(),
+					credentialHash: credentialHash, response: resp, err: err, timestamp: time.Now(),
 				})
-				return resp, nil
+				return resp, err
 			})
 			if flightErr != nil {
 				return nil, flightErr
@@ -1832,7 +1825,13 @@ func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *A
 		}
 	}
 
-	return s.usageFetcher.FetchUsageWithOptions(ctx, opts)
+	resp, err := s.usageFetcher.FetchUsageWithOptions(ctx, opts)
+	if errors.Is(err, ErrClaudeUsageUnauthorized) || (err == nil && resp != nil && account.ClaudeCredentialHeld() && adminaccess.RestrictedFromContext(ctx) == nil) {
+		if writeErr := recordClaudeCredentialVerdict(ctx, s.accountRepo, account, accessToken, err == nil); writeErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("persist Claude credential verdict: %w", writeErr))
+		}
+	}
+	return resp, err
 }
 
 // parseTime 尝试多种格式解析时间

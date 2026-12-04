@@ -1555,6 +1555,12 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 	}
 
 	service.AfterAccountCommit(ctx, func(ctx context.Context) {
+		if h.rateLimitService != nil {
+			token, _ := newCredentials["access_token"].(string)
+			if err := h.rateLimitService.ConfirmRefreshedClaudeToken(ctx, updatedAccount, token); err != nil {
+				log.Printf("[WARN] Failed to confirm refreshed credential for account %d: %v", updatedAccount.ID, err)
+			}
+		}
 		// 刷新成功后，清除 token 缓存，确保下次请求使用新 token
 		if h.tokenCacheInvalidator != nil {
 			if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(ctx, updatedAccount); invalidateErr != nil {

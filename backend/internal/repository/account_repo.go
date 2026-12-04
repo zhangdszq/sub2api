@@ -2587,6 +2587,12 @@ func (r *accountRepository) SetTempUnschedulable(ctx context.Context, id int64, 
 			updated_at = NOW()
 		WHERE id = $3
 			AND deleted_at IS NULL
+			AND (platform <> 'anthropic' OR type <> 'oauth'
+			    OR ($2 NOT LIKE 'OAuth 401:%' AND $2 <> 'Authentication failed (401): invalid or expired credentials')
+			    OR (claude_rejected_token_hash = sha256(convert_to(credentials->>'access_token', 'UTF8'))
+			        AND (temp_unschedulable_until IS NULL OR temp_unschedulable_until <= NOW()
+			            OR temp_unschedulable_reason LIKE 'OAuth 401:%'
+			            OR temp_unschedulable_reason = 'Authentication failed (401): invalid or expired credentials')))
 			AND (temp_unschedulable_until IS NULL OR temp_unschedulable_until < $1)
 	`, until, reason, id)
 	if err != nil {

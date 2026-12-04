@@ -611,6 +611,9 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if writeErr := observeClaudeCredentialResponse(ctx, s.accountRepo, account, req, resp.StatusCode, true); writeErr != nil {
+		return s.sendErrorAndEnd(c, "Failed to persist credential verification")
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
