@@ -95,6 +95,9 @@ func TestAccountSchedulingThresholdReadsFromExtraFallback(t *testing.T) {
 		ID:               10,
 		Platform:         PlatformAnthropic,
 		SessionWindowEnd: &resetAt,
+		Credentials: map[string]any{
+			"account_scheduling_threshold": "",
+		},
 		Extra: map[string]any{
 			"account_scheduling_threshold": 75,
 			"session_window_utilization":   0.76,

@@ -1713,6 +1713,17 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		}
 	}
 
+	// Confirm the newly authorized Claude OAuth token so any stale credential hold
+	// or OAuth 401 cooldown from a previously rejected token is released immediately.
+	if h.rateLimitService != nil && updatedAccount.Platform == service.PlatformAnthropic && updatedAccount.Type == service.AccountTypeOAuth {
+		if confirmErr := h.rateLimitService.ConfirmRefreshedClaudeToken(ctx, updatedAccount, updatedAccount.GetCredential("access_token")); confirmErr != nil {
+			slog.Warn("apply_oauth_credentials.confirm_claude_token_failed",
+				"account_id", accountID,
+				"err", confirmErr,
+			)
+		}
+	}
+
 	if cleared, clearErr := h.adminService.ClearAccountError(ctx, accountID); clearErr != nil {
 		slog.Warn("apply_oauth_credentials.clear_error_failed",
 			"account_id", accountID,

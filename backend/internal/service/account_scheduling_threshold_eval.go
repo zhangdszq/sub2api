@@ -126,7 +126,9 @@ func accountSchedulingThresholdOverride(account *Account) (int, bool) {
 	}
 	if len(account.Credentials) > 0 {
 		if raw, ok := account.Credentials[accountSchedulingThresholdCredentialKey]; ok {
-			return parseAccountSchedulingThresholdValue(raw)
+			if value, valid := parseAccountSchedulingThresholdValue(raw); valid {
+				return value, true
+			}
 		}
 	}
 	if len(account.Extra) > 0 {

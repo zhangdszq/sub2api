@@ -100,4 +100,34 @@ func TestFailoverState_ApplyDualPoolRiskGate(t *testing.T) {
 		require.False(t, opusMeta.IsOverflow)
 		require.True(t, opusMeta.IsOpusDedicated)
 	})
+
+	t.Run("credential hold 503 does not mark overflow or trigger backoff/reset", func(t *testing.T) {
+		fs := NewFailoverState(3, false)
+		credErr := &service.UpstreamFailoverError{
+			StatusCode: http.StatusServiceUnavailable,
+			Stage:      service.GatewayFailureStageAccountAuth,
+			Scope:      service.GatewayFailureScopeAccount,
+			Reason:     service.GatewayFailureReason("claude_credential_held"),
+		}
+		stopNow := fs.ApplyDualPoolRiskGate(proAccount, credErr)
+		require.False(t, stopNow)
+		require.False(t, fs.BuildDualPoolTraceMeta(maxWithOpusOverride, "claude-sonnet-4-6").IsOverflow)
+
+		fs.LastFailoverErr = credErr
+		fs.FailedAccountIDs[proAccount.ID] = struct{}{}
+		require.Equal(t, FailoverExhausted, fs.HandleSelectionExhausted(context.Background()))
+		require.Contains(t, fs.FailedAccountIDs, proAccount.ID)
+	})
+
+	t.Run("503 after 403 risk gate does not clear failed Pro accounts", func(t *testing.T) {
+		fs := NewFailoverState(3, false)
+		fs.ApplyDualPoolRiskGate(proAccount, &service.UpstreamFailoverError{
+			StatusCode:   http.StatusForbidden,
+			ResponseBody: []byte(`{"error":{"message":"Forbidden"}}`),
+		})
+		fs.FailedAccountIDs[proAccount.ID] = struct{}{}
+		fs.LastFailoverErr = &service.UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable}
+		require.Equal(t, FailoverExhausted, fs.HandleSelectionExhausted(context.Background()))
+		require.Contains(t, fs.FailedAccountIDs, proAccount.ID)
+	})
 }

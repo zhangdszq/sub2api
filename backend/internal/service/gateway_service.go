@@ -1428,13 +1428,23 @@ func (s *GatewayService) GetAccessToken(ctx context.Context, account *Account) (
 	case AccountTypeOAuth, AccountTypeSetupToken:
 		// Both oauth and setup-token use OAuth token flow
 		if account.ClaudeCredentialHeld() {
-			return "", "", &UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable}
+			return "", "", &UpstreamFailoverError{
+				StatusCode: http.StatusServiceUnavailable,
+				Stage:      GatewayFailureStageAccountAuth,
+				Scope:      GatewayFailureScopeAccount,
+				Reason:     GatewayFailureReason("claude_credential_held"),
+			}
 		}
 		token, kind, err := s.getOAuthToken(ctx, account)
 		if store, ok := s.accountRepo.(ClaudeCredentialHoldRepository); ok && account.isClaudeOAuthAccount() && err == nil {
 			token, err = store.ClaudeDispatchToken(ctx, account.ID)
 			if err != nil || token == "" {
-				return "", "", &UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable}
+				return "", "", &UpstreamFailoverError{
+					StatusCode: http.StatusServiceUnavailable,
+					Stage:      GatewayFailureStageAccountAuth,
+					Scope:      GatewayFailureScopeAccount,
+					Reason:     GatewayFailureReason("claude_credential_held"),
+				}
 			}
 		}
 		return token, kind, err

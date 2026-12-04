@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -305,4 +306,109 @@ func TestDualPoolPrimaryCooldownLookupUsesShortTTLCache(t *testing.T) {
 		require.True(t, selected.ProCapacityFallback)
 	}
 	require.Equal(t, 1, countingRepo.availabilityCalls, "repeated Max overflow selections within TTL should reuse cached primary pool candidates")
+}
+
+func TestDualPoolPrimaryCooldownLookupConcurrentRaceSafe(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	f := newLoadAwareRestrictionFixture(t, false, nil, nil)
+	baseRepo := f.svc.accountRepo.(*mockAccountRepoForPlatform)
+	f.svc.primaryPoolCandidatesTTL = 5 * time.Second
+
+	future := time.Now().Add(20 * time.Minute)
+	baseRepo.accounts[0].Priority = 10
+	baseRepo.accounts[0].TempUnschedulableUntil = &future
+	baseRepo.accounts[0].Credentials = map[string]any{
+		"model_mapping": map[string]any{model: model},
+	}
+	baseRepo.accounts[1].Priority = 80
+	baseRepo.accounts[1].Credentials = nil
+	for i, tier := range []string{"PRO", "MAX"} {
+		baseRepo.accounts[i].AccountGroups = []AccountGroup{{GroupID: f.groupID}}
+		baseRepo.accounts[i].Extra = map[string]any{"anytoken_pool_tier": tier, "anytoken_dual_pool_enabled": true}
+	}
+
+	var wg sync.WaitGroup
+	selectedMax := &baseRepo.accounts[1]
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				require.True(t, f.svc.hasTemporarilyUnavailablePrimaryPool(f.ctx, &f.groupID, PlatformAnthropic, false, model, nil, nil, nil, selectedMax))
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestDualPoolModelPriorityOverridesSurviveShuffleAndFallback(t *testing.T) {
+	const opusModel = "claude-opus-4-5-20251101"
+	dedicated := &Account{
+		ID:          101,
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Priority:    50,
+		Extra: map[string]any{
+			"anytoken_dual_pool_enabled": true,
+			"anytoken_pool_tier":         "MAX",
+			"model_priority_overrides":   map[string]any{"claude-opus-*": 5},
+		},
+	}
+	regular := &Account{
+		ID:          102,
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Priority:    50,
+		Extra: map[string]any{
+			"anytoken_dual_pool_enabled": true,
+			"anytoken_pool_tier":         "MAX",
+		},
+	}
+	proLowerBase := &Account{
+		ID:          103,
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Priority:    10,
+		Extra: map[string]any{
+			"anytoken_dual_pool_enabled": true,
+			"anytoken_pool_tier":         "PRO",
+		},
+	}
+
+	// Repeat enough iterations to catch any accidental cross-effective-priority shuffle.
+	svc := &GatewayService{}
+	for iter := 0; iter < 50; iter++ {
+		withLoad := []accountWithLoad{
+			{account: dedicated, loadInfo: &AccountLoadInfo{LoadRate: 0}},
+			{account: regular, loadInfo: &AccountLoadInfo{LoadRate: 0}},
+		}
+		shuffleWithinSortGroupsForModel(withLoad, opusModel)
+		require.Equal(t, int64(101), withLoad[0].account.ID)
+
+		for _, mode := range []string{"last_used", "random"} {
+			candidates := []*Account{proLowerBase, regular, dedicated}
+			svc.sortCandidatesForFallback(candidates, false, mode, opusModel)
+			require.Equal(t, int64(101), candidates[0].ID, "fallback mode %s must keep Opus override ahead of Pro base priority", mode)
+			require.Equal(t, int64(103), candidates[1].ID)
+			require.Equal(t, int64(102), candidates[2].ID)
+		}
+	}
+
+	// Legacy selection path must also respect model_priority_overrides.
+	f := newLoadAwareRestrictionFixture(t, false, nil, nil)
+	baseRepo := f.svc.accountRepo.(*mockAccountRepoForPlatform)
+	dedicatedCopy := *dedicated
+	proCopy := *proLowerBase
+	dedicatedCopy.AccountGroups = []AccountGroup{{GroupID: f.groupID}}
+	proCopy.AccountGroups = []AccountGroup{{GroupID: f.groupID}}
+	baseRepo.accounts = []Account{proCopy, dedicatedCopy}
+	chosen, err := f.svc.SelectAccountForModelWithExclusions(f.ctx, &f.groupID, "", opusModel, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(101), chosen.ID)
 }

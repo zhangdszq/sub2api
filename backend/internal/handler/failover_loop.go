@@ -249,7 +249,7 @@ func (s *FailoverState) ApplyDualPoolRiskGate(account *service.Account, failover
 	if s == nil || failoverErr == nil {
 		return false
 	}
-	if account.IsDualPoolEnabled() && account.GetPoolTier() == "PRO" {
+	if account.IsDualPoolEnabled() && account.GetPoolTier() == "PRO" && !failoverErr.IsCredentialFailure() {
 		s.failedPrimaryAttempt = true
 	}
 	isRiskOrAuth, isDeterministic, reason := service.ClassifyFailoverRiskGate(failoverErr.StatusCode, failoverErr.ResponseBody)
@@ -387,6 +387,8 @@ func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAc
 
 	if s.LastFailoverErr != nil &&
 		s.LastFailoverErr.StatusCode == http.StatusServiceUnavailable &&
+		!s.LastFailoverErr.IsCredentialFailure() &&
+		!s.RiskGateTriggered &&
 		s.SwitchCount <= s.MaxSwitches {
 
 		// 排除列表全由利润门否决贡献时，清空后会被原样恢复：退避重试拿不到
