@@ -1186,17 +1186,20 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 		}
 	}
 	// 刷新成功后清除临时不可调度状态（处理 OAuth 401 恢复场景）
-	if !account.isClaudeOAuthAccount() && account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil) {
-		if clearErr := s.accountRepo.ClearTempUnschedulable(ctx, account.ID); clearErr != nil {
-			slog.Warn("token_refresh.clear_temp_unschedulable_failed",
-				"account_id", account.ID,
-				"error", clearErr,
-			)
-		} else {
-			slog.Info("token_refresh.cleared_temp_unschedulable", "account_id", account.ID)
-			s.notifyAccountSchedulingBlockCleared(account.ID)
+	if account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil) {
+		if !account.isClaudeOAuthAccount() {
+			if clearErr := s.accountRepo.ClearTempUnschedulable(ctx, account.ID); clearErr != nil {
+				slog.Warn("token_refresh.clear_temp_unschedulable_failed",
+					"account_id", account.ID,
+					"error", clearErr,
+				)
+			} else {
+				slog.Info("token_refresh.cleared_temp_unschedulable", "account_id", account.ID)
+				s.notifyAccountSchedulingBlockCleared(account.ID)
+			}
 		}
-		// 同步清除 Redis 缓存，避免调度器读到过期的临时不可调度状态
+		// 同步清除 Redis 缓存（Claude OAuth 的 auth 冷却已由 SetClaudeCredentialVerdict 在 Postgres 清理，
+		// 驱逐读穿缓存可避免管理端状态接口继续返回过期冷却；非 auth 冷却会在下次 miss 时自动从 DB 回填）。
 		if s.tempUnschedCache != nil {
 			if clearErr := s.tempUnschedCache.DeleteTempUnsched(ctx, account.ID); clearErr != nil {
 				slog.Warn("token_refresh.clear_temp_unsched_cache_failed",

@@ -1600,8 +1600,9 @@ func (h *AccountHandler) Refresh(c *gin.Context) {
 	}
 
 	// ConfirmRefreshedClaudeToken runs in AfterAccountCommit after UpdateAccount returns,
-	// so reload held accounts to return the cleared hold/cooldown state in the HTTP response.
-	if updatedAccount != nil && updatedAccount.ClaudeCredentialHeld() {
+	// so reload held or cooldown-paused Claude OAuth accounts to return the cleared state.
+	if updatedAccount != nil && (updatedAccount.ClaudeCredentialHeld() ||
+		(updatedAccount.Platform == service.PlatformAnthropic && updatedAccount.Type == service.AccountTypeOAuth && updatedAccount.TempUnschedulableUntil != nil)) {
 		if fresh, reloadErr := h.adminService.GetAccount(c.Request.Context(), updatedAccount.ID); reloadErr == nil && fresh != nil {
 			updatedAccount = fresh
 		}
@@ -2616,6 +2617,9 @@ func (h *AccountHandler) GetUsage(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if source != "passive" && h.rateLimitService != nil {
+		h.rateLimitService.EvictTempUnschedCache(c.Request.Context(), accountID)
+	}
 
 	response.Success(c, usage)
 }
@@ -2806,6 +2810,13 @@ func (h *AccountHandler) GetBatchUsage(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if req.Force && h.rateLimitService != nil {
+		for id := range usageByAccount {
+			if errorsByAccount[id] == "" {
+				h.rateLimitService.EvictTempUnschedCache(c.Request.Context(), id)
+			}
+		}
 	}
 
 	response.Success(c, gin.H{

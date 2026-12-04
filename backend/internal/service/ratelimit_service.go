@@ -2316,6 +2316,10 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 			return nil, err
 		}
 		result.ClearedRateLimit = true
+	} else if account.isClaudeOAuthAccount() {
+		// observeClaudeCredentialResponse may have already cleared Postgres auth cooldown before
+		// RecoverAccountState reloaded the account; evict any stale read-through Redis entry.
+		s.EvictTempUnschedCache(ctx, accountID)
 	}
 	if result.ClearedError || result.ClearedRateLimit {
 		s.ResetOpenAI403Counter(ctx, accountID)
@@ -2331,6 +2335,17 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 // 按需恢复 error / rate-limit / overload / temp-unsched / model-rate-limit 等运行时状态。
 func (s *RateLimitService) RecoverAccountAfterSuccessfulTest(ctx context.Context, accountID int64) (*SuccessfulTestRecoveryResult, error) {
 	return s.RecoverAccountState(ctx, accountID, AccountRecoveryOptions{})
+}
+
+// EvictTempUnschedCache drops any cached read-through temp-unschedulable entry from Redis
+// after a Postgres-side auth cooldown clearance (e.g. Claude credential verdict confirmation).
+func (s *RateLimitService) EvictTempUnschedCache(ctx context.Context, accountID int64) {
+	if s == nil || s.tempUnschedCache == nil {
+		return
+	}
+	if err := s.tempUnschedCache.DeleteTempUnsched(ctx, accountID); err != nil {
+		slog.Warn("temp_unsched_cache_delete_failed", "account_id", accountID, "error", err)
+	}
 }
 
 func (s *RateLimitService) ClearTempUnschedulable(ctx context.Context, accountID int64) error {
