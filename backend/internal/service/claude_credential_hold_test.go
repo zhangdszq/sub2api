@@ -140,3 +140,36 @@ func TestClaudeCredentialHoldOldUsageErrorDoesNotSurviveRotation(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, result)
 }
+
+type heldBatchRepo struct {
+	claudeHoldTestRepo
+	account *Account
+}
+
+func (r *heldBatchRepo) UpdateExtra(context.Context, int64, map[string]any) error {
+	return nil
+}
+
+func (r *heldBatchRepo) GetByIDs(context.Context, []int64) ([]*Account, error) {
+	return []*Account{r.account}, nil
+}
+
+func TestForcedBatchVerifiesReplacementClaudeCredential(t *testing.T) {
+	for _, rejected := range []bool{false, true} {
+		repo := &heldBatchRepo{account: &Account{ID: 71, Platform: PlatformAnthropic, Type: AccountTypeOAuth,
+			Credentials: map[string]any{"access_token": "replacement"}, Extra: map[string]any{ClaudeCredentialHoldKey: true}}}
+		fetch := claudeHoldUsage{}
+		if rejected {
+			fetch.err = ErrClaudeUsageUnauthorized
+		}
+		svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache(), usageFetcher: fetch, usageLogRepo: &usageBatchLogRepoStub{}}
+		_, failures, err := svc.GetUsageBatch(context.Background(), []int64{71, 72}, true)
+		require.NoError(t, err)
+		require.NotEmpty(t, failures[72])
+		require.Equal(t, rejected, failures[71] != "")
+		require.Equal(t, 1, repo.writes)
+		sum := sha256.Sum256([]byte("replacement"))
+		require.Equal(t, sum[:], repo.digest)
+		require.Equal(t, !rejected, repo.accepted)
+	}
+}

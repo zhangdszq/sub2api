@@ -21,7 +21,7 @@ func (a *Account) isClaudeOAuthAccount() bool {
 }
 
 func (a *Account) ClaudeCredentialHeld() bool {
-	if !a.isClaudeOAuthAccount() {
+	if a == nil || a.Platform != PlatformAnthropic || (a.Type != AccountTypeOAuth && a.Type != AccountTypeSetupToken) {
 		return false
 	}
 	held, _ := a.Extra[ClaudeCredentialHoldKey].(bool)

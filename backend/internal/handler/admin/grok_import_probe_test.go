@@ -270,12 +270,8 @@ func TestGrokImportProbeFailureLogDoesNotIncludeErrorMessage(t *testing.T) {
 	scheduler := newGrokImportProbeScheduler(1, time.Second)
 	prober := newGrokImportProbeStub(1)
 	prober.failures[401] = infraerrors.New(502, "GROK_TEST_PROBE_FAILED", "refresh-token-secret")
-	scheduler.schedule(prober, newGrokOAuthImportAccount(401))
-	awaitGrokProbeSignal(t, prober.done)
-
-	require.Eventually(t, func() bool {
-		return bytes.Contains(logs.Bytes(), []byte("grok_import_active_probe_failed"))
-	}, time.Second, 10*time.Millisecond)
+	scheduler.run(prober, 401)
+	require.Contains(t, logs.String(), "grok_import_active_probe_failed")
 	require.Contains(t, logs.String(), "GROK_TEST_PROBE_FAILED")
 	require.NotContains(t, logs.String(), "refresh-token-secret")
 }

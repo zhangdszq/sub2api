@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"strings"
 	"testing"
@@ -734,6 +735,47 @@ func (s *AccountRepoSuite) TestBindGroups_EmptyList() {
 }
 
 // --- Schedulable ---
+
+func (s *AccountRepoSuite) TestReauthorizedSetupTokenRejoinsCandidatesAndCapacity() {
+	group := mustCreateGroup(s.T(), s.client, &service.Group{Name: "credential-type-change"})
+	acc := mustCreateAccount(s.T(), s.client, &service.Account{Name: "converted", Platform: service.PlatformAnthropic,
+		Type: service.AccountTypeOAuth, Schedulable: true, Credentials: map[string]any{"access_token": "fixture"}})
+	mustBindAccountToGroup(s.T(), s.client, acc.ID, group.ID, 1)
+	sum := sha256.Sum256([]byte("fixture"))
+	s.Require().NoError(s.repo.SetClaudeCredentialVerdict(s.ctx, acc.ID, sum[:], false))
+	check := func(included bool) {
+		candidates, err := s.repo.ListSchedulableByGroupID(s.ctx, group.ID)
+		s.Require().NoError(err)
+		capacity, err := s.repo.ListSchedulableCapacityByGroupIDs(s.ctx, []int64{group.ID})
+		s.Require().NoError(err)
+		if included {
+			s.Require().Equal([]int64{acc.ID}, idsOfAccounts(candidates))
+			s.Require().Len(capacity, 1)
+			s.Require().Equal(acc.ID, capacity[0].AccountID)
+		} else {
+			s.Require().Empty(candidates)
+			s.Require().Empty(capacity)
+		}
+	}
+	check(false)
+	current, err := s.repo.GetByID(s.ctx, acc.ID)
+	s.Require().NoError(err)
+	s.Require().True(current.ClaudeCredentialHeld())
+	current.Type = service.AccountTypeSetupToken
+	s.Require().NoError(s.repo.Update(s.ctx, current))
+	check(false)
+	current, err = s.repo.GetByID(s.ctx, acc.ID)
+	s.Require().NoError(err)
+	s.Require().True(current.ClaudeCredentialHeld())
+	s.Require().False(current.IsSchedulable())
+	current.Credentials = map[string]any{"access_token": "replacement"}
+	s.Require().NoError(s.repo.Update(s.ctx, current))
+	reloaded, err := s.repo.GetByID(s.ctx, acc.ID)
+	s.Require().NoError(err)
+	_, held := reloaded.Extra[service.ClaudeCredentialHoldKey]
+	s.Require().False(held)
+	check(true)
+}
 
 func (s *AccountRepoSuite) TestListSchedulable() {
 	now := time.Now()
