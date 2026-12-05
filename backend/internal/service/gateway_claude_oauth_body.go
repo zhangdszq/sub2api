@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/anthropicfp"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/google/uuid"
@@ -42,6 +43,7 @@ func (s *GatewayService) replaceModelInBody(body []byte, newModel string) []byte
 }
 
 type claudeOAuthNormalizeOptions struct {
+	preserveSystem bool
 	injectMetadata bool
 	metadataUserID string
 }
@@ -228,9 +230,11 @@ func normalizeClaudeOAuthRequestBody(body []byte, modelID string, opts claudeOAu
 	out := body
 	modified := false
 
-	if next, changed := normalizeClaudeOAuthSystemBody(out); changed {
-		out = next
-		modified = true
+	if !opts.preserveSystem {
+		if next, changed := normalizeClaudeOAuthSystemBody(out); changed {
+			out = next
+			modified = true
+		}
 	}
 
 	rawModel := gjson.GetBytes(out, "model")
@@ -368,10 +372,6 @@ func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account
 // normalizeClaudeOAuthRequestBody 流程的通用版，供 OpenAI 协议兼容层
 // (ForwardAsChatCompletions / ForwardAsResponses) 复用。
 //
-// 未抽离之前，OpenAI 协议兼容层仅做 injectClaudeCodePrompt（前置追加），
-// 而仓内 /v1/messages 路径自己的注释明确说过"仅前置追加无法通过 Anthropic
-// 第三方检测"；那条注释就是本函数存在的根因。
-//
 // 参数：
 //   - ctx / c：用于读取指纹和 gateway settings；c 可为 nil（如 count_tokens）。
 //   - account：必须是 OAuth 账号，且调用方已判断不是 Claude Code 客户端。
@@ -392,12 +392,9 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 		return body
 	}
 
-	systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
-	if systemPromptInjectionEnabled {
-		body = rewriteSystemForNonClaudeCodeWithPromptBlocks(body, normalizeSystemParam(systemRaw), model, systemPrompt, systemPromptBlocks)
-	}
-
-	normalizeOpts := claudeOAuthNormalizeOptions{}
+	minimalSystem := s.claudeOAuthMinimalSystemEnabled(ctx)
+	body = s.rewriteClaudeOAuthSystemForMode(ctx, body, systemRaw, model, minimalSystem)
+	normalizeOpts := claudeOAuthNormalizeOptions{preserveSystem: minimalSystem}
 
 	if s.identityService != nil && c != nil && c.Request != nil {
 		if fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header); err == nil && fp != nil {
@@ -676,11 +673,7 @@ func injectClaudeCodePrompt(body []byte, system any) []byte {
 	return result
 }
 
-// rewriteSystemForNonClaudeCode 将非 Claude Code 客户端的 system prompt 迁移至 messages，
-// system 字段仅保留 Claude Code 标识提示词。
-// Anthropic 基于 system 参数内容检测第三方应用，仅前置追加 Claude Code 提示词
-// 无法通过检测，因为后续内容仍为非 Claude Code 格式。
-// 策略：将原始 system prompt 提取并注入为 user/assistant 消息对，system 仅保留 Claude Code 标识。
+// rewriteSystemForNonClaudeCode retains the legacy configured-block and instruction-migration behavior.
 func rewriteSystemForNonClaudeCode(body []byte, system any) []byte {
 	return rewriteSystemForNonClaudeCodeWithPromptBlocks(body, system, "", "", "")
 }
@@ -800,7 +793,7 @@ func buildClaudeOAuthSystemPromptBlocksJSON(body []byte, model, expansionPrompt,
 	if err != nil {
 		return nil, err
 	}
-	if len(blocks) == 0 {
+	if strings.TrimSpace(blocksConfig) == "" {
 		blocks = defaultClaudeOAuthSystemPromptBlockConfig()
 	}
 
@@ -981,6 +974,10 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, mode
 		return body
 	}
 
+	if len(systemBlocks) == 0 {
+		return body
+	}
+
 	ccPromptTrimmed := strings.TrimSpace(claudeCodeSystemPrompt)
 	shouldMigrate := false
 	if len(migratedBlocks) > 0 {
@@ -1063,6 +1060,61 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, mode
 		}
 	}
 
+	return out
+}
+
+func rewriteMinimalClaudeOAuthSystem(body []byte, system any, model string) []byte {
+	const blocksConfig = `[{"type":"text","text":"{billing_header}"},{"type":"text","text":"{claude_code_system_prompt}"}]`
+	return rewriteMinimalClaudeOAuthSystemWithBlocks(body, system, model, blocksConfig)
+}
+
+func rewriteMinimalClaudeOAuthSystemForCountTokens(body []byte, system any, model string) []byte {
+	// The count endpoint includes the proxy's billing-attribution text even though
+	// generation usage excludes it. Omit our own block at construction time;
+	// never scan or remove caller-provided system blocks with similar text.
+	const blocksConfig = `[{"type":"text","text":"{claude_code_system_prompt}"}]`
+	return rewriteMinimalClaudeOAuthSystemWithBlocks(body, system, model, blocksConfig)
+}
+
+func rewriteMinimalClaudeOAuthSystemWithBlocks(body []byte, system any, model, blocksConfig string) []byte {
+	// These presets intentionally ignore saved legacy blocks without modifying them.
+	blocks, err := buildClaudeOAuthSystemPromptBlocksJSON(body, model, "", blocksConfig)
+	if err != nil || len(blocks) == 0 {
+		return body
+	}
+	// Keep the existing identity block last, including on the first cached turn.
+	// Otherwise appending a client system block changes the previous block from
+	// terminal to nonterminal and invalidates its upstream cached token boundary.
+	// This adds no text or cache breakpoint and keeps all client blocks in order.
+	identity := blocks[len(blocks)-1]
+	blocks = blocks[:len(blocks)-1]
+
+	// Use the raw JSON blocks to retain every client field, including cache TTL.
+	original := gjson.GetBytes(body, "system")
+	if !original.Exists() && system != nil {
+		raw, marshalErr := json.Marshal(normalizeSystemParam(system))
+		if marshalErr != nil {
+			return body
+		}
+		original = gjson.ParseBytes(raw)
+	}
+	if original.IsArray() {
+		original.ForEach(func(_, item gjson.Result) bool {
+			blocks = append(blocks, []byte(item.Raw))
+			return true
+		})
+	} else if original.Type == gjson.String && original.String() != "" {
+		block, marshalErr := marshalAnthropicSystemTextBlockWithCacheControl(original.String(), nil)
+		if marshalErr != nil {
+			return body
+		}
+		blocks = append(blocks, block)
+	}
+	blocks = append(blocks, identity)
+	out, ok := setJSONRawBytes(body, "system", buildJSONArrayRaw(blocks))
+	if !ok {
+		return body
+	}
 	return out
 }
 
@@ -1457,6 +1509,43 @@ func (s *GatewayService) normalizeClientDatelineIfEnabled(ctx context.Context, a
 		return nil, false
 	}
 	return next, true
+}
+
+func (s *GatewayService) claudeOAuthMinimalSystemEnabled(ctx context.Context) bool {
+	if mode, ok := TrustedClaudeInjectionModeFromContext(ctx); ok {
+		return mode == ClaudeInjectionModeMicro
+	}
+	// Resolve only from authenticated API-key ownership, never client-supplied headers.
+	if s == nil || s.settingService == nil {
+		return true
+	}
+	userID, ok := ctx.Value(ctxkey.UserID).(int64)
+	if !ok || userID <= 0 {
+		return true
+	}
+	return s.settingService.ClaudeOAuthMinimalSystemForUser(ctx, userID)
+}
+
+func (s *GatewayService) rewriteClaudeOAuthSystemForMode(ctx context.Context, body []byte, system any, model string, minimal bool) []byte {
+	enabled, prompt, blocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
+	if !enabled {
+		return body
+	}
+	if minimal {
+		return rewriteMinimalClaudeOAuthSystem(body, system, model)
+	}
+	return rewriteSystemForNonClaudeCodeWithPromptBlocks(body, normalizeSystemParam(system), model, prompt, blocks)
+}
+
+func (s *GatewayService) rewriteClaudeOAuthSystemForCountMode(ctx context.Context, body []byte, system any, model string, minimal bool) []byte {
+	if !minimal {
+		return s.rewriteClaudeOAuthSystemForMode(ctx, body, system, model, false)
+	}
+	enabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx)
+	if !enabled {
+		return body
+	}
+	return rewriteMinimalClaudeOAuthSystemForCountTokens(body, system, model)
 }
 
 func (s *GatewayService) claudeOAuthSystemPromptInjectionSettings(ctx context.Context) (bool, string, string) {

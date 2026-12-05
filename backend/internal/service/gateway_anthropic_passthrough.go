@@ -367,6 +367,10 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	filterSonnet55ToolsetBetaHeader(req.Header, body, gjson.GetBytes(body, "model").String())
 
+	if err := s.applyClaudeInjectionModeRelayHeaders(ctx, account, req); err != nil {
+		return nil, nil, err
+	}
+
 	return req, body, nil
 }
 
