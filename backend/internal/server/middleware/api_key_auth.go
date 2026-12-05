@@ -174,6 +174,13 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		ctx := context.WithValue(c.Request.Context(), ctxkey.UserID, apiKey.User.ID)
 		// 请求头覆写变量（{{user_id}} 等）的取值来源：只在此处由已认证的 Key 建立。
 		ctx = service.WithHeaderOverrideRequestScope(ctx, apiKey.User.ID, apiKey.ID, apiKey.GroupID)
+		hasInjectionRelayEnvelope := service.HasClaudeInjectionRelayHeaders(c.Request.Header)
+		ctx = service.WithVerifiedClaudeInjectionModeFromRelay(ctx, c.Request.Header, c.Request.URL.Path)
+		service.StripClaudeInjectionRelayHeaders(c.Request.Header)
+		if _, verified := service.TrustedClaudeInjectionModeFromContext(ctx); hasInjectionRelayEnvelope && !verified {
+			AbortWithError(c, http.StatusForbidden, "CLAUDE_INJECTION_RELAY_INVALID", "Invalid or expired Claude injection relay policy")
+			return
+		}
 		c.Request = c.Request.WithContext(ctx)
 		billingInfoRequest := c.Request.URL.Path == "/v1/sub2api/billing"
 		// Async image task polling only reads data that already belongs to the

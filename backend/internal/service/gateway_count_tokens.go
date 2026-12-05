@@ -82,11 +82,20 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	}
 
 	isClaudeCodeCT := IsClaudeCodeClient(ctx) || isClaudeCodeClient(c.GetHeader("User-Agent"), parsed.MetadataUserID)
+	if !isClaudeCodeCT && parsed.MetadataUserID != "" {
+		isClaudeCodeCT = systemHasBillingAttributionBlock(body)
+	}
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT && !s.isPromptPassthrough(ctx, c, account)
 
 	if shouldMimicClaudeCode {
+		minimalSystem := s.claudeOAuthMinimalSystemEnabled(ctx)
+		systemRaw, _ := parsed.SystemValue()
+		if err := replaceBody(s.rewriteClaudeOAuthSystemForCountMode(ctx, body, systemRaw, reqModel, minimalSystem)); err != nil {
+			return err
+		}
 		var normalizedBody []byte
-		normalizedBody, reqModel = normalizeClaudeOAuthRequestBody(body, reqModel, claudeOAuthNormalizeOptions{})
+		normalizedBody, reqModel = normalizeClaudeOAuthRequestBody(body, reqModel, claudeOAuthNormalizeOptions{preserveSystem: minimalSystem})
+
 		if err := replaceBody(normalizedBody); err != nil {
 			return err
 		}
@@ -103,13 +112,16 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 				return err
 			}
 		}
+	}
 
-		// 4 块上限的兜底：其余四条出口都在自己的转发路径上调过一次，只有这里没有。
-		// 不再剥离客户端 system 断点之后，「客户端 system + 客户端 messages +
-		// 上面刚注入的 tools[-1]」可以直接顶到 5 块，而上游对超限是 400。
-		if err := replaceBody(enforceCacheControlLimit(body)); err != nil {
+	// Apply the same configured transformations as generation before counting.
+	if next, ok := s.normalizeClientDatelineIfEnabled(ctx, account, body); ok {
+		if err := replaceBody(next); err != nil {
 			return err
 		}
+	}
+	if err := replaceBody(enforceCacheControlLimit(body)); err != nil {
+		return err
 	}
 
 	// 应用模型映射：
@@ -139,6 +151,12 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			reqModel = mappedModel
 			parsed.Model = mappedModel
 			logger.LegacyPrintf("service.gateway", "CountTokens model mapping applied: %s -> %s (account: %s, source=%s)", originalReqModel, mappedModel, account.Name, mappingSource)
+		}
+	}
+
+	if s.shouldInjectAnthropicCacheTTL1h(ctx, account) {
+		if err := replaceBody(injectAnthropicCacheControlTTL1h(body)); err != nil {
+			return err
 		}
 	}
 
@@ -459,6 +477,10 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	filterSonnet55ToolsetBetaHeader(req.Header, body, gjson.GetBytes(body, "model").String())
 
+	if err := s.applyClaudeInjectionModeRelayHeaders(ctx, account, req); err != nil {
+		return nil, err
+	}
+
 	return req, nil
 }
 
@@ -618,6 +640,10 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	}
 	if s.debugClaudeMimicEnabled() {
 		logClaudeMimicDebug(req, body, account, tokenType, mimicClaudeCode)
+	}
+
+	if err := s.applyClaudeInjectionModeRelayHeaders(ctx, account, req); err != nil {
+		return nil, nil, err
 	}
 
 	return req, body, nil

@@ -1296,6 +1296,90 @@ describe("admin SettingsView payment visible method controls", () => {
     ]);
   });
 
+  it("preserves legacy three-block defaults", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    const payload = updateSettings.mock.calls[0][0];
+    expect(payload.enable_claude_oauth_system_prompt_injection).toBe(true);
+    const blocks = JSON.parse(payload.claude_oauth_system_prompt_blocks);
+    expect(blocks).toHaveLength(3);
+    expect(blocks.map((block: { enabled: boolean }) => block.enabled)).toEqual([
+      true, true, true,
+    ]);
+    expect(blocks[0].text).toBe("{billing_header}");
+    expect(blocks[1].text).toBe("You are Claude Code, Anthropic's official CLI for Claude.");
+    expect(blocks[0]).not.toHaveProperty("cache_control");
+    expect(blocks[1]).not.toHaveProperty("cache_control");
+    expect(blocks[2].cache_control).toEqual({ type: "ephemeral", ttl: "5m" });
+  });
+
+  it("retains a legacy custom expansion and its cache breakpoint when blocks are unconfigured", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      claude_oauth_system_prompt: "Use metric units and preserve customer instructions.",
+      claude_oauth_system_prompt_blocks: "",
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    const blocks = JSON.parse(updateSettings.mock.calls[0][0].claude_oauth_system_prompt_blocks);
+    expect(blocks[2]).toEqual({
+      enabled: true,
+      type: "text",
+      text: "Use metric units and preserve customer instructions.",
+      cache_control: { type: "ephemeral", ttl: "5m" },
+    });
+  });
+
+  it("preserves disabled configured blocks and cache settings instead of applying new defaults or legacy expansion", async () => {
+    const blocks = [
+      { enabled: false, type: "text", text: "{billing_header}" },
+      {
+        enabled: false,
+        type: "text",
+        text: "Saved custom expansion",
+        cache_control: { type: "ephemeral", ttl: "1h" },
+      },
+    ];
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      claude_oauth_system_prompt: "Old expansion value",
+      claude_oauth_system_prompt_blocks: JSON.stringify(blocks),
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(updateSettings.mock.calls[0][0].claude_oauth_system_prompt_blocks)).toEqual(blocks);
+  });
+
+  it.each(["[]", '{"blocks":[]}', "null"])("keeps explicitly empty Claude OAuth blocks empty: %s", async (configured) => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      claude_oauth_system_prompt: "Legacy expansion must not be restored",
+      claude_oauth_system_prompt_blocks: configured,
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(updateSettings.mock.calls[0][0].claude_oauth_system_prompt_blocks)).toEqual([]);
+  });
+
   it("submits Antigravity user agent version gateway setting", async () => {
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,

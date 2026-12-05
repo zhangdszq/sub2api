@@ -254,6 +254,10 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		logClaudeMimicDebug(req, body, account, tokenType, mimicClaudeCode)
 	}
 
+	if err := s.applyClaudeInjectionModeRelayHeaders(ctx, account, req); err != nil {
+		return nil, nil, err
+	}
+
 	return req, body, nil
 }
 

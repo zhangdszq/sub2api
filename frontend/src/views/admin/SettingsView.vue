@@ -9419,6 +9419,7 @@ function createDefaultClaudeOAuthSystemPromptBlocks(
           ? "expansion"
           : "custom",
       text: expansionText,
+      enabled: true,
       cacheControlEnabled: true,
       cacheControlTTL: "5m",
     }),
@@ -9459,16 +9460,13 @@ function parseClaudeOAuthSystemPromptBlocks(
   try {
     const parsed = JSON.parse(trimmed) as
       | ClaudeOAuthSystemPromptRawBlock[]
-      | { blocks?: ClaudeOAuthSystemPromptRawBlock[] };
+      | { blocks?: ClaudeOAuthSystemPromptRawBlock[] }
+      | null;
     const rawBlocks = Array.isArray(parsed)
       ? parsed
-      : Array.isArray(parsed.blocks)
+      : Array.isArray(parsed?.blocks)
         ? parsed.blocks
         : [];
-
-    if (rawBlocks.length === 0) {
-      return createDefaultClaudeOAuthSystemPromptBlocks(expansionPrompt);
-    }
 
     return rawBlocks.map((block) => {
       const cacheControl = parseClaudeOAuthSystemPromptCacheControl(
@@ -9495,18 +9493,7 @@ function parseClaudeOAuthSystemPromptBlocks(
 function serializeClaudeOAuthSystemPromptBlocksToJSON(
   blocks: ClaudeOAuthSystemPromptBlock[],
 ): string {
-  const source =
-    blocks.length > 0
-      ? blocks
-      : [
-          createClaudeOAuthSystemPromptBlock({
-            enabled: false,
-            preset: "custom",
-            text: "",
-          }),
-        ];
-
-  const rawBlocks = source.map((block) => {
+  const rawBlocks = blocks.map((block) => {
     const raw: ClaudeOAuthSystemPromptRawBlock = {
       enabled: block.enabled,
       type: block.type || "text",
@@ -11027,12 +11014,8 @@ async function loadSettings() {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }
     syncCaptchaProviderSelection();
-    if (!form.claude_oauth_system_prompt_blocks?.trim()) {
-      form.claude_oauth_system_prompt_blocks =
-        defaultClaudeOAuthSystemPromptBlocks;
-    }
     claudeOAuthSystemPromptBlocks.value = parseClaudeOAuthSystemPromptBlocks(
-      form.claude_oauth_system_prompt_blocks,
+      settings.claude_oauth_system_prompt_blocks || "",
       form.claude_oauth_system_prompt,
     );
     syncClaudeOAuthSystemPromptBlocksFormField();
