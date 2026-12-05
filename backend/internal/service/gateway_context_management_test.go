@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -391,38 +392,64 @@ func TestNormalizeClaudeOAuthRequestBody_StillTopsUpTemperatureWithoutTopP(t *te
 }
 
 func TestApplyClaudeCodeOAuthMimicryToBody_HaikuRewritesSystem(t *testing.T) {
-	account := &Account{ID: 405, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
-	body := []byte(`{"model":"claude-haiku-4-5","system":"Pi project instructions","messages":[{"role":"user","content":"hello"}]}`)
-	svc := &GatewayService{cfg: &config.Config{}}
+	for _, mode := range []string{ClaudeInjectionModeFull, ClaudeInjectionModeMicro} {
+		t.Run(mode, func(t *testing.T) {
+			resetGatewayForwardingSettingsCacheForTest(t)
+			t.Cleanup(func() { resetGatewayForwardingSettingsCacheForTest(t) })
+			account := &Account{ID: 405, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
+			body := []byte(`{"model":"claude-haiku-4-5","system":"Pi project instructions","messages":[{"role":"user","content":"hello"}]}`)
+			cfg := &config.Config{}
+			svc := &GatewayService{cfg: cfg, settingService: NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{
+				claudeOAuthUserInjectionModeKey(42): mode,
+			}}, cfg)}
+			ctx := context.WithValue(context.Background(), ctxkey.UserID, int64(42))
+			out := svc.applyClaudeCodeOAuthMimicryToBody(ctx, nil, account, body, "Pi project instructions", "claude-haiku-4-5")
 
-	out := svc.applyClaudeCodeOAuthMimicryToBody(
-		context.Background(), nil, account, body, "Pi project instructions", "claude-haiku-4-5",
-	)
-
-	system := gjson.GetBytes(out, "system").Array()
-	require.Len(t, system, 4)
-	require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
-	require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
-	require.Equal(t, "Pi project instructions", system[3].Get("text").String())
-	require.Equal(t, "claude-haiku-4-5-20251001", gjson.GetBytes(out, "model").String())
+			system := gjson.GetBytes(out, "system").Array()
+			if mode == ClaudeInjectionModeFull {
+				require.Len(t, system, 4)
+				require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
+				require.Equal(t, "Pi project instructions", system[3].Get("text").String())
+			} else {
+				require.Len(t, system, 3)
+				require.Equal(t, "Pi project instructions", system[1].Get("text").String())
+				require.Equal(t, claudeCodeSystemPrompt, system[2].Get("text").String())
+				require.NotContains(t, string(out), claudeCodeSystemPromptExpansion)
+			}
+			require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
+			require.Equal(t, "claude-haiku-4-5-20251001", gjson.GetBytes(out, "model").String())
+		})
+	}
 }
 
 func TestApplyClaudeCodeOAuthMimicryToBody_FableOmitsRefusedExpansion(t *testing.T) {
-	account := &Account{ID: 406, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
-	body := []byte(`{"model":"claude-fable-5","system":"Project instructions","messages":[{"role":"user","content":"hello"}]}`)
-	svc := &GatewayService{cfg: &config.Config{}}
+	for _, mode := range []string{ClaudeInjectionModeFull, ClaudeInjectionModeMicro} {
+		t.Run(mode, func(t *testing.T) {
+			resetGatewayForwardingSettingsCacheForTest(t)
+			t.Cleanup(func() { resetGatewayForwardingSettingsCacheForTest(t) })
+			account := &Account{ID: 406, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
+			body := []byte(`{"model":"claude-fable-5","system":"Project instructions","messages":[{"role":"user","content":"hello"}]}`)
+			cfg := &config.Config{}
+			svc := &GatewayService{cfg: cfg, settingService: NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{
+				claudeOAuthUserInjectionModeKey(42): mode,
+			}}, cfg)}
+			ctx := context.WithValue(context.Background(), ctxkey.UserID, int64(42))
+			out := svc.applyClaudeCodeOAuthMimicryToBody(ctx, nil, account, body, "Project instructions", "claude-fable-5")
 
-	out := svc.applyClaudeCodeOAuthMimicryToBody(
-		context.Background(), nil, account, body, "Project instructions", "claude-fable-5",
-	)
-
-	system := gjson.GetBytes(out, "system").Array()
-	require.Len(t, system, 3)
-	require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
-	require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
-	require.Equal(t, "Project instructions", system[2].Get("text").String())
-	require.NotContains(t, string(out), claudeCodeSystemPromptExpansion)
-	require.Equal(t, "hello", gjson.GetBytes(out, "messages.0.content").String())
+			system := gjson.GetBytes(out, "system").Array()
+			require.Len(t, system, 3)
+			require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
+			if mode == ClaudeInjectionModeFull {
+				require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
+				require.Equal(t, "Project instructions", system[2].Get("text").String())
+			} else {
+				require.Equal(t, "Project instructions", system[1].Get("text").String())
+				require.Equal(t, claudeCodeSystemPrompt, system[2].Get("text").String())
+			}
+			require.NotContains(t, string(out), claudeCodeSystemPromptExpansion)
+			require.Equal(t, "hello", gjson.GetBytes(out, "messages.0.content").String())
+		})
+	}
 }
 
 // ============================================================================

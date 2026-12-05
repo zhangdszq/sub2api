@@ -85,7 +85,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	if !isClaudeCodeCT && parsed.MetadataUserID != "" {
 		isClaudeCodeCT = systemHasBillingAttributionBlock(body)
 	}
-	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT && !s.isPromptPassthrough(ctx, c, account)
+	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT
 
 	if shouldMimicClaudeCode {
 		minimalSystem := s.claudeOAuthMinimalSystemEnabled(ctx)
