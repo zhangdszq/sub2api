@@ -20,3 +20,6 @@ backend/migrations/*.sql text eol=lf
 
 # Dockerfile
 Dockerfile text eol=lf
+
+# Preserve exact bytes of media protocol fixtures.
+backend/internal/service/testdata/protocol_media/*.pdf binary

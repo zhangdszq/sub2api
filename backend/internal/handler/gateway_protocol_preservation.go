@@ -4,9 +4,28 @@ import (
 	"fmt"
 	"net/http"
 
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
+
+// Both Messages and count_tokens must use the same account affinity. Apply the
+// native policy only to authenticated MICRO requests targeting Anthropic; the
+// Messages-compatible entry point also serves other providers.
+func (h *GatewayHandler) generateMessagesSessionHash(c *gin.Context, key *service.APIKey, parsed *service.ParsedRequest) string {
+	platform := ""
+	if forced, ok := middleware2.GetForcePlatformFromContext(c); ok {
+		platform = forced
+	} else if resolved, ok := service.ResolvedTargetPlatformFromContext(c.Request.Context()); ok {
+		platform = resolved
+	} else if key != nil && key.Group != nil {
+		platform = key.Group.Platform
+	}
+	if platform == service.PlatformAnthropic && h.gatewayService.NativeAnthropicProtocolForUser(c.Request.Context()) {
+		return h.gatewayService.GenerateNativeAnthropicSessionHash(parsed)
+	}
+	return h.gatewayService.GenerateSessionHash(parsed)
+}
 
 func (h *GatewayHandler) applyNativeAnthropicReasoningEffortPolicy(c *gin.Context, key *service.APIKey, body []byte) ([]byte, bool, error) {
 	transformed, changed, err := applyAnthropicReasoningEffortPolicyForRequest(c, key, body)
