@@ -50,7 +50,10 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	if err := checkAnthropicMessagesCredential(account); err != nil {
 		return nil, nil, err
 	}
-	body = stripDeferredToolCacheControl(body)
+	preserveProtocol := preserveAnthropicClientSemantics(ctx)
+	if !preserveProtocol {
+		body = stripDeferredToolCacheControl(body)
+	}
 	if account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
 		req, err := s.buildUpstreamRequestAnthropicVertex(ctx, c, account, body, token, modelID, reqStream)
 		return req, body, err
@@ -105,7 +108,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 			// 2. 重写metadata.user_id（需要指纹中的ClientID和账号的account_uuid）
 			// 如果启用了会话ID伪装，会在重写后替换 session 部分为固定值
 			// 当 metadata 透传开启时跳过重写
-			if !enableMPT {
+			if !enableMPT && !preserveProtocol {
 				accountUUID := account.GetExtraString("account_uuid")
 				if accountUUID != "" && fp.ClientID != "" {
 					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, fp.ClientID, fp.UserAgent); err == nil && len(newBody) > 0 {
@@ -123,7 +126,13 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 
 	// Mimicry may override the cached User-Agent later, even without a fingerprint.
 	if billingUA := effectiveBillingUserAgent(mimicUserAgent, tokenType, mimicClaudeCode, fingerprint); billingUA != "" {
-		body = syncBillingHeaderVersion(body, billingUA)
+		if !preserveProtocol {
+			body = syncBillingHeaderVersion(body, billingUA)
+		} else if tokenType == "oauth" && mimicClaudeCode {
+			if injected, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx); injected {
+				body = syncOwnedAnthropicBillingHeaderVersion(body, billingUA)
+			}
+		}
 	}
 
 	// === 计算最终 anthropic-beta header（先于 body sanitize 与 CCH 签名）===
@@ -145,20 +154,28 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 
 	// 账号覆写了 anthropic-beta 时，覆写值即最终上游值（由下方 ApplyHeaderOverrides 写入）：
 	// body 能力净化必须以覆写值为准，否则 header/body 不对称会被上游 400。
-	if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
-		finalBetaHeader, finalBetaShouldSet = beta, true
-	}
-	finalBetaHeader = filterSonnet55ToolsetBeta(finalBetaHeader, body, modelID)
-
-	// 能力维度 body sanitize：与最终 anthropic-beta header 对称
-	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBetaHeader); changed {
-		body = sanitized
+	if preserveProtocol {
+		var err error
+		finalBetaHeader, finalBetaShouldSet, err = preservedAnthropicBeta(account, clientHeaders, finalBetaHeader, finalBetaShouldSet, effectiveDropSet)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
+			finalBetaHeader, finalBetaShouldSet = beta, true
+		}
+		finalBetaHeader = filterSonnet55ToolsetBeta(finalBetaHeader, body, modelID)
+		if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBetaHeader); changed {
+			body = sanitized
+		}
 	}
 
 	// Ollama Cloud DeepSeek 出站 max_tokens clamp：判定与上方 targetURL 的
 	// base 取值同源，仅实际上游为 ollama.com 且映射后出站模型
 	// 为 DeepSeek 系时压到 cap，详见 helper 注释。
-	body = clampOllamaCloudAnthropicMessagesMaxTokens(account, baseURL, body)
+	if !preserveProtocol {
+		body = clampOllamaCloudAnthropicMessagesMaxTokens(account, baseURL, body)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
@@ -233,7 +250,11 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）。
 	// 放在所有 header 逻辑之后，确保配置值对同名头拥有最终决定权。
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
-	filterSonnet55ToolsetBetaHeader(req.Header, body, modelID)
+	if preserveProtocol {
+		applyPreservedAnthropicProtocolHeaders(req.Header, clientHeaders, finalBetaHeader, finalBetaShouldSet)
+	} else {
+		filterSonnet55ToolsetBetaHeader(req.Header, body, modelID)
+	}
 
 	// === DEBUG: 打印上游转发请求（headers + body 摘要），与 CLIENT_ORIGINAL 对比 ===
 	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{

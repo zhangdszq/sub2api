@@ -106,6 +106,9 @@ func sseEventIndex(event map[string]any) (int, bool) {
 // 的 400 不是签名缺失问题，retry 任何 thinking 变形都会破坏「原样回传」契约——直接透传
 // 错误给客户端。详见 thinking_protocol.go。
 func (s *GatewayService) shouldRectifySignatureError(ctx context.Context, account *Account, respBody []byte, mappedModel string) bool {
+	if preserveAnthropicClientSemantics(ctx) {
+		return false
+	}
 	if !ShouldRectifyThinkingSignatureError(mappedModel) {
 		return false
 	}
@@ -433,7 +436,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		}
 	}
 	if shouldDisable {
-		return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body}
+		return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body, ResponseHeaders: resp.Header.Clone()}
 	}
 
 	MarkResponseCommitted(c)
@@ -448,6 +451,11 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 			account.Type,
 			truncateForLog(body, s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes),
 		)
+	}
+
+	if preserveAnthropicClientSemantics(ctx) {
+		s.WritePreservedAnthropicErrorResponse(c, resp, body)
+		return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
 	}
 
 	// 非 failover 错误也支持错误透传规则匹配。
@@ -628,6 +636,11 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 		)
 	}
 
+	if preserveAnthropicClientSemantics(ctx) {
+		s.WritePreservedAnthropicErrorResponse(c, resp, respBody)
+		return nil, fmt.Errorf("upstream error: %d (retries exhausted)", resp.StatusCode)
+	}
+
 	writeAnthropicResponseIDs(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
 	if status, errType, errMsg, matched := applyErrorPassthroughRule(
@@ -658,6 +671,45 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 		return nil, fmt.Errorf("upstream error: %d (retries exhausted)", resp.StatusCode)
 	}
 	return nil, fmt.Errorf("upstream error: %d (retries exhausted) message=%s", resp.StatusCode, upstreamMsg)
+}
+
+// WritePreservedAnthropicErrorResponse forwards a final upstream error without
+// narrowing its JSON shape or changing its HTTP status. Once SSE has started,
+// its status is fixed, so deliver the complete error object as an error event.
+// Authentication and other sensitive headers still use the normal response filter.
+func (s *GatewayService) WritePreservedAnthropicErrorResponse(c *gin.Context, resp *http.Response, body []byte) {
+	streamStarted := gatewaySSEStarted(c)
+	MarkResponseCommitted(c)
+	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" && !s.responseHeaderFilter.IsRemoved("Retry-After") {
+		c.Header("Retry-After", retryAfter)
+	}
+	if streamStarted {
+		c.Header("Content-Type", "text/event-stream")
+		errType := gjson.GetBytes(body, "error.type").String()
+		if errType == "" {
+			errType = "upstream_error"
+		}
+		MarkOpsStreamError(c, errType, extractUpstreamErrorMessage(body), resp.StatusCode)
+		payload := body
+		if json.Valid(body) {
+			// Compact multi-line JSON so every SSE data line stays in this event.
+			var compact bytes.Buffer
+			if json.Compact(&compact, body) == nil {
+				payload = compact.Bytes()
+			}
+		} else {
+			payload, _ = json.Marshal(gin.H{"type": "error", "error": gin.H{"type": errType, "message": string(body)}})
+		}
+		_, _ = fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", payload)
+		c.Writer.Flush()
+		return
+	}
+	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	c.Data(resp.StatusCode, contentType, body)
 }
 
 func gatewaySSEStarted(c *gin.Context) bool {
@@ -763,6 +815,34 @@ func sseEventNeedsJSONParse(eventName string, data []byte, useNoopDeltaKeepalive
 }
 
 func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string, mimicClaudeCode bool) (*streamingResult, error) {
+	if preserveAnthropicClientSemantics(ctx) {
+		// Native enterprise requests retain every upstream event and usage field.
+		// Pricing overrides remain internal and are applied after parsing the stream.
+		result, err := s.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, startTime, mappedModel, originalModel)
+		if result != nil && result.usage != nil {
+			if target, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
+				applyCacheTTLOverride(result.usage, target)
+			}
+		}
+		// Retain native transport recovery; this does not replay an upstream
+		// error event, which the raw reader has already delivered in full.
+		if err != nil && result != nil && !result.clientDisconnect {
+			switch {
+			case strings.HasPrefix(err.Error(), "stream read error:"):
+				message := "upstream stream disconnected: " + sanitizeStreamError(err)
+				if !c.Writer.Written() {
+					body, _ := json.Marshal(gin.H{"type": "error", "error": gin.H{"type": "upstream_disconnected", "message": message}})
+					return nil, &UpstreamFailoverError{StatusCode: http.StatusBadGateway, ResponseBody: body, ResponseHeaders: resp.Header.Clone(), RetryableOnSameAccount: true}
+				}
+				writeGatewayErrorResponse(c, http.StatusBadGateway, "stream_read_error", message)
+			case errors.Is(err, bufio.ErrTooLong):
+				writeGatewayErrorResponse(c, http.StatusBadGateway, "response_too_large", "upstream SSE exceeded the configured response limit")
+			case strings.HasPrefix(err.Error(), "stream data interval timeout"):
+				writeGatewayErrorResponse(c, http.StatusBadGateway, "stream_timeout", "upstream stream idle beyond the configured interval")
+			}
+		}
+		return result, err
+	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -1627,8 +1707,10 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 		cachedTokens := gjson.GetBytes(body, "usage.cached_tokens").Int()
 		if cachedTokens > 0 {
 			response.Usage.CacheReadInputTokens = int(cachedTokens)
-			if newBody, err := sjson.SetBytes(body, "usage.cache_read_input_tokens", cachedTokens); err == nil {
-				body = newBody
+			if !preserveAnthropicClientSemantics(ctx) {
+				if newBody, err := sjson.SetBytes(body, "usage.cache_read_input_tokens", cachedTokens); err == nil {
+					body = newBody
+				}
 			}
 		}
 	}
@@ -1636,7 +1718,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	// Cache TTL Override: 重写 non-streaming 响应中的 cache_creation 分类。
 	// 账号级设置优先；全局 1h 请求注入开启时，默认把 usage 计费归回 5m。
 	if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
-		if changed := applyCacheTTLOverride(&response.Usage, overrideTarget); changed && gjson.GetBytes(body, "usage.cache_creation").IsObject() {
+		if changed := applyCacheTTLOverride(&response.Usage, overrideTarget); changed && !preserveAnthropicClientSemantics(ctx) && gjson.GetBytes(body, "usage.cache_creation").IsObject() {
 			// 同步更新 body JSON 中的嵌套 cache_creation 对象
 			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens", response.Usage.CacheCreation5mTokens); err == nil {
 				body = newBody

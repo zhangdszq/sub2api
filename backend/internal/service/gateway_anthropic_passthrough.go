@@ -78,13 +78,15 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	if c != nil {
 		c.Set("anthropic_passthrough", true)
 	}
-	// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
-	input.Body = StripEmptyTextBlocks(input.Body)
-	// Pre-filter: strip web-search history blocks the upstream cannot accept
-	// (emulation-synthesized ones always; genuine ones additionally for
-	// passback-required third-party upstreams such as GLM/Kimi/DeepSeek,
-	// which reject server_tool_use with 400). input.RequestModel 已是映射后的模型 ID。
-	input.Body = FilterWebSearchHistoryBlocks(input.Body, input.RequestModel)
+	if !preserveAnthropicClientSemantics(ctx) {
+		// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
+		input.Body = StripEmptyTextBlocks(input.Body)
+		// Pre-filter: strip web-search history blocks the upstream cannot accept
+		// (emulation-synthesized ones always; genuine ones additionally for
+		// passback-required third-party upstreams such as GLM/Kimi/DeepSeek,
+		// which reject server_tool_use with 400). input.RequestModel 已是映射后的模型 ID。
+		input.Body = FilterWebSearchHistoryBlocks(input.Body, input.RequestModel)
+	}
 	if input.Parsed != nil {
 		// 透传分支也会改写实际 wire body，成功 usage hash 依赖这里同步当前 body。
 		if err := input.Parsed.ReplaceBody(input.Body); err != nil {
@@ -99,6 +101,11 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		upstreamReq, wireBody, err := s.buildUpstreamRequestAnthropicAPIKeyPassthrough(upstreamCtx, c, account, input.Body, token)
 		releaseUpstreamCtx()
 		if err != nil {
+			var blocked *BetaBlockedError
+			if preserveAnthropicClientSemantics(ctx) && errors.As(err, &blocked) {
+				MarkResponseCommitted(c)
+				writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", blocked.Message)
+			}
 			return nil, err
 		}
 		if input.Parsed != nil && !bytes.Equal(wireBody, input.Body) {
@@ -206,6 +213,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
+				ResponseHeaders:        resp.Header.Clone(),
 				RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 			}
 		}
@@ -242,6 +250,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		return nil, &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           respBody,
+			ResponseHeaders:        resp.Header.Clone(),
 			RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 		}
 	}
@@ -299,7 +308,9 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	body []byte,
 	token string,
 ) (*http.Request, []byte, error) {
-	body = stripDeferredToolCacheControl(body)
+	if !preserveAnthropicClientSemantics(ctx) {
+		body = stripDeferredToolCacheControl(body)
+	}
 	targetURL := claudeAPIURL
 	baseURL := getAnthropicGatewayBaseURL(account)
 	if baseURL != "" {
@@ -310,24 +321,36 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 		targetURL = buildAnthropicMessagesURL(validatedURL)
 	}
 
-	// 能力维度 body sanitize：透传路径上 anthropic-beta header 原样透传客户端值，
-	// 依此决定是否保留 body 中的 context_management。避免“客户端 body 带字段但
-	// header 忘记带 beta token”的客户端 bug 在透传场景下让上游 400。
-	clientBeta := ""
+	clientHeaders := http.Header{}
 	if c != nil && c.Request != nil {
-		clientBeta = getHeaderRaw(c.Request.Header, "anthropic-beta")
+		clientHeaders = c.Request.Header
 	}
-	// 账号覆写了 anthropic-beta 时，覆写值即最终上游值：净化以覆写值为准
-	if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
-		clientBeta = beta
-	}
-	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, clientBeta); changed {
-		body = sanitized
+	clientBeta := getHeaderRaw(clientHeaders, "anthropic-beta")
+	setBeta := clientBeta != ""
+	if preserveAnthropicClientSemantics(ctx) {
+		policy := s.evaluateBetaPolicy(ctx, anthropicClientBetaHeader(clientHeaders), account, gjson.GetBytes(body, "model").String())
+		if policy.blockErr != nil {
+			return nil, nil, policy.blockErr
+		}
+		var err error
+		clientBeta, setBeta, err = preservedAnthropicBeta(account, clientHeaders, "", false, policy.filterSet)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
+			clientBeta = beta
+		}
+		if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, clientBeta); changed {
+			body = sanitized
+		}
 	}
 
 	// Ollama Cloud DeepSeek 出站 max_tokens clamp：判定与上方 targetURL 的
 	// base 取值同源，详见 helper 注释。
-	body = clampOllamaCloudAnthropicMessagesMaxTokens(account, baseURL, body)
+	if !preserveAnthropicClientSemantics(ctx) {
+		body = clampOllamaCloudAnthropicMessagesMaxTokens(account, baseURL, body)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
@@ -365,7 +388,11 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 
 	// 账号级请求头覆写（最终生效，覆盖上面所有来源的同名头）
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
-	filterSonnet55ToolsetBetaHeader(req.Header, body, gjson.GetBytes(body, "model").String())
+	if preserveAnthropicClientSemantics(ctx) {
+		applyPreservedAnthropicProtocolHeaders(req.Header, clientHeaders, clientBeta, setBeta)
+	} else {
+		filterSonnet55ToolsetBetaHeader(req.Header, body, gjson.GetBytes(body, "model").String())
+	}
 
 	if err := s.applyClaudeInjectionModeRelayHeaders(ctx, account, req); err != nil {
 		return nil, nil, err
@@ -381,6 +408,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	account *Account,
 	startTime time.Time,
 	model string,
+	originalModels ...string,
 ) (*streamingResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -503,6 +531,32 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	inPartialEvent := false
 	clientModel := compositeClientModel(ctx, "")
+	if clientModel == "" && len(originalModels) > 0 && originalModels[0] != model {
+		clientModel = originalModels[0]
+	}
+
+	// Strict native streams keep the upstream event unchanged, including fields
+	// unknown to this gateway. Track complete SSE data (including multi-line JSON)
+	// only to mark a terminal upstream error and prevent a second synthetic error.
+	preserveProtocol := preserveAnthropicClientSemantics(ctx)
+	var preservedEvent string
+	var preservedData []string
+	preservedStreamError := func() error {
+		if !preserveProtocol {
+			return nil
+		}
+		data := strings.Join(preservedData, "\n")
+		if preservedEvent != "error" && gjson.Get(data, "type").String() != "error" {
+			return nil
+		}
+		errType := gjson.Get(data, "error.type").String()
+		if errType == "" {
+			errType = "upstream_error"
+		}
+		MarkResponseCommitted(c)
+		MarkOpsStreamError(c, errType, extractUpstreamErrorMessage([]byte(data)), resp.StatusCode)
+		return fmt.Errorf("upstream SSE error: %s", errType)
+	}
 
 	for {
 		select {
@@ -511,6 +565,10 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
+				if streamErr := preservedStreamError(); streamErr != nil {
+					flusher.Flush()
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, streamErr
+				}
 				if !clientDisconnected {
 					// 兜底补刷，确保最后一个未以空行结尾的事件也能及时送达客户端。
 					flusher.Flush()
@@ -544,6 +602,14 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 
 			line := ev.line
+			if preserveProtocol {
+				if strings.HasPrefix(line, "event:") {
+					preservedEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+				}
+				if data, ok := extractAnthropicSSEDataLine(line); ok {
+					preservedData = append(preservedData, data)
+				}
+			}
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				observer.ObserveAnthropic([]byte(trimmed))
@@ -585,6 +651,20 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				} else {
 					inPartialEvent = true
 				}
+			}
+
+			if preserveProtocol && line == "" {
+				data := strings.Join(preservedData, "\n")
+				observer.ObserveAnthropic([]byte(data))
+				parseSSEUsagePassthrough(data, usage)
+				if anthropicStreamEventIsTerminal(preservedEvent, data) {
+					sawTerminalEvent = true
+				}
+				if streamErr := preservedStreamError(); streamErr != nil {
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, streamErr
+				}
+				preservedEvent = ""
+				preservedData = nil
 			}
 
 		case <-intervalCh:
@@ -842,7 +922,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 
 	usage := parseClaudeUsageFromResponseBody(body)
-	if IsForceCacheBilling(ctx) && usage.InputTokens > 0 {
+	if IsForceCacheBilling(ctx) && !preserveAnthropicClientSemantics(ctx) && usage.InputTokens > 0 {
 		body, err = classifyAnthropicResponseInputAsCacheRead(body, usage)
 		if err != nil {
 			return nil, err

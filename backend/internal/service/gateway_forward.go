@@ -124,6 +124,19 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if parsed == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}
+	ctx = s.nativeAnthropicProtocolContext(ctx, c, account)
+	preserveProtocol := preserveAnthropicClientSemantics(ctx)
+	if preserveProtocol {
+		var headers http.Header
+		if c != nil && c.Request != nil {
+			headers = c.Request.Header
+		}
+		if err := validateAnthropicClientRequest(parsed.Body.Bytes(), headers, false); err != nil {
+			MarkResponseCommitted(c)
+			writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
+	}
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
 	validationModel := parsed.Model
 	if account != nil {
@@ -185,7 +198,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// Beta policy: evaluate once; block check + cache filter set for buildUpstreamRequest.
 	// Always overwrite the cache to prevent stale values from a previous retry with a different account.
 	if account.Platform == PlatformAnthropic && c != nil {
-		policy := s.evaluateBetaPolicy(ctx, c.GetHeader("anthropic-beta"), account, parsed.Model)
+		clientBeta := c.GetHeader("anthropic-beta")
+		if preserveProtocol {
+			clientBeta = anthropicClientBetaHeader(c.Request.Header)
+		}
+		policy := s.evaluateBetaPolicy(ctx, clientBeta, account, parsed.Model)
 		if policy.blockErr != nil {
 			return nil, policy.blockErr
 		}
@@ -249,7 +266,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err := replaceBody(s.rewriteClaudeOAuthSystemForMode(ctx, body, systemRaw, reqModel, minimalSystem)); err != nil {
 			return nil, err
 		}
-		normalizeOpts := claudeOAuthNormalizeOptions{preserveSystem: minimalSystem}
+		normalizeOpts := claudeOAuthNormalizeOptions{preserveSystem: minimalSystem, preserveClientFields: preserveProtocol}
 
 		if s.identityService != nil && c != nil {
 			fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header)
@@ -271,22 +288,24 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			return nil, err
 		}
 
-		// D/E/F: 可选 messages cache 策略 + 工具名混淆 + tools[-1] 断点
-		// 与 forward_as_chat_completions / forward_as_responses 路径对齐，
-		// 原生 /v1/messages 路径也走同一套可配置字段级改写。
-		if err := replaceBody(s.rewriteMessageCacheControlIfEnabled(ctx, body)); err != nil {
-			return nil, err
-		}
-		if rw := buildToolNameRewriteFromBody(body); rw != nil {
-			if err := replaceBody(applyToolNameRewriteToBody(body, rw)); err != nil {
+		if !preserveProtocol {
+			// D/E/F: 可选 messages cache 策略 + 工具名混淆 + tools[-1] 断点
+			// 与 forward_as_chat_completions / forward_as_responses 路径对齐，
+			// 原生 /v1/messages 路径也走同一套可配置字段级改写。
+			if err := replaceBody(s.rewriteMessageCacheControlIfEnabled(ctx, body)); err != nil {
 				return nil, err
 			}
-			if c != nil {
-				c.Set(toolNameRewriteKey, rw)
-			}
-		} else {
-			if err := replaceBody(applyToolsLastCacheBreakpoint(body)); err != nil {
-				return nil, err
+			if rw := buildToolNameRewriteFromBody(body); rw != nil {
+				if err := replaceBody(applyToolNameRewriteToBody(body, rw)); err != nil {
+					return nil, err
+				}
+				if c != nil {
+					c.Set(toolNameRewriteKey, rw)
+				}
+			} else {
+				if err := replaceBody(applyToolsLastCacheBreakpoint(body)); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -302,8 +321,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	// 强制执行 cache_control 块数量限制（最多 4 个）
-	if err := replaceBody(enforceCacheControlLimit(body)); err != nil {
-		return nil, err
+	if !preserveProtocol {
+		if err := replaceBody(enforceCacheControlLimit(body)); err != nil {
+			return nil, err
+		}
 	}
 
 	// 应用模型映射：
@@ -372,29 +393,31 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// 调试日志：记录即将转发的账号信息
 	logger.LegacyPrintf("service.gateway", "[Forward] Using account: ID=%d Name=%s Platform=%s Type=%s TLSFingerprint=%v Proxy=%s",
 		account.ID, account.Name, account.Platform, account.Type, tlsProfile, proxyURL)
-	// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
-	if err := replaceBody(StripEmptyTextBlocks(body)); err != nil {
-		return nil, err
-	}
-	// Pre-filter: strip web-search history blocks the upstream cannot accept
-	// (emulation-synthesized server_tool_use / web_search_tool_result always;
-	// genuine ones additionally for passback-required upstreams). See
-	// FilterWebSearchHistoryBlocks. reqModel 此时已是映射后的模型 ID。
-	if err := replaceBody(FilterWebSearchHistoryBlocks(body, reqModel)); err != nil {
-		return nil, err
-	}
-	// Pre-filter: remove thinking blocks with missing/invalid signatures before forwarding.
-	// Clients (e.g. Claude Code) sometimes send multi-turn conversations where a historical
-	// assistant message contains a thinking block that is missing the required "signature" field,
-	// causing upstream to reject the request with 400 "thinking.signature: Field required".
-	// FilterThinkingBlocks removes only the invalid blocks; thinking blocks with valid signatures
-	// are preserved. This avoids relying solely on the post-error retry path, which can time out
-	// (maxRetryElapsed = 10s) for long conversations before the retry budget is exhausted.
-	//
-	// 仅 anthropic-strict 模型族执行此过滤；passback-required 上游 (DeepSeek/Kimi/GLM 等)
-	// 要求历史 thinking block 原样回传，过滤反而制造 400。reqModel 此时已是映射后的模型 ID。
-	if err := replaceBody(FilterThinkingBlocks(body, reqModel)); err != nil {
-		return nil, err
+	if !preserveProtocol {
+		// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
+		if err := replaceBody(StripEmptyTextBlocks(body)); err != nil {
+			return nil, err
+		}
+		// Pre-filter: strip web-search history blocks the upstream cannot accept
+		// (emulation-synthesized server_tool_use / web_search_tool_result always;
+		// genuine ones additionally for passback-required upstreams). See
+		// FilterWebSearchHistoryBlocks. reqModel 此时已是映射后的模型 ID。
+		if err := replaceBody(FilterWebSearchHistoryBlocks(body, reqModel)); err != nil {
+			return nil, err
+		}
+		// Pre-filter: remove thinking blocks with missing/invalid signatures before forwarding.
+		// Clients (e.g. Claude Code) sometimes send multi-turn conversations where a historical
+		// assistant message contains a thinking block that is missing the required "signature" field,
+		// causing upstream to reject the request with 400 "thinking.signature: Field required".
+		// FilterThinkingBlocks removes only the invalid blocks; thinking blocks with valid signatures
+		// are preserved. This avoids relying solely on the post-error retry path, which can time out
+		// (maxRetryElapsed = 10s) for long conversations before the retry budget is exhausted.
+		//
+		// 仅 anthropic-strict 模型族执行此过滤；passback-required 上游 (DeepSeek/Kimi/GLM 等)
+		// 要求历史 thinking block 原样回传，过滤反而制造 400。reqModel 此时已是映射后的模型 ID。
+		if err := replaceBody(FilterThinkingBlocks(body, reqModel)); err != nil {
+			return nil, err
+		}
 	}
 	// Chinese LLM thinking.type 协议差异补正（如 MiniMax 只接受 adaptive；Anthropic-SDK
 	// 客户端默认发 enabled）。仅对 passback-required 上游生效（claude-* 不会进来）。
@@ -596,7 +619,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				}
 				// 不是签名错误（或整流器已关闭），继续检查 budget 约束
 				errMsg := extractUpstreamErrorMessage(respBody)
-				if isThinkingBudgetConstraintError(errMsg) && s.settingService.IsBudgetRectifierEnabled(ctx) {
+				if !preserveProtocol && isThinkingBudgetConstraintError(errMsg) && s.settingService.IsBudgetRectifierEnabled(ctx) {
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 						ProxyID:            opsUpstreamProxyID(account),
 						ProxyName:          opsUpstreamProxyName(account),
@@ -745,6 +768,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
+				ResponseHeaders:        resp.Header.Clone(),
 				RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 			}
 		}
@@ -781,12 +805,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		return nil, &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           respBody,
+			ResponseHeaders:        resp.Header.Clone(),
 			RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 		}
 	}
 	if resp.StatusCode >= 400 {
 		// 可选：对部分 400 触发 failover（默认关闭以保持语义）
-		if resp.StatusCode == 400 && s.cfg != nil && s.cfg.Gateway.FailoverOn400 {
+		if !preserveProtocol && resp.StatusCode == 400 && s.cfg != nil && s.cfg.Gateway.FailoverOn400 {
 			respBody, readErr := s.readUpstreamErrorBody(resp)
 			if readErr != nil {
 				// ReadAll failed, fall back to normal error handling without consuming the stream

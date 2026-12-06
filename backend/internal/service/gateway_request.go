@@ -1207,9 +1207,10 @@ func sanitizeAnthropicBodyForBetaTokens(body []byte, anthropicBetaHeader string)
 
 	changed := false
 
-	// context_management：需要 context-management beta。
+	// Threshold compaction has its own beta and shares the context_management
+	// field with context editing. Do not discard a valid compact-only request.
 	if b, deleted := stripAnthropicBodyFieldUnlessBeta(
-		body, "context_management", anthropicBetaHeader, anthropicBetaContextManagementToken,
+		body, "context_management", anthropicBetaHeader, anthropicBetaContextManagementToken, claude.BetaCompact,
 	); deleted {
 		body, changed = b, true
 	}

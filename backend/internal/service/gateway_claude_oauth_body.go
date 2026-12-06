@@ -43,9 +43,10 @@ func (s *GatewayService) replaceModelInBody(body []byte, newModel string) []byte
 }
 
 type claudeOAuthNormalizeOptions struct {
-	preserveSystem bool
-	injectMetadata bool
-	metadataUserID string
+	preserveSystem       bool
+	preserveClientFields bool
+	injectMetadata       bool
+	metadataUserID       string
 }
 
 // sanitizeSystemText rewrites only the fixed OpenCode identity sentence (if present).
@@ -247,6 +248,18 @@ func normalizeClaudeOAuthRequestBody(body []byte, modelID string, opts claudeOAu
 			}
 			modelID = normalized
 		}
+	}
+
+	// MICRO native requests preserve supplied fields, including missing required
+	// fields and explicit zero/null values. Authentication metadata may still be
+	// added only when the caller supplied no metadata at all.
+	if opts.preserveClientFields {
+		if opts.injectMetadata && !gjson.GetBytes(out, "metadata").Exists() {
+			if next, changed := ensureClaudeOAuthMetadataUserID(out, opts.metadataUserID); changed {
+				out = next
+			}
+		}
+		return out, modelID
 	}
 
 	// 确保 tools 字段存在（即使为空数组）
@@ -1479,7 +1492,7 @@ func forceEphemeralCacheControlTTL(body []byte, ttl string) []byte {
 }
 
 func (s *GatewayService) shouldInjectAnthropicCacheTTL1h(ctx context.Context, account *Account) bool {
-	if account == nil || !account.IsAnthropicOAuthOrSetupToken() || s == nil || s.settingService == nil {
+	if preserveAnthropicClientSemantics(ctx) || account == nil || !account.IsAnthropicOAuthOrSetupToken() || s == nil || s.settingService == nil {
 		return false
 	}
 	return s.settingService.IsAnthropicCacheTTL1hInjectionEnabled(ctx)
@@ -1490,7 +1503,7 @@ func (s *GatewayService) shouldInjectAnthropicCacheTTL1h(ctx context.Context, ac
 // scoped to Anthropic OAuth/SetupToken accounts only; API-Key accounts and
 // non-Anthropic platforms bypass this step entirely.
 func (s *GatewayService) shouldNormalizeClientDateline(ctx context.Context, account *Account) bool {
-	if account == nil || !account.IsAnthropicOAuthOrSetupToken() || s == nil || s.settingService == nil {
+	if preserveAnthropicClientSemantics(ctx) || account == nil || !account.IsAnthropicOAuthOrSetupToken() || s == nil || s.settingService == nil {
 		return false
 	}
 	return s.settingService.IsClientDatelineNormalizationEnabled(ctx)

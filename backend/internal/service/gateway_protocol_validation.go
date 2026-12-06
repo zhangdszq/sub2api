@@ -1,0 +1,190 @@
+package service
+
+import (
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+)
+
+const anthropicBetaThinkingDisplayUpdates = "thinking-display-updates-2026-08-18"
+
+// validateAnthropicClientRequest checks the original request before compatibility
+// defaults can hide an invalid parameter. Counting accepts input fields without
+// a generation budget. Model-specific and unknown feature validation stays with
+// the upstream; this is deliberately not a closed list of supported parameters.
+func validateAnthropicClientRequest(body []byte, headers http.Header, countOnly bool) error {
+	if !countOnly {
+		budget := gjson.GetBytes(body, "max_tokens")
+		if !budget.Exists() {
+			return fmt.Errorf("max_tokens: Field required")
+		}
+		if budget.Type != gjson.Number || math.IsInf(budget.Num, 0) || math.IsNaN(budget.Num) ||
+			budget.Num < 0 || math.Trunc(budget.Num) != budget.Num {
+			return fmt.Errorf("max_tokens: must be a non-negative integer")
+		}
+	}
+
+	// The customer's contract is 2023-06-01. Under 2026-10-21 these fields
+	// were removed entirely, including at their old default values.
+	version := getHeaderRaw(headers, "anthropic-version")
+	if version == "2026-10-21" {
+		for _, field := range []string{"temperature", "top_p", "top_k"} {
+			if gjson.GetBytes(body, field).Exists() {
+				return fmt.Errorf("%s: not supported by anthropic-version 2026-10-21", field)
+			}
+		}
+	} else if version == "" || version == "2023-06-01" {
+		if temperature := gjson.GetBytes(body, "temperature"); temperature.Exists() &&
+			(temperature.Type != gjson.Number || temperature.Num < 0 || temperature.Num > 1 || math.IsNaN(temperature.Num)) {
+			return fmt.Errorf("temperature: must be a number between 0 and 1")
+		}
+	}
+
+	metadata := gjson.GetBytes(body, "metadata")
+	if metadata.Exists() && metadata.Type != gjson.Null && !metadata.IsObject() {
+		return fmt.Errorf("metadata: must be an object")
+	}
+	if userID := metadata.Get("user_id"); userID.Exists() && userID.Type != gjson.Null {
+		if userID.Type != gjson.String {
+			return fmt.Errorf("metadata.user_id: must be a string or null")
+		}
+		if utf8.RuneCountInString(userID.Str) > 512 {
+			return fmt.Errorf("metadata.user_id: must contain at most 512 characters")
+		}
+	}
+
+	beta := anthropicClientBetaHeader(headers)
+	if binding := gjson.GetBytes(body, "thinking.block_binding"); binding.Exists() && binding.Type != gjson.Null &&
+		!containsBetaToken(beta, claude.BetaThinkingBindingControls) {
+		return fmt.Errorf("thinking.block_binding requires anthropic-beta: %s", claude.BetaThinkingBindingControls)
+	}
+	if gjson.GetBytes(body, "thinking.display").String() == "updates" &&
+		!containsBetaToken(beta, anthropicBetaThinkingDisplayUpdates) {
+		return fmt.Errorf("thinking.display=updates requires anthropic-beta: %s", anthropicBetaThinkingDisplayUpdates)
+	}
+	var missingBeta error
+	gjson.GetBytes(body, "context_management.edits").ForEach(func(_, edit gjson.Result) bool {
+		required := ""
+		switch edit.Get("type").String() {
+		case "compact_20260112":
+			required = claude.BetaCompact
+		case "clear_thinking_20251015", "clear_tool_uses_20250919":
+			required = claude.BetaContextManagement
+		}
+		if required != "" && !containsBetaToken(beta, required) {
+			missingBeta = fmt.Errorf("context_management edit %s requires anthropic-beta: %s", edit.Get("type").String(), required)
+			return false
+		}
+		return true
+	})
+	return missingBeta
+}
+
+// anthropicClientBetaHeader includes repeated headers and noncanonical wire
+// casing. Header.Get/getHeaderRaw only return the first value and can otherwise
+// accidentally discard the feature or unknown token a client wants validated.
+func anthropicClientBetaHeader(headers http.Header) string {
+	return strings.Join(anthropicProtocolHeaderValues(headers, "anthropic-beta"), ",")
+}
+
+func anthropicProtocolHeaderValues(headers http.Header, name string) []string {
+	keys := make([]string, 0, 1)
+	for key := range headers {
+		if strings.EqualFold(key, name) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	var values []string
+	for _, key := range keys {
+		values = append(values, headers[key]...)
+	}
+	return values
+}
+
+// preservedAnthropicBeta retains authentication/default tokens already selected
+// by the transport while ensuring every requested token reaches the upstream.
+// An administrator's incompatible filter/override is an explicit rejection,
+// never an instruction to silently change a customer's feature selection.
+func preservedAnthropicBeta(account *Account, headers http.Header, legacyBeta string, legacyShouldSet bool, drop map[string]struct{}) (string, bool, error) {
+	clientBeta := anthropicClientBetaHeader(headers)
+	for _, token := range parseAnthropicBetaHeader(clientBeta) {
+		if _, blocked := drop[token]; blocked {
+			return "", false, &BetaBlockedError{Message: fmt.Sprintf("anthropic-beta %q is disabled by this channel; the request was not modified", token)}
+		}
+	}
+	if account != nil {
+		if override, ok := account.GetHeaderOverrides()["anthropic-beta"]; ok && !sameAnthropicBetaTokens(override, clientBeta) {
+			return "", false, &BetaBlockedError{Message: "anthropic-beta conflicts with this channel's header override; the request was not modified"}
+		}
+		if override, ok := account.GetHeaderOverrides()["anthropic-version"]; ok {
+			versions := anthropicProtocolHeaderValues(headers, "anthropic-version")
+			if len(versions) == 0 {
+				versions = []string{"2023-06-01"}
+			}
+			if len(versions) != 1 || override != versions[0] {
+				return "", false, &BetaBlockedError{Message: "anthropic-version conflicts with this channel's header override; the request was not modified"}
+			}
+		}
+	}
+	beta := mergeAnthropicBeta(parseAnthropicBetaHeader(legacyBeta), clientBeta)
+	return beta, legacyShouldSet || len(anthropicProtocolHeaderValues(headers, "anthropic-beta")) != 0, nil
+}
+
+func sameAnthropicBetaTokens(a, b string) bool {
+	aSet := buildBetaTokenSet(parseAnthropicBetaHeader(a))
+	bSet := buildBetaTokenSet(parseAnthropicBetaHeader(b))
+	if len(aSet) != len(bSet) {
+		return false
+	}
+	for token := range aSet {
+		if _, exists := bSet[token]; !exists {
+			return false
+		}
+	}
+	return true
+}
+
+// applyPreservedAnthropicProtocolHeaders runs after transport defaults and
+// account overrides, so protected protocol headers cannot be changed later.
+func applyPreservedAnthropicProtocolHeaders(dst, client http.Header, beta string, setBeta bool) {
+	deleteHeaderAllForms(dst, "anthropic-beta")
+	if setBeta {
+		setHeaderRaw(dst, "anthropic-beta", beta)
+	}
+	if versions := anthropicProtocolHeaderValues(client, "anthropic-version"); len(versions) > 0 {
+		deleteHeaderAllForms(dst, "anthropic-version")
+		for _, version := range versions {
+			addHeaderRaw(dst, "anthropic-version", version)
+		}
+	}
+}
+
+// syncOwnedAnthropicBillingHeaderVersion synchronizes only the gateway-owned
+// leading MICRO billing block. Call only after MICRO injection was performed;
+// customer blocks with a similar text prefix remain untouched.
+func syncOwnedAnthropicBillingHeaderVersion(body []byte, userAgent string) []byte {
+	version := ExtractCLIVersion(userAgent)
+	first := gjson.GetBytes(body, "system.0.text")
+	if version == "" || first.Type != gjson.String || !strings.HasPrefix(first.Str, "x-anthropic-billing-header") {
+		return body
+	}
+	replacement := "cc_version=" + version
+	text := ccVersionWithFingerprintInBillingRe.ReplaceAllString(first.Str, replacement+"."+computeClaudeCodeFingerprint(body, version))
+	text = ccVersionInBillingRe.ReplaceAllString(text, replacement)
+	if text == first.Str {
+		return body
+	}
+	updated, err := sjson.SetBytes(body, "system.0.text", text)
+	if err != nil {
+		return body
+	}
+	return updated
+}

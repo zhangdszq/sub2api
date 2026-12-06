@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 func TestOAuthSystemAlignmentPreservesClientContent(t *testing.T) {
@@ -192,7 +193,14 @@ func TestOAuthSystemAlignmentGenerationAndCountBillableInputs(t *testing.T) {
 					c, _ := gin.CreateTestContext(httptest.NewRecorder())
 					c.Request = httptest.NewRequest(http.MethodPost, endpoint, nil)
 					c.Request.Header.Set("User-Agent", "test-client")
-					parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(raw)), PlatformAnthropic)
+					inputBody := []byte(raw)
+					if count {
+						// Count uses the input-only schema, as the original Python audit does.
+						var err error
+						inputBody, err = sjson.DeleteBytes(inputBody, "max_tokens")
+						require.NoError(t, err)
+					}
+					parsed, err := ParseGatewayRequest(NewRequestBodyRef(inputBody), PlatformAnthropic)
 					require.NoError(t, err)
 					if count {
 						require.NoError(t, svc.ForwardCountTokens(context.WithValue(context.Background(), ctxkey.UserID, int64(42)), c, account, parsed))
