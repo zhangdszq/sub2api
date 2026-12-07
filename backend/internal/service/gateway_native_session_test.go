@@ -179,3 +179,34 @@ func TestNativeAnthropicSession_EmptyAndOtherProtocols(t *testing.T) {
 		require.Equal(t, svc.GenerateSessionHash(request), svc.GenerateNativeAnthropicSessionHash(request))
 	}
 }
+
+func TestExplicitXSessionIDPriorityAndTenantIsolation(t *testing.T) {
+	svc := &GatewayService{}
+	turn1 := nativeSessionRequest(t, `{"metadata":{"user_id":"{\"device_id\":\"dev\",\"account_uuid\":\"\",\"session_id\":\"123e4567-e89b-12d3-a456-426614174000\"}"},"messages":[{"role":"user","content":"turn one"}]}`, 11)
+	turn2 := nativeSessionRequest(t, `{"metadata":{"user_id":"other-user"},"messages":[{"role":"user","content":"completely different turn two"}]}`, 11)
+	turn1.SessionContext.ExplicitSessionID = "bench-session-20k"
+	turn1.SessionContext.ClaudeCodeSessionID = "cc-a"
+	turn2.SessionContext.ExplicitSessionID = "bench-session-20k"
+	turn2.SessionContext.ClaudeCodeSessionID = "cc-b"
+
+	native1 := svc.GenerateNativeAnthropicSessionHash(turn1)
+	native2 := svc.GenerateNativeAnthropicSessionHash(turn2)
+	require.NotEmpty(t, native1)
+	require.Equal(t, native1, native2, "x-session-id must bind multi-turn requests in MICRO native mode")
+
+	legacy1 := svc.GenerateSessionHash(turn1)
+	legacy2 := svc.GenerateSessionHash(turn2)
+	require.NotEmpty(t, legacy1)
+	require.Equal(t, legacy1, legacy2, "x-session-id must bind multi-turn requests in FULL/legacy mode")
+
+	// Tenant isolation: another API key using the exact same x-session-id gets a different hash.
+	turn2.SessionContext.APIKeyID = 12
+	require.NotEqual(t, native1, svc.GenerateNativeAnthropicSessionHash(turn2))
+	require.NotEqual(t, legacy1, svc.GenerateSessionHash(turn2))
+
+	// Distinct x-session-id under the same API key gets a different hash.
+	turn2.SessionContext.APIKeyID = 11
+	turn2.SessionContext.ExplicitSessionID = "bench-session-other"
+	require.NotEqual(t, native1, svc.GenerateNativeAnthropicSessionHash(turn2))
+	require.NotEqual(t, legacy1, svc.GenerateSessionHash(turn2))
+}

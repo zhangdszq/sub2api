@@ -118,6 +118,22 @@ func StripClaudeInjectionRelayHeaders(headers http.Header) {
 	}
 }
 
+// isTrustedAnyTokenRelayTarget reports whether account+req targets a trusted internal
+// AnyToken relay node (and never the public Anthropic upstream).
+func isTrustedAnyTokenRelayTarget(account *Account, req *http.Request) bool {
+	if account == nil || account.Type != AccountTypeAPIKey || strings.TrimSpace(account.GetExtraString("anytoken_relay_node_code")) == "" {
+		return false
+	}
+	if req == nil || req.URL == nil || req.URL.Path == "" {
+		return false
+	}
+	if strings.TrimSpace(account.GetCredential("base_url")) == "" && account.GetAnthropicProtocolBaseURL() == "" {
+		return false
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	return host != "" && host != "anthropic.com" && !strings.HasSuffix(host, ".anthropic.com")
+}
+
 // applyClaudeInjectionModeRelayHeaders signs only explicitly marked AnyToken
 // API-key relay accounts. Ordinary provider requests never carry these headers,
 // including values introduced by account-level header overrides.

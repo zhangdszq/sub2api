@@ -307,6 +307,8 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			return fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
 
+		writeAnthropicResponseIDs(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+
 		// 返回简化的错误响应
 		errMsg := "Upstream request failed"
 		switch resp.StatusCode {
@@ -322,7 +324,8 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return fmt.Errorf("upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
 	}
 
-	// 透传成功响应
+	// 透传成功响应（回传上游 request-id 等标准响应头）
+	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	c.Data(resp.StatusCode, "application/json", respBody)
 	return nil
 }
@@ -429,6 +432,16 @@ func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx contex
 			Message:            upstreamMsg,
 			Detail:             upstreamDetail,
 		})
+
+		if preserveAnthropicClientSemantics(ctx) {
+			s.WritePreservedAnthropicErrorResponse(c, resp, respBody)
+			if upstreamMsg == "" {
+				return fmt.Errorf("upstream error: %d", resp.StatusCode)
+			}
+			return fmt.Errorf("upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
+		}
+
+		writeAnthropicResponseIDs(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
 		errMsg := "Upstream request failed"
 		switch resp.StatusCode {
@@ -540,6 +553,7 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 	if err := s.applyClaudeInjectionModeRelayHeaders(ctx, account, req); err != nil {
 		return nil, err
 	}
+	applyAnyTokenRelaySessionHeader(c, account, req)
 
 	return req, nil
 }
@@ -718,6 +732,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	if err := s.applyClaudeInjectionModeRelayHeaders(ctx, account, req); err != nil {
 		return nil, nil, err
 	}
+	applyAnyTokenRelaySessionHeader(c, account, req)
 
 	return req, body, nil
 }

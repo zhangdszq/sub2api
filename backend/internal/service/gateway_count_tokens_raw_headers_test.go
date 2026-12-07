@@ -85,3 +85,45 @@ func TestBuildClaudeMimicDebugLineReadsRawCasedHeaders(t *testing.T) {
 	require.Contains(t, line, `x-app="cli"`)
 	require.Contains(t, line, `x-stainless-os="Linux"`)
 }
+
+func TestCountTokensPassthroughRelaySessionHeaderPropagation(t *testing.T) {
+	t.Setenv(anyTokenBridgeTokenEnv, "test-bridge-secret")
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil)
+	c.Request.Header.Set("X-Session-Id", "sess-count-tokens-01")
+	c.Set("api_key", &APIKey{ID: 55})
+
+	relayAccount := &Account{
+		ID:       2,
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "relay-key",
+			"base_url": "https://us-worker02.internal",
+		},
+		Extra: map[string]any{
+			"anytoken_relay_node_code": "us-worker02",
+		},
+		Status:      StatusActive,
+		Schedulable: true,
+	}
+	svc := &GatewayService{cfg: &config.Config{}}
+	body := []byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`)
+
+	req, err := svc.buildCountTokensRequestAnthropicAPIKeyPassthrough(context.Background(), c, relayAccount, body, "relay-key")
+	require.NoError(t, err)
+	require.Equal(t, DeriveAnyTokenRelaySessionID(55, "sess-count-tokens-01"), req.Header.Get(ClientSessionIDHeader))
+
+	directAccount := &Account{
+		ID:          3,
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "real-key"},
+		Status:      StatusActive,
+		Schedulable: true,
+	}
+	directReq, err := svc.buildCountTokensRequestAnthropicAPIKeyPassthrough(context.Background(), c, directAccount, body, "real-key")
+	require.NoError(t, err)
+	require.Empty(t, directReq.Header.Get(ClientSessionIDHeader))
+}

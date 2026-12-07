@@ -397,6 +397,7 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	if err := s.applyClaudeInjectionModeRelayHeaders(ctx, account, req); err != nil {
 		return nil, nil, err
 	}
+	applyAnyTokenRelaySessionHeader(c, account, req)
 
 	return req, body, nil
 }

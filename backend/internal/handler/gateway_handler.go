@@ -135,6 +135,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
 		return
 	}
+	clientSessionID := service.EchoClientSessionIDHeader(c)
 	reqLog := requestLogger(
 		c,
 		"handler.gateway.messages",
@@ -294,6 +295,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		ClientIP:            ip.GetClientIP(c),
 		UserAgent:           c.GetHeader("User-Agent"),
 		APIKeyID:            apiKey.ID,
+		ExplicitSessionID:   clientSessionID,
 		ClaudeCodeSessionID: service.ClaudeCodeSessionIDFromHeader(c),
 	}
 	sessionHash := h.generateMessagesSessionHash(c, apiKey, parsedReq)
@@ -720,12 +722,19 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					failoverClientGone(c)
 					return
 				default: // FailoverExhausted
+					sessionID := service.ExtractClientSessionID(c)
+					upstreamReqID := ""
+					if fs.LastFailoverErr != nil {
+						upstreamReqID = service.ExtractUpstreamRequestID(fs.LastFailoverErr.ResponseHeaders)
+					}
 					if fs.RiskGateTriggered {
 						status := http.StatusForbidden
 						if fs.LastFailoverErr != nil && fs.LastFailoverErr.StatusCode > 0 {
 							status = fs.LastFailoverErr.StatusCode
 						}
-						service.EmitAnyTokenBlockedTrace(currentAPIKey, nil, reqModel, c.ClientIP(), status, fs.SwitchCount, fs.BlockReason)
+						service.EmitAnyTokenErrorTrace(currentAPIKey, nil, reqModel, c.ClientIP(), status, upstreamReqID, sessionID, fs.SwitchCount, fs.BlockReason, true)
+					} else if fs.LastFailoverErr != nil && upstreamReqID != "" {
+						service.EmitAnyTokenErrorTrace(currentAPIKey, nil, reqModel, c.ClientIP(), fs.LastFailoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, "", false)
 					}
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
@@ -937,6 +946,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
+			if writerSizeBeforeForward <= 0 {
+				service.WriteAnyTokenRelaySourceHeaders(requestCtx, c, account)
+			}
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
 			} else {
@@ -1079,8 +1091,14 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
+					sessionID := service.ExtractClientSessionID(c)
+					upstreamReqID := service.ExtractUpstreamRequestID(failoverErr.ResponseHeaders)
+					relaySource := service.ExtractAnyTokenRelaySourceFromHeaders(account, failoverErr.ResponseHeaders)
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
 					if c.Writer.Size() != writerSizeBeforeForward {
+						if upstreamReqID != "" {
+							service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, relaySource, reqModel, c.ClientIP(), failoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, "", false)
+						}
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
@@ -1092,7 +1110,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						)
 						h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
 						delete(sessionSlotAccounts, account.ID)
-						service.EmitAnyTokenBlockedTrace(currentAPIKey, account, reqModel, c.ClientIP(), failoverErr.StatusCode, fs.SwitchCount, fs.BlockReason)
+						service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, relaySource, reqModel, c.ClientIP(), failoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, fs.BlockReason, true)
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted)
 						return
 					}
@@ -1104,10 +1122,18 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						delete(sessionSlotAccounts, account.ID)
 						continue
 					case FailoverExhausted:
-						if fs.RiskGateTriggered {
-							service.EmitAnyTokenBlockedTrace(currentAPIKey, account, reqModel, c.ClientIP(), failoverErr.StatusCode, fs.SwitchCount, fs.BlockReason)
+						finalErr := fs.LastFailoverErr
+						if finalErr == nil {
+							finalErr = failoverErr
 						}
-						h.handleFailoverExhausted(c, fs.LastFailoverErr, account.Platform, streamStarted)
+						finalUpstreamID := service.ExtractUpstreamRequestID(finalErr.ResponseHeaders)
+						finalRelaySource := service.ExtractAnyTokenRelaySourceFromHeaders(account, finalErr.ResponseHeaders)
+						if fs.RiskGateTriggered {
+							service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, finalRelaySource, reqModel, c.ClientIP(), finalErr.StatusCode, finalUpstreamID, sessionID, fs.SwitchCount, fs.BlockReason, true)
+						} else if finalUpstreamID != "" {
+							service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, finalRelaySource, reqModel, c.ClientIP(), finalErr.StatusCode, finalUpstreamID, sessionID, fs.SwitchCount, "", false)
+						}
+						h.handleFailoverExhausted(c, finalErr, account.Platform, streamStarted)
 						return
 					case FailoverCanceled:
 						failoverClientGone(c)
@@ -1145,6 +1171,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					submitForwardUsage(result)
 					// 上游已接受并计量本次会话（流中断），会话槽保持既有语义
 					upstreamServedSession = true
+				} else if upstreamReqID := service.ExtractResponseUpstreamRequestID(c); upstreamReqID != "" {
+					errStatus := c.Writer.Status()
+					if errStatus < http.StatusBadRequest {
+						errStatus = http.StatusBadGateway
+					}
+					service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, service.AnyTokenRelaySourceFromGinContext(c), reqModel, c.ClientIP(), errStatus, upstreamReqID, service.ExtractClientSessionID(c), fs.SwitchCount, "", false)
 				}
 				return
 			}
@@ -1994,6 +2026,9 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 		h.gatewayService.WritePreservedAnthropicErrorResponse(c, &http.Response{StatusCode: statusCode, Header: failoverErr.ResponseHeaders}, responseBody)
 		return
 	}
+	if platform == service.PlatformAnthropic && h.gatewayService != nil && len(failoverErr.ResponseHeaders) > 0 {
+		h.gatewayService.WriteAnthropicResponseIDs(c, failoverErr.ResponseHeaders)
+	}
 	if service.IsOpenAISilentRefusalErrorBody(responseBody) {
 		service.SetOpsUpstreamError(c, statusCode, service.OpenAISilentRefusalClientMessage(), "")
 		h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", service.OpenAISilentRefusalClientMessage(), streamStarted)
@@ -2222,6 +2257,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
 		return
 	}
+	clientSessionID := service.EchoClientSessionIDHeader(c)
 	reqLog := requestLogger(
 		c,
 		"handler.gateway.count_tokens",
@@ -2298,6 +2334,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		ClientIP:            ip.GetClientIP(c),
 		UserAgent:           c.GetHeader("User-Agent"),
 		APIKeyID:            apiKey.ID,
+		ExplicitSessionID:   clientSessionID,
 		ClaudeCodeSessionID: service.ClaudeCodeSessionIDFromHeader(c),
 	}
 	sessionHash := h.generateMessagesSessionHash(c, apiKey, parsedReq)
@@ -2314,6 +2351,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		return
 	}
 	setOpsSelectedAccount(c, account.ID, account.Platform)
+	service.WriteAnyTokenRelaySourceHeaders(c.Request.Context(), c, account)
 
 	// 转发请求（不记录使用量）
 	if err := h.gatewayService.ForwardCountTokens(c.Request.Context(), c, account, parsedReq); err != nil {

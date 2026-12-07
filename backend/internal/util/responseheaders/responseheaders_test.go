@@ -88,3 +88,21 @@ func TestFilterHeadersEnabledUsesAllowlist(t *testing.T) {
 		t.Fatalf("expected X-Blocked removed, got %q", filtered.Get("X-Blocked"))
 	}
 }
+
+func TestFilterHeadersAlwaysBlocksInternalAnyTokenSourceHeaders(t *testing.T) {
+	src := http.Header{}
+	src.Set("Request-Id", "req_011CTEST")
+	src.Set("X-AnyToken-Source-Meta", "eyJhY2NvdW50X2lkIjoyMH0")
+
+	cfg := config.ResponseHeaderConfig{
+		Enabled:           true,
+		AdditionalAllowed: []string{"x-anytoken-source-meta"},
+	}
+	filtered := FilterHeaders(src, CompileHeaderFilter(cfg))
+	if filtered.Get("Request-Id") != "req_011CTEST" {
+		t.Fatalf("expected Request-Id allowed, got %q", filtered.Get("Request-Id"))
+	}
+	if filtered.Get("X-AnyToken-Source-Meta") != "" {
+		t.Fatalf("expected X-AnyToken-Source-Meta blocked even when configured in AdditionalAllowed, got %q", filtered.Get("X-AnyToken-Source-Meta"))
+	}
+}

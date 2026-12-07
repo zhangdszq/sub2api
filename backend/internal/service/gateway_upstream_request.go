@@ -278,6 +278,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	if err := s.applyClaudeInjectionModeRelayHeaders(ctx, account, req); err != nil {
 		return nil, nil, err
 	}
+	applyAnyTokenRelaySessionHeader(c, account, req)
 
 	return req, body, nil
 }

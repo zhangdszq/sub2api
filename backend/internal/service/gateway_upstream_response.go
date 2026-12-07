@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
@@ -370,7 +371,41 @@ func extractUpstreamRequestID(h http.Header) string {
 	if v := strings.TrimSpace(h.Get("request-id")); v != "" {
 		return v
 	}
+	if v := strings.TrimSpace(h.Get("X-Upstream-Request-Id")); v != "" {
+		return v
+	}
 	return strings.TrimSpace(h.Get("x-request-id"))
+}
+
+// ExtractUpstreamRequestID extracts the upstream provider request ID from response headers.
+func ExtractUpstreamRequestID(h http.Header) string {
+	return extractUpstreamRequestID(h)
+}
+
+// ExtractResponseUpstreamRequestID returns the upstream request ID already written
+// onto the client response headers (ignoring generic X-Request-ID middleware UUIDs).
+func ExtractResponseUpstreamRequestID(c *gin.Context) string {
+	if c == nil || c.Writer == nil {
+		return ""
+	}
+	h := c.Writer.Header()
+	if v := strings.TrimSpace(h.Get("request-id")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(h.Get("X-Upstream-Request-Id"))
+}
+
+// WriteAnthropicResponseIDs copies upstream Anthropic request/organization ID headers
+// onto the response writer while honoring the configured response header filter.
+func (s *GatewayService) WriteAnthropicResponseIDs(c *gin.Context, src http.Header) {
+	if c == nil || c.Writer == nil || len(src) == 0 {
+		return
+	}
+	var filter *responseheaders.CompiledHeaderFilter
+	if s != nil {
+		filter = s.responseHeaderFilter
+	}
+	writeAnthropicResponseIDs(c.Writer.Header(), src, filter)
 }
 
 func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, requestedModel ...string) (*ForwardResult, error) {
@@ -386,6 +421,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 	}
 
 	// 调试日志：打印上游错误响应
+	RecordAnyTokenRelaySourceOnGinContext(c, account, resp.Header)
 	logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (non-retryable): Account=%d(%s) Status=%d RequestID=%s Body=%s",
 		account.ID, account.Name, resp.StatusCode, extractUpstreamRequestID(resp.Header), truncateString(string(body), 1000))
 
@@ -457,6 +493,9 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		s.WritePreservedAnthropicErrorResponse(c, resp, body)
 		return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
 	}
+
+	// 透传上游 request-id 便于客户与运维端到端溯源
+	writeAnthropicResponseIDs(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
 	// 非 failover 错误也支持错误透传规则匹配。
 	if status, errType, errMsg, matched := applyErrorPassthroughRule(
@@ -540,8 +579,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		errMsg = "Upstream request failed"
 	}
 
-	// 返回自定义错误响应（透传上游 request-id 便于溯源）
-	writeAnthropicResponseIDs(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	// 返回自定义错误响应
 	writeGatewayErrorResponse(c, statusCode, errType, errMsg)
 
 	if upstreamMsg == "" {
@@ -584,6 +622,7 @@ func (s *GatewayService) handleFailoverSideEffects(ctx context.Context, resp *ht
 // API Key 未配置错误码：仅返回错误，不标记账号
 func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, requestedModel ...string) (*ForwardResult, error) {
 	MarkResponseCommitted(c)
+	RecordAnyTokenRelaySourceOnGinContext(c, account, resp.Header)
 	// Capture upstream error body before side-effects consume the stream.
 	respBody, _ := s.readUpstreamErrorBody(resp)
 	_ = resp.Body.Close()

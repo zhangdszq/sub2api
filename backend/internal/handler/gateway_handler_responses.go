@@ -36,6 +36,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		h.responsesErrorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
 		return
 	}
+	clientSessionID := service.EchoClientSessionIDHeader(c)
 	reqLog := requestLogger(
 		c,
 		"handler.gateway.responses",
@@ -192,6 +193,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		ClientIP:            ip.GetClientIP(c),
 		UserAgent:           c.GetHeader("User-Agent"),
 		APIKeyID:            apiKey.ID,
+		ExplicitSessionID:   clientSessionID,
 		ClaudeCodeSessionID: service.ClaudeCodeSessionIDFromHeader(c),
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)

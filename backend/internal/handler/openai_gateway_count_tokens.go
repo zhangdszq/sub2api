@@ -186,6 +186,7 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 		h.anthropicErrorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
 		return
 	}
+	service.EchoClientSessionIDHeader(c)
 	reqLog := requestLogger(
 		c,
 		"handler.openai_gateway.count_tokens",

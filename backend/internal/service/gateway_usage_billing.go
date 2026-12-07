@@ -648,6 +648,7 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 				logger.LegacyPrintf(logKey, "Create usage log sync fallback failed: %v", syncErr)
 			}
 		}
+		logUpstreamRequestTrace(ctx, usageLog)
 		EmitAnyTokenTraceWithContext(ctx, usageLog)
 		return
 	}
@@ -655,7 +656,47 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 	if _, err := repo.Create(usageCtx, usageLog); err != nil {
 		logger.LegacyPrintf(logKey, "Create usage log failed: %v", err)
 	}
+	logUpstreamRequestTrace(ctx, usageLog)
 	EmitAnyTokenTraceWithContext(ctx, usageLog)
+}
+
+func logUpstreamRequestTrace(ctx context.Context, usageLog *UsageLog) {
+	if usageLog == nil {
+		return
+	}
+	upstreamID := resolveAnyTokenTraceUpstreamRequestID(ctx, usageLog)
+	if upstreamID == "" {
+		return
+	}
+	accountName := ""
+	if usageLog.Account != nil {
+		accountName = strings.TrimSpace(usageLog.Account.Name)
+	}
+	sessionID := ""
+	if usageLog.SessionID != nil {
+		sessionID = strings.TrimSpace(*usageLog.SessionID)
+	}
+	ttftMs := 0
+	if usageLog.FirstTokenMs != nil {
+		ttftMs = *usageLog.FirstTokenMs
+	}
+	durationMs := 0
+	if usageLog.DurationMs != nil {
+		durationMs = *usageLog.DurationMs
+	}
+	slog.Info("upstream.request_trace",
+		"upstream_request_id", upstreamID,
+		"account_id", usageLog.AccountID,
+		"account_name", accountName,
+		"model", usageLog.Model,
+		"session_id", sessionID,
+		"input_tokens", usageLog.InputTokens,
+		"cache_read_tokens", usageLog.CacheReadTokens,
+		"cache_creation_tokens", usageLog.CacheCreationTokens,
+		"output_tokens", usageLog.OutputTokens,
+		"ttft_ms", ttftMs,
+		"duration_ms", durationMs,
+	)
 }
 
 // RecordUsage 记录使用量并扣费（或更新订阅用量）
@@ -860,6 +901,11 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		)
 		addCacheStorageToAccountStatsCost(usageLog, cacheStorageCost)
 	}
+
+	if traceUpstreamID := firstNonEmpty(strings.TrimSpace(result.RequestID), extractUpstreamRequestID(result.UpstreamHeaders)); traceUpstreamID != "" {
+		ctx = WithAnyTokenTraceUpstreamRequestID(ctx, traceUpstreamID)
+	}
+	ctx = WithAnyTokenTraceRelaySource(ctx, account, result.UpstreamHeaders)
 
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {

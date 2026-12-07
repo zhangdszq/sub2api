@@ -1,11 +1,18 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 )
+
+// ClientSessionIDHeader is the explicit client sticky-session and response echo header.
+const ClientSessionIDHeader = openCodeSessionIDHeader
 
 // maxPersistedSessionIDLength bounds the persisted client session identifier to the
 // usage_logs.session_id column width (VARCHAR(255)). Longer values are rejected so
@@ -19,6 +26,72 @@ var clientSessionIDHeaders = append(
 	append([]string(nil), explicitOpenAIHeaderSessionNames...),
 	claudeCodeSessionHeader,
 )
+
+// ClientSessionIDFromHeader returns the sanitized value of the explicit X-Session-Id
+// request header. Returns "" when absent or invalid (e.g. control chars / overlong).
+func ClientSessionIDFromHeader(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	return sanitizeSessionID(c.GetHeader(ClientSessionIDHeader))
+}
+
+// EchoClientSessionIDHeader reads the sanitized X-Session-Id request header and echoes
+// the exact same value on the HTTP response header so callers can verify session affinity.
+func EchoClientSessionIDHeader(c *gin.Context) string {
+	sid := ClientSessionIDFromHeader(c)
+	if sid != "" && c.Writer != nil {
+		c.Header(ClientSessionIDHeader, sid)
+	}
+	return sid
+}
+
+// DeriveAnyTokenRelaySessionID computes a deterministic, API-key-scoped sticky session
+// token for trusted internal AnyToken relay hops so two customers sharing a downstream
+// relay worker key can never collide on the same x-session-id value.
+func DeriveAnyTokenRelaySessionID(apiKeyID int64, rawSessionID string) string {
+	sid := sanitizeSessionID(rawSessionID)
+	if sid == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("anytoken-relay-session-v1\n" + strconv.FormatInt(apiKeyID, 10) + "\n" + sid))
+	return "at-sid-v1-" + hex.EncodeToString(sum[:16])
+}
+
+func apiKeyIDFromGinContext(c *gin.Context) int64 {
+	if c == nil {
+		return 0
+	}
+	v, exists := c.Get("api_key")
+	if !exists || v == nil {
+		return 0
+	}
+	if apiKey, ok := v.(*APIKey); ok && apiKey != nil {
+		return apiKey.ID
+	}
+	return 0
+}
+
+// applyAnyTokenRelaySessionHeader propagates a tenant-scoped X-Session-Id ONLY across
+// trusted internal AnyToken relay accounts (never to public Anthropic or third-party
+// upstreams), ensuring multi-hop deployments stay sticky on both the gateway and worker.
+func applyAnyTokenRelaySessionHeader(c *gin.Context, account *Account, req *http.Request) {
+	if req == nil || req.Header == nil {
+		return
+	}
+	deleteHeaderAllForms(req.Header, ClientSessionIDHeader)
+	if !isTrustedAnyTokenRelayTarget(account, req) {
+		return
+	}
+	sid := ClientSessionIDFromHeader(c)
+	if sid == "" {
+		return
+	}
+	relaySID := DeriveAnyTokenRelaySessionID(apiKeyIDFromGinContext(c), sid)
+	if relaySID != "" {
+		req.Header.Set(ClientSessionIDHeader, relaySID)
+	}
+}
 
 // ClaudeCodeSessionIDFromHeader returns the stable Claude Code conversation
 // identifier carried by X-Claude-Code-Session-Id. It is intentionally exposed

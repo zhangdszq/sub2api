@@ -153,3 +153,91 @@ func TestExtractClientSessionID_InjectionHeaderDropped(t *testing.T) {
 	c.Request.Header.Set("session_id", "abc\r\nX-Injected: 1")
 	require.Equal(t, "", ExtractClientSessionID(c))
 }
+
+func TestEchoClientSessionIDHeader(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Set("x-session-id", "  sess-bench-001  ")
+
+	got := EchoClientSessionIDHeader(c)
+	require.Equal(t, "sess-bench-001", got)
+	require.Equal(t, "sess-bench-001", rec.Header().Get("X-Session-Id"))
+
+	// Invalid CRLF header must neither be returned nor echoed.
+	recBad := httptest.NewRecorder()
+	cBad, _ := gin.CreateTestContext(recBad)
+	cBad.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	cBad.Request.Header.Set("X-Session-Id", "bad\r\nX-Evil: 1")
+	require.Empty(t, EchoClientSessionIDHeader(cBad))
+	require.Empty(t, recBad.Header().Get("X-Session-Id"))
+}
+
+func TestDeriveAnyTokenRelaySessionID_DeterministicAndTenantIsolated(t *testing.T) {
+	s1 := DeriveAnyTokenRelaySessionID(101, "shared-session-id")
+	s1Repeat := DeriveAnyTokenRelaySessionID(101, "  shared-session-id ")
+	s2 := DeriveAnyTokenRelaySessionID(202, "shared-session-id")
+
+	require.True(t, strings.HasPrefix(s1, "at-sid-v1-"))
+	require.Equal(t, s1, s1Repeat)
+	require.NotEqual(t, s1, s2, "different API keys must not collide on downstream relay workers")
+	require.NotEqual(t, "shared-session-id", s1)
+	require.Empty(t, DeriveAnyTokenRelaySessionID(101, ""))
+	require.Empty(t, DeriveAnyTokenRelaySessionID(101, "bad\nline"))
+}
+
+func TestApplyAnyTokenRelaySessionHeader_TrustedRelayOnly(t *testing.T) {
+	c := newSessionHeaderContext(t, map[string]string{"X-Session-Id": "client-sess-42"})
+	c.Set("api_key", &APIKey{ID: 77})
+
+	trustedRelay := &Account{
+		ID:       9,
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "sk-relay",
+			"base_url": "https://us-worker01.internal/v1",
+		},
+		Extra: map[string]any{
+			"anytoken_relay_node_code": "us-worker01",
+		},
+	}
+	relayReq := httptest.NewRequest(http.MethodPost, "https://us-worker01.internal/v1/messages", nil)
+	applyAnyTokenRelaySessionHeader(c, trustedRelay, relayReq)
+	expectedRelaySID := DeriveAnyTokenRelaySessionID(77, "client-sess-42")
+	require.Equal(t, expectedRelaySID, relayReq.Header.Get(ClientSessionIDHeader))
+
+	// Direct Anthropic upstream or non-relay API-key account must NEVER receive X-Session-Id.
+	directAnthropic := &Account{
+		ID:       10,
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "sk-ant-real",
+			"base_url": "https://api.anthropic.com",
+		},
+		Extra: map[string]any{
+			"anytoken_relay_node_code": "us-worker01",
+		},
+	}
+	directReq := httptest.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
+	directReq.Header.Set("x-session-id", "leaked-header")
+	applyAnyTokenRelaySessionHeader(c, directAnthropic, directReq)
+	require.Empty(t, directReq.Header.Get(ClientSessionIDHeader))
+
+	nonRelayCustom := &Account{
+		ID:       11,
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "sk-third-party",
+			"base_url": "https://third-party.example.com",
+		},
+	}
+	thirdPartyReq := httptest.NewRequest(http.MethodPost, "https://third-party.example.com/v1/messages", nil)
+	thirdPartyReq.Header.Set("X-Session-Id", "leaked-header")
+	applyAnyTokenRelaySessionHeader(c, nonRelayCustom, thirdPartyReq)
+	require.Empty(t, thirdPartyReq.Header.Get(ClientSessionIDHeader))
+}

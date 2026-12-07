@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,20 +15,250 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
 )
 
 const (
-	anyTokenBridgeURLEnv   = "ANYTOKEN_BRIDGE_URL"
-	anyTokenBridgeTokenEnv = "ANYTOKEN_BRIDGE_TOKEN"
-	anyTokenBridgeHeader   = "X-AnyToken-Bridge-Token"
-	anyTokenQueueSize      = 4096
-	anyTokenWorkerCount    = 4
+	anyTokenBridgeURLEnv          = "ANYTOKEN_BRIDGE_URL"
+	anyTokenBridgeTokenEnv        = "ANYTOKEN_BRIDGE_TOKEN"
+	anyTokenBridgeHeader          = "X-AnyToken-Bridge-Token"
+	AnyTokenRelaySourceMetaHeader = "X-AnyToken-Source-Meta"
+	anyTokenRelaySourceGinKey     = "anytoken_relay_source_meta"
+	anyTokenQueueSize             = 4096
+	anyTokenWorkerCount           = 4
+	maxAnyTokenUpstreamID         = 128
+	maxAnyTokenRelaySourceHeader  = 4096
 )
+
+type anyTokenTraceUpstreamReqIDContextKey struct{}
+type anyTokenTraceRelaySourceContextKey struct{}
+
+// AnyTokenRelaySourceMeta carries the actual underlying upstream pool account attribution
+// returned by a verified internal worker hop (e.g. US Worker -> SG Primary Gateway) so
+// control-plane traces identify the exact underlying Claude account while never exposing
+// internal headers to external clients.
+type AnyTokenRelaySourceMeta struct {
+	AccountID        *int64 `json:"account_id,omitempty"`
+	AccountCode      string `json:"account_code,omitempty"`
+	AccountEmail     string `json:"account_email,omitempty"`
+	AccountPlan      string `json:"account_plan,omitempty"`
+	EgressIP         string `json:"egress_ip,omitempty"`
+	Region           string `json:"region,omitempty"`
+	PoolTier         string `json:"pool_tier,omitempty"`
+	Sub2ApiAccountID int64  `json:"sub2api_account_id,omitempty"`
+}
+
+func buildAnyTokenRelaySourceMeta(account *Account) *AnyTokenRelaySourceMeta {
+	if account == nil {
+		return nil
+	}
+	meta := &AnyTokenRelaySourceMeta{
+		AccountCode:      strings.TrimSpace(account.Name),
+		AccountEmail:     strings.TrimSpace(account.Name),
+		PoolTier:         account.GetPoolTier(),
+		Sub2ApiAccountID: account.ID,
+	}
+	if account.Proxy != nil {
+		meta.EgressIP = strings.TrimSpace(account.Proxy.Host)
+	}
+	if account.Extra != nil {
+		if id, ok := anyTokenExtraInt64(account.Extra, "anytoken_account_id"); ok {
+			meta.AccountID = &id
+		}
+		if v := anyTokenExtraStr(account.Extra, "anytoken_account_code"); v != "" {
+			meta.AccountCode = v
+		}
+		if v := anyTokenExtraStr(account.Extra, "anytoken_email"); v != "" {
+			meta.AccountEmail = v
+		}
+		if v := anyTokenExtraStr(account.Extra, "anytoken_plan"); v != "" {
+			meta.AccountPlan = v
+		}
+		if v := anyTokenExtraStr(account.Extra, "anytoken_egress_ip"); v != "" {
+			meta.EgressIP = v
+		}
+		if v := anyTokenExtraStr(account.Extra, "anytoken_region"); v != "" {
+			meta.Region = v
+		}
+	}
+	if meta.AccountID == nil && meta.AccountCode == "" {
+		return nil
+	}
+	return meta
+}
+
+// StripAnyTokenRelaySourceHeaders removes internal hop-to-hop source attribution headers.
+func StripAnyTokenRelaySourceHeaders(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	deleteHeaderAllForms(headers, AnyTokenRelaySourceMetaHeader)
+}
+
+// WriteAnyTokenRelaySourceHeaders emits internal source-account attribution headers ONLY
+// on responses to HMAC-verified internal AnyToken relay requests (e.g. SG -> US Worker).
+// For all non-relay requests it strips the header so nothing leaks to external callers.
+func WriteAnyTokenRelaySourceHeaders(ctx context.Context, c *gin.Context, account *Account) {
+	if c == nil || c.Writer == nil {
+		return
+	}
+	StripAnyTokenRelaySourceHeaders(c.Writer.Header())
+	if _, verifiedRelay := TrustedClaudeInjectionModeFromContext(ctx); !verifiedRelay || account == nil {
+		return
+	}
+	meta := buildAnyTokenRelaySourceMeta(account)
+	if meta == nil {
+		return
+	}
+	encodedJSON, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(encodedJSON)
+	if len(encoded) == 0 || len(encoded) > maxAnyTokenRelaySourceHeader {
+		return
+	}
+	c.Writer.Header().Set(AnyTokenRelaySourceMetaHeader, encoded)
+}
+
+// ExtractAnyTokenRelaySourceFromHeaders parses internal source-account attribution headers
+// ONLY when the upstream account is a trusted internal AnyToken relay account.
+func ExtractAnyTokenRelaySourceFromHeaders(account *Account, headers http.Header) *AnyTokenRelaySourceMeta {
+	if account == nil || account.Type != AccountTypeAPIKey || strings.TrimSpace(account.GetExtraString("anytoken_relay_node_code")) == "" {
+		return nil
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(headers.Get(AnyTokenRelaySourceMetaHeader))
+	if raw == "" || len(raw) > maxAnyTokenRelaySourceHeader {
+		return nil
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return nil
+	}
+	var meta AnyTokenRelaySourceMeta
+	if err := json.Unmarshal(decoded, &meta); err != nil {
+		return nil
+	}
+	meta.AccountCode = strings.TrimSpace(meta.AccountCode)
+	meta.AccountEmail = strings.TrimSpace(meta.AccountEmail)
+	meta.AccountPlan = strings.TrimSpace(meta.AccountPlan)
+	meta.EgressIP = strings.TrimSpace(meta.EgressIP)
+	meta.Region = strings.TrimSpace(meta.Region)
+	meta.PoolTier = strings.TrimSpace(meta.PoolTier)
+	if meta.AccountID == nil && meta.AccountCode == "" {
+		return nil
+	}
+	return &meta
+}
+
+// WithAnyTokenTraceRelaySource attaches parsed downstream worker account metadata onto ctx.
+func WithAnyTokenTraceRelaySource(ctx context.Context, account *Account, headers http.Header) context.Context {
+	meta := ExtractAnyTokenRelaySourceFromHeaders(account, headers)
+	if meta == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, anyTokenTraceRelaySourceContextKey{}, meta)
+}
+
+// AnyTokenTraceRelaySourceFromContext extracts downstream worker account metadata from ctx.
+func AnyTokenTraceRelaySourceFromContext(ctx context.Context) *AnyTokenRelaySourceMeta {
+	if ctx == nil {
+		return nil
+	}
+	meta, _ := ctx.Value(anyTokenTraceRelaySourceContextKey{}).(*AnyTokenRelaySourceMeta)
+	return meta
+}
+
+// RecordAnyTokenRelaySourceOnGinContext stores verified downstream worker account attribution
+// on gin.Context during error handling before response headers are filtered.
+func RecordAnyTokenRelaySourceOnGinContext(c *gin.Context, account *Account, headers http.Header) {
+	if c == nil {
+		return
+	}
+	if meta := ExtractAnyTokenRelaySourceFromHeaders(account, headers); meta != nil {
+		c.Set(anyTokenRelaySourceGinKey, meta)
+	}
+}
+
+// AnyTokenRelaySourceFromGinContext reads stored downstream worker account attribution from gin.Context.
+func AnyTokenRelaySourceFromGinContext(c *gin.Context) *AnyTokenRelaySourceMeta {
+	if c == nil {
+		return nil
+	}
+	v, ok := c.Get(anyTokenRelaySourceGinKey)
+	if !ok {
+		return nil
+	}
+	meta, _ := v.(*AnyTokenRelaySourceMeta)
+	return meta
+}
+
+func applyRelaySourceToTracePayload(payload *AnyTokenTracePayload, src *AnyTokenRelaySourceMeta) {
+	if payload == nil || src == nil {
+		return
+	}
+	if src.AccountID != nil && *src.AccountID > 0 {
+		id := *src.AccountID
+		payload.SourceAccountID = &id
+	}
+	if src.AccountCode != "" {
+		payload.SourceAccountCode = src.AccountCode
+	}
+	if src.AccountEmail != "" {
+		payload.SourceAccountEmail = src.AccountEmail
+	}
+	if src.AccountPlan != "" {
+		payload.SourceAccountPlan = src.AccountPlan
+	}
+	if src.EgressIP != "" {
+		payload.SourceEgressIP = src.EgressIP
+	}
+	if src.Region != "" {
+		payload.SourceRegion = src.Region
+	}
+	if src.PoolTier != "" {
+		payload.PoolTier = src.PoolTier
+	}
+}
+
+// WithAnyTokenTraceUpstreamRequestID attaches the observed upstream provider request-id
+// (for example Anthropic's "req_...") onto ctx for enterprise trace correlation without
+// changing UsageLog billing dedup keys or account-configured upstream_request_id_header behavior.
+func WithAnyTokenTraceUpstreamRequestID(ctx context.Context, upstreamRequestID string) context.Context {
+	id := truncateUTF8Bytes(strings.TrimSpace(upstreamRequestID), maxAnyTokenUpstreamID)
+	if id == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, anyTokenTraceUpstreamReqIDContextKey{}, id)
+}
+
+// AnyTokenTraceUpstreamRequestIDFromContext extracts the upstream request-id attached via
+// WithAnyTokenTraceUpstreamRequestID.
+func AnyTokenTraceUpstreamRequestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(anyTokenTraceUpstreamReqIDContextKey{}).(string)
+	return strings.TrimSpace(id)
+}
 
 // AnyTokenTracePayload is the normalized end-to-end call trace pushed from Sub2API
 // to AnyToken Control Plane (POST /api/internal/traces/ingest).
 type AnyTokenTracePayload struct {
 	TraceID             string  `json:"trace_id"`
+	UpstreamRequestID   string  `json:"upstream_request_id,omitempty"`
+	SessionID           string  `json:"session_id,omitempty"`
 	Sub2ApiUsageID      int64   `json:"sub2api_usage_id"`
 	Sub2ApiUserID       int64   `json:"sub2api_user_id"`
 	Sub2ApiAPIKeyID     int64   `json:"sub2api_api_key_id"`
@@ -149,22 +380,71 @@ func EmitAnyTokenTraceWithContext(ctx context.Context, log *UsageLog) {
 // EmitAnyTokenBlockedTrace asynchronously reports a terminally blocked request
 // prevented by the dual-pool risk/compliance gate.
 func EmitAnyTokenBlockedTrace(apiKey *APIKey, account *Account, model string, clientIP string, statusCode int, failoverCount int, blockReason string) {
+	EmitAnyTokenErrorTrace(apiKey, account, model, clientIP, statusCode, "", "", failoverCount, blockReason, true)
+}
+
+// EmitAnyTokenErrorTrace asynchronously reports a terminally failed or risk-gate-blocked
+// upstream request to AnyToken Control Plane so operators and customers can correlate
+// returned upstream request-id values against gateway logs even on non-200 responses.
+func EmitAnyTokenErrorTrace(
+	apiKey *APIKey,
+	account *Account,
+	model string,
+	clientIP string,
+	statusCode int,
+	upstreamRequestID string,
+	sessionID string,
+	failoverCount int,
+	blockReason string,
+	riskGateBlocked bool,
+) {
+	EmitAnyTokenErrorTraceWithSource(apiKey, account, nil, model, clientIP, statusCode, upstreamRequestID, sessionID, failoverCount, blockReason, riskGateBlocked)
+}
+
+// EmitAnyTokenErrorTraceWithSource is like EmitAnyTokenErrorTrace and additionally overrides
+// source account attribution with downstream worker metadata when relayed through a trusted worker.
+func EmitAnyTokenErrorTraceWithSource(
+	apiKey *APIKey,
+	account *Account,
+	relaySource *AnyTokenRelaySourceMeta,
+	model string,
+	clientIP string,
+	statusCode int,
+	upstreamRequestID string,
+	sessionID string,
+	failoverCount int,
+	blockReason string,
+	riskGateBlocked bool,
+) {
 	e := getAnyTokenEmitter()
 	if e == nil {
 		return
 	}
-	traceID := fmt.Sprintf("gate-%d-%d", time.Now().UnixNano(), failoverCount)
+	upstreamRequestID = truncateUTF8Bytes(strings.TrimSpace(upstreamRequestID), maxAnyTokenUpstreamID)
+	sessionID = sanitizeSessionID(sessionID)
+
+	tracePrefix := "err"
+	statusText := formatAnyTokenErrorStatusText(statusCode)
+	poolTier := ""
+	if riskGateBlocked {
+		tracePrefix = "gate"
+		statusText = fmt.Sprintf("%d RISK_GATE_BLOCKED", statusCode)
+		poolTier = "PRO"
+	}
+	traceID := fmt.Sprintf("%s-%d-%d", tracePrefix, time.Now().UnixNano(), failoverCount)
 	payload := AnyTokenTracePayload{
-		TraceID:         traceID,
-		Model:           strings.TrimSpace(model),
-		ClientIP:        strings.TrimSpace(clientIP),
-		StatusCode:      statusCode,
-		StatusText:      fmt.Sprintf("%d RISK_GATE_BLOCKED", statusCode),
-		PoolTier:        "PRO",
-		FailoverCount:   failoverCount,
-		RiskGateBlocked: true,
-		BlockReason:     strings.TrimSpace(blockReason),
-		CalledAt:        time.Now().UTC().Format(time.RFC3339),
+		TraceID:           traceID,
+		UpstreamRequestID: upstreamRequestID,
+		SessionID:         sessionID,
+		Model:             strings.TrimSpace(model),
+		ClientIP:          strings.TrimSpace(clientIP),
+		StatusCode:        statusCode,
+		StatusText:        statusText,
+		PoolTier:          poolTier,
+		FailoverCount:     failoverCount,
+		RiskGateBlocked:   riskGateBlocked,
+		BlockReason:       strings.TrimSpace(blockReason),
+		CalledAt:          time.Now().UTC().Format(time.RFC3339),
 	}
 	if apiKey != nil {
 		payload.Sub2ApiAPIKeyID = apiKey.ID
@@ -182,6 +462,9 @@ func EmitAnyTokenBlockedTrace(apiKey *APIKey, account *Account, model string, cl
 		payload.SourceAccountEmail = strings.TrimSpace(account.Name)
 		if tier := account.GetPoolTier(); tier != "" {
 			payload.PoolTier = tier
+		}
+		if account.Proxy != nil {
+			payload.SourceEgressIP = strings.TrimSpace(account.Proxy.Host)
 		}
 		if account.Extra != nil {
 			if id, ok := anyTokenExtraInt64(account.Extra, "anytoken_account_id"); ok {
@@ -207,10 +490,11 @@ func EmitAnyTokenBlockedTrace(apiKey *APIKey, account *Account, model string, cl
 			}
 		}
 	}
+	applyRelaySourceToTracePayload(&payload, relaySource)
 	select {
 	case e.ch <- payload:
 	default:
-		slog.Warn("anytoken trace queue full, dropping risk-gate trace", "trace_id", payload.TraceID)
+		slog.Warn("anytoken trace queue full, dropping error trace", "trace_id", payload.TraceID, "risk_gate_blocked", riskGateBlocked)
 	}
 }
 
@@ -392,8 +676,16 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 		isDedicated = u.Account.IsModelDedicatedLane(model)
 	}
 
-	return AnyTokenTracePayload{
+	upstreamRequestID := resolveAnyTokenTraceUpstreamRequestID(ctx, u)
+	sessionID := ""
+	if u.SessionID != nil {
+		sessionID = sanitizeSessionID(*u.SessionID)
+	}
+
+	payload := AnyTokenTracePayload{
 		TraceID:             traceID,
+		UpstreamRequestID:   upstreamRequestID,
+		SessionID:           sessionID,
 		Sub2ApiUsageID:      u.ID,
 		Sub2ApiUserID:       u.UserID,
 		Sub2ApiAPIKeyID:     u.APIKeyID,
@@ -432,6 +724,8 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 		BlockReason:         "",
 		CalledAt:            calledAt.UTC().Format(time.RFC3339),
 	}
+	applyRelaySourceToTracePayload(&payload, AnyTokenTraceRelaySourceFromContext(ctx))
+	return payload
 }
 
 func maskAnyTokenAPIKey(raw string) string {
@@ -474,4 +768,54 @@ func anyTokenExtraInt64(extra map[string]any, key string) (int64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+func resolveAnyTokenTraceUpstreamRequestID(ctx context.Context, u *UsageLog) string {
+	if u != nil && u.UpstreamRequestID != nil {
+		if id := truncateUTF8Bytes(strings.TrimSpace(*u.UpstreamRequestID), maxAnyTokenUpstreamID); id != "" {
+			return id
+		}
+	}
+	if id := truncateUTF8Bytes(AnyTokenTraceUpstreamRequestIDFromContext(ctx), maxAnyTokenUpstreamID); id != "" {
+		return id
+	}
+	if u != nil {
+		rid := strings.TrimSpace(u.RequestID)
+		if rid != "" && !isSyntheticAnyTokenRequestID(rid) {
+			return truncateUTF8Bytes(rid, maxAnyTokenUpstreamID)
+		}
+	}
+	return ""
+}
+
+func isSyntheticAnyTokenRequestID(requestID string) bool {
+	id := strings.TrimSpace(requestID)
+	if id == "" {
+		return true
+	}
+	return strings.HasPrefix(id, "client:") ||
+		strings.HasPrefix(id, "local:") ||
+		strings.HasPrefix(id, "generated:") ||
+		isForcedUsageBillingRequestID(id)
+}
+
+func formatAnyTokenErrorStatusText(statusCode int) string {
+	if statusCode == 529 {
+		return "529 OVERLOADED"
+	}
+	if text := strings.TrimSpace(http.StatusText(statusCode)); text != "" {
+		return fmt.Sprintf("%d %s", statusCode, strings.ToUpper(strings.ReplaceAll(text, " ", "_")))
+	}
+	return fmt.Sprintf("%d UPSTREAM_ERROR", statusCode)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
 }

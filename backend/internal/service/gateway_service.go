@@ -1010,6 +1010,17 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 		return ""
 	}
 
+	// 0. 显式客户端会话头 X-Session-Id（按 API Key 隔离，避免跨企业/跨 Key 串号）
+	if parsed.SessionContext != nil && parsed.SessionContext.ExplicitSessionID != "" {
+		seed := "x-session-id:" + strconv.FormatInt(parsed.SessionContext.APIKeyID, 10) + "|" + parsed.SessionContext.ExplicitSessionID
+		hash := s.hashContent(seed)
+		slog.Info("sticky.hash_source",
+			"source", "x_session_id_header",
+			"hash", hash,
+		)
+		return hash
+	}
+
 	// 1. 最高优先级：从 metadata.user_id 提取 session_xxx
 	if parsed.MetadataUserID != "" {
 		uid := ParseMetadataUserID(parsed.MetadataUserID)

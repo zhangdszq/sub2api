@@ -41,6 +41,9 @@ func (s *GatewayService) GenerateNativeAnthropicSessionHash(parsed *ParsedReques
 		return result
 	}
 
+	if parsed.SessionContext != nil && parsed.SessionContext.ExplicitSessionID != "" {
+		return hash("x_session_id", parsed.SessionContext.ExplicitSessionID)
+	}
 	if parsed.MetadataUserID != "" {
 		if uid := ParseMetadataUserID(parsed.MetadataUserID); uid != nil && uid.SessionID != "" {
 			return hash("metadata_session", uid.SessionID)

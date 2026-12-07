@@ -76,3 +76,67 @@ func TestNativeMessagesSessionPolicyScope(t *testing.T) {
 		})
 	}
 }
+
+func TestExplicitXSessionIDConsistentAcrossEndpointsAndModes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	settings := service.NewSettingService(&claudeMicroModelsSettingsRepo{values: map[string]string{}}, nil)
+	require.NoError(t, settings.SetClaudeOAuthInjectionModeForUser(context.Background(), 22, service.ClaudeInjectionModeFull))
+	svc := service.NewGatewayService(
+		nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, settings, nil, nil, nil, nil, nil, nil,
+	)
+	h := &GatewayHandler{gatewayService: svc}
+
+	for _, userID := range []int64{11, 22} {
+		key := &service.APIKey{ID: 7, Group: &service.Group{Platform: service.PlatformAnthropic}}
+		var hashes []string
+		for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			ctx := context.WithValue(context.Background(), ctxkey.UserID, userID)
+			c.Request = httptest.NewRequest(http.MethodPost, path, nil).WithContext(ctx)
+			c.Request.Header.Set("X-Session-Id", "cust-session-20k")
+
+			echoed := service.EchoClientSessionIDHeader(c)
+			require.Equal(t, "cust-session-20k", echoed)
+			require.Equal(t, "cust-session-20k", rec.Header().Get("X-Session-Id"))
+
+			parsed, err := service.ParseGatewayRequest(
+				service.NewRequestBodyRef([]byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"turn"}]}`)),
+				service.PlatformAnthropic,
+			)
+			require.NoError(t, err)
+			parsed.SessionContext = &service.SessionContext{
+				APIKeyID:          key.ID,
+				ExplicitSessionID: echoed,
+			}
+			hashes = append(hashes, h.generateMessagesSessionHash(c, key, parsed))
+		}
+		require.NotEmpty(t, hashes[0])
+		require.Equal(t, hashes[0], hashes[1], "messages and count_tokens must share sticky session hash for X-Session-Id (userID=%d)", userID)
+	}
+}
+
+func TestHandleFailoverExhausted_WritesAnthropicRequestIDOnNonPreservedError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &service.GatewayService{}
+	h := &GatewayHandler{gatewayService: svc}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	failoverErr := &service.UpstreamFailoverError{
+		StatusCode:   529,
+		ResponseBody: []byte(`{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`),
+		ResponseHeaders: http.Header{
+			"Request-Id": {"req_011CFAILOVER529"},
+		},
+	}
+	h.handleFailoverExhausted(c, failoverErr, service.PlatformAnthropic, false)
+
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.Equal(t, "req_011CFAILOVER529", rec.Header().Get("Request-Id"))
+	require.Equal(t, "req_011CFAILOVER529", rec.Header().Get("X-Upstream-Request-Id"))
+}

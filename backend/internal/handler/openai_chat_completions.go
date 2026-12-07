@@ -37,6 +37,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
 		return
 	}
+	service.EchoClientSessionIDHeader(c)
 	reqLog := requestLogger(
 		c,
 		"handler.openai_gateway.chat_completions",

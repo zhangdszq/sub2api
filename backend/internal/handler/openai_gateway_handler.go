@@ -411,6 +411,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
 		return
 	}
+	service.EchoClientSessionIDHeader(c)
 	reqLog := requestLogger(
 		c,
 		"handler.openai_gateway.responses",
@@ -1199,6 +1200,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		h.anthropicErrorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
 		return
 	}
+	service.EchoClientSessionIDHeader(c)
 	reqLog := requestLogger(
 		c,
 		"handler.openai_gateway.messages",

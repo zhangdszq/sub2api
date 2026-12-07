@@ -509,6 +509,10 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		)
 	}
 
+	if traceUpstreamID := firstNonEmpty(strings.TrimSpace(result.RequestID), extractUpstreamRequestID(result.UpstreamHeaders)); traceUpstreamID != "" {
+		ctx = WithAnyTokenTraceUpstreamRequestID(ctx, traceUpstreamID)
+	}
+
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
