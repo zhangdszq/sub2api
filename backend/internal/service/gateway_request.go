@@ -105,17 +105,17 @@ var gatewayRequestBodySeed = maphash.MakeSeed()
 // owns scalar strings and stores only offsets for large fields, so sharing it
 // between attempts cannot retain an old request body or mutable request state.
 type gatewayRequestBodyState struct {
-	model, metadataUserID, outputEffort, speed string
-	stream, hasSystem, thinkingEnabled         bool
-	maxTokens                                  int
-	protocol                                   string
-	systemRange, messagesRange, inputRange     jsonRange
-	fingerprint                                uint64
+	model, metadataUserID, promptCacheKey, outputEffort, speed string
+	stream, hasSystem, thinkingEnabled                         bool
+	maxTokens                                                  int
+	protocol                                                   string
+	systemRange, messagesRange, inputRange                     jsonRange
+	fingerprint                                                uint64
 }
 
 func (p *ParsedRequest) saveBodyState() {
 	p.Body.parsed = &gatewayRequestBodyState{
-		model: p.Model, metadataUserID: p.MetadataUserID, outputEffort: p.OutputEffort, speed: p.Speed,
+		model: p.Model, metadataUserID: p.MetadataUserID, promptCacheKey: p.PromptCacheKey, outputEffort: p.OutputEffort, speed: p.Speed,
 		stream: p.Stream, hasSystem: p.HasSystem, thinkingEnabled: p.ThinkingEnabled, maxTokens: p.MaxTokens,
 		protocol: p.protocol, systemRange: p.systemRange, messagesRange: p.messagesRange, inputRange: p.inputRange,
 		fingerprint: maphash.Bytes(gatewayRequestBodySeed, p.Body.Bytes()),
@@ -123,7 +123,7 @@ func (p *ParsedRequest) saveBodyState() {
 }
 
 func (p *ParsedRequest) restoreBodyState(state *gatewayRequestBodyState) {
-	p.Model, p.MetadataUserID, p.OutputEffort, p.Speed = state.model, state.metadataUserID, state.outputEffort, state.speed
+	p.Model, p.MetadataUserID, p.PromptCacheKey, p.OutputEffort, p.Speed = state.model, state.metadataUserID, state.promptCacheKey, state.outputEffort, state.speed
 	p.Stream, p.HasSystem, p.ThinkingEnabled, p.MaxTokens = state.stream, state.hasSystem, state.thinkingEnabled, state.maxTokens
 	p.protocol = state.protocol
 	p.systemRange, p.messagesRange, p.inputRange = state.systemRange, state.messagesRange, state.inputRange
@@ -171,6 +171,7 @@ func clearGatewayRequestDerivedState(parsed *ParsedRequest) {
 	parsed.Model = ""
 	parsed.Stream = false
 	parsed.MetadataUserID = ""
+	parsed.PromptCacheKey = ""
 	parsed.HasSystem = false
 	parsed.ThinkingEnabled = false
 	parsed.OutputEffort = ""
@@ -203,6 +204,8 @@ type gatewayRequestRootFields struct {
 	stream         gjson.Result
 	maxTokens      gjson.Result
 	metadataUID    gjson.Result
+	promptCacheKey gjson.Result
+	instructions   gjson.Result
 	thinkingType   gjson.Result
 	outputEffort   gjson.Result
 	speed          gjson.Result
@@ -238,6 +241,14 @@ func scanGatewayRequestRoot(body []byte) gatewayRequestRootFields {
 		case "metadata":
 			if !f.metadataUID.Exists() {
 				f.metadataUID = value.Get("user_id")
+			}
+		case "prompt_cache_key":
+			if !f.promptCacheKey.Exists() {
+				f.promptCacheKey = value
+			}
+		case "instructions":
+			if !f.instructions.Exists() {
+				f.instructions = value
 			}
 		case "thinking":
 			if !f.thinkingType.Exists() {
@@ -298,6 +309,9 @@ func setGatewayRequestRangesFromFields(parsed *ParsedRequest, protocol string, f
 			parsed.messagesRange = rangeFromResult(fields.messages)
 		}
 		if protocol == "responses" {
+			if !fields.system.Exists() && fields.instructions.Exists() && fields.instructions.Type == gjson.String {
+				parsed.systemRange = rangeFromResult(fields.instructions)
+			}
 			if fields.input.Exists() {
 				parsed.inputRange = rangeFromResult(fields.input)
 			}
@@ -367,6 +381,9 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 	}
 
 	parsed.MetadataUserID = strings.Clone(fields.metadataUID.String())
+	if protocol == "responses" && fields.promptCacheKey.Exists() && fields.promptCacheKey.Type == gjson.String {
+		parsed.PromptCacheKey = strings.Clone(strings.TrimSpace(fields.promptCacheKey.String()))
+	}
 
 	thinkingType := fields.thinkingType.String()
 	parsed.ThinkingEnabled = thinkingType == "enabled" || thinkingType == "adaptive" || thinkingType == "between_tools" ||
@@ -431,6 +448,7 @@ type ParsedRequest struct {
 	Model           string          // 请求的模型名称
 	Stream          bool            // 是否为流式请求
 	MetadataUserID  string          // metadata.user_id（用于会话亲和）
+	PromptCacheKey  string          // Responses API prompt_cache_key（用于会话亲和）
 	HasSystem       bool            // 是否包含 system 字段（包含 null 也视为显式传入）
 	ThinkingEnabled bool            // 是否开启 thinking（部分平台会影响最终模型名）
 	OutputEffort    string          // output_config.effort（Claude API 的推理强度控制）

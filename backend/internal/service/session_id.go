@@ -72,6 +72,37 @@ func apiKeyIDFromGinContext(c *gin.Context) int64 {
 	return 0
 }
 
+// responsesPromptCacheKeyRelayContextKey stores a sanitized OpenAI Responses
+// prompt_cache_key on the gin.Context so trusted internal AnyToken relay hops
+// preserve sticky routing even when the client did not send X-Session-Id.
+const responsesPromptCacheKeyRelayContextKey = "anytoken_responses_prompt_cache_key"
+
+// setResponsesPromptCacheKeyForRelay attaches a sanitized prompt_cache_key to c
+// for downstream AnyToken relay session propagation.
+func setResponsesPromptCacheKeyForRelay(c *gin.Context, raw string) {
+	if c == nil {
+		return
+	}
+	if key := sanitizeSessionID(raw); key != "" {
+		c.Set(responsesPromptCacheKeyRelayContextKey, key)
+	}
+}
+
+func responsesPromptCacheKeyForRelay(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	v, exists := c.Get(responsesPromptCacheKeyRelayContextKey)
+	if !exists || v == nil {
+		return ""
+	}
+	key, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return sanitizeSessionID(key)
+}
+
 // applyAnyTokenRelaySessionHeader propagates a tenant-scoped X-Session-Id ONLY across
 // trusted internal AnyToken relay accounts (never to public Anthropic or third-party
 // upstreams), ensuring multi-hop deployments stay sticky on both the gateway and worker.
@@ -84,6 +115,11 @@ func applyAnyTokenRelaySessionHeader(c *gin.Context, account *Account, req *http
 		return
 	}
 	sid := ClientSessionIDFromHeader(c)
+	if sid == "" {
+		if pck := responsesPromptCacheKeyForRelay(c); pck != "" {
+			sid = "prompt-cache-key:" + pck
+		}
+	}
 	if sid == "" {
 		return
 	}

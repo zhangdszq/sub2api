@@ -118,6 +118,14 @@ func (s *GatewayService) ForwardAsResponses(
 		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel)
 	}
 
+	// 6.5 Auto-inject Anthropic prompt cache breakpoints for Responses API requests.
+	// OpenAI Responses API caches prefixes automatically without explicit cache_control
+	// markers; injecting ephemeral breakpoints enables Anthropic prompt caching across
+	// repeated turns, appended turns, and changed-suffix requests.
+	promptCacheKey := strings.TrimSpace(responsesReq.PromptCacheKey)
+	setResponsesPromptCacheKeyForRelay(c, promptCacheKey)
+	anthropicBody = applyResponsesAutoCacheBreakpoints(anthropicBody, promptCacheKey != "")
+
 	// 7. Enforce cache_control block limit
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 

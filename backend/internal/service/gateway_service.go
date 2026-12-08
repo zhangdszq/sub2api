@@ -1051,6 +1051,21 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 		return hash
 	}
 
+	// 1.6 OpenAI Responses API 显式 prompt_cache_key（按 API Key 隔离）
+	if parsed.PromptCacheKey != "" {
+		var keyID int64
+		if parsed.SessionContext != nil {
+			keyID = parsed.SessionContext.APIKeyID
+		}
+		seed := "prompt-cache-key:" + strconv.FormatInt(keyID, 10) + "|" + parsed.PromptCacheKey
+		hash := s.hashContent(seed)
+		slog.Info("sticky.hash_source",
+			"source", "prompt_cache_key",
+			"hash", hash,
+		)
+		return hash
+	}
+
 	// 2. 提取带 cache_control: {type: "ephemeral"} 的内容
 	if hash := cacheAnchoredSessionHash(parsed); hash != "" {
 		slog.Info("sticky.hash_source",
@@ -1058,6 +1073,26 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 			"hash", hash,
 		)
 		return hash
+	}
+
+	// 2.5 Responses API 无显式会话标识时，若存在可缓存规模（≥1024B）的稳定前缀
+	// （instructions / developer / system 或首条多块 user 的前置共享块），按 API Key + 稳定前缀
+	// 粘性路由，避免仅尾部后缀变化（changed_suffix）时跳号导致 Anthropic prompt cache 穿透。
+	if parsed.protocol == "responses" {
+		if prefixAnchor := responsesStablePrefixAnchor(parsed); prefixAnchor != "" {
+			var keyID int64
+			if parsed.SessionContext != nil {
+				keyID = parsed.SessionContext.APIKeyID
+			}
+			seed := "responses-prefix:" + strconv.FormatInt(keyID, 10) + "|" + prefixAnchor
+			hash := s.hashContent(seed)
+			slog.Info("sticky.hash_source",
+				"source", "responses_cacheable_prefix",
+				"hash", hash,
+				"prefix_len", len(prefixAnchor),
+			)
+			return hash
+		}
 	}
 
 	// 3. 最后 fallback: 使用 session上下文 + system + 所有消息的完整摘要串
