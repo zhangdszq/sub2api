@@ -1090,6 +1090,10 @@ type GatewayConfig struct {
 	GeminiCachedContentMaxTTLSeconds int `mapstructure:"gemini_cached_content_max_ttl_seconds"`
 	// ConnectionPoolIsolation: 上游连接池隔离策略（proxy/account/account_proxy）
 	ConnectionPoolIsolation string `mapstructure:"connection_pool_isolation"`
+	// Claude55DefaultLowEffortGroupIDs: 对指定分组中未显式指定 output_config.effort 且未显式开启 thinking 的
+	// claude-sonnet-5-5 请求，默认补充 output_config.effort="low"，减少隐式 adaptive thinking 带来的首字延迟。
+	// 支持 YAML 数组或环境变量逗号分隔（GATEWAY_CLAUDE55_DEFAULT_LOW_EFFORT_GROUP_IDS=6,7,10）。
+	Claude55DefaultLowEffortGroupIDs []int64 `mapstructure:"claude55_default_low_effort_group_ids"`
 	// ForceCodexCLI: 强制将 OpenAI `/v1/responses` 请求按 Codex CLI 处理。
 	// 用于网关未透传/改写 User-Agent 时的兼容兜底（默认关闭，避免影响其他客户端）。
 	ForceCodexCLI bool `mapstructure:"force_codex_cli"`
@@ -1943,6 +1947,7 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	}
 	trustedProxiesEnv, trustedProxiesEnvConfigured := os.LookupEnv("SERVER_TRUSTED_PROXIES")
 	forwardedClientIPHeadersEnv, forwardedClientIPHeadersEnvConfigured := os.LookupEnv("SECURITY_FORWARDED_CLIENT_IP_HEADERS")
+	claude55DefaultLowEffortGroupIDsEnv, claude55DefaultLowEffortGroupIDsEnvConfigured := os.LookupEnv("GATEWAY_CLAUDE55_DEFAULT_LOW_EFFORT_GROUP_IDS")
 	trustedProxiesConfigured := viper.InConfig("server.trusted_proxies") ||
 		viper.IsSet("server.trusted_proxies") || trustedProxiesEnvConfigured
 
@@ -1955,6 +1960,9 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	}
 	if forwardedClientIPHeadersEnvConfigured {
 		cfg.Security.ForwardedClientIPHeaders = normalizeStringSlice(strings.Split(forwardedClientIPHeadersEnv, ","))
+	}
+	if claude55DefaultLowEffortGroupIDsEnvConfigured {
+		cfg.Gateway.Claude55DefaultLowEffortGroupIDs = parseInt64SliceEnv(claude55DefaultLowEffortGroupIDsEnv)
 	}
 	cfg.Server.TrustedProxiesConfigured = trustedProxiesConfigured
 	// Mirror viper's own precedence: an empty environment variable is ignored by
@@ -2639,6 +2647,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.gemini_debug_response_headers", false)
 	viper.SetDefault("gateway.gemini_cached_content_max_ttl_seconds", 86400)
 	viper.SetDefault("gateway.connection_pool_isolation", ConnectionPoolIsolationAccountProxy)
+	viper.SetDefault("gateway.claude55_default_low_effort_group_ids", []int64{})
 	// HTTP 上游连接池配置（针对 5000+ 并发用户优化）
 	viper.SetDefault("gateway.max_idle_conns", 2560)          // 最大空闲连接总数（高并发场景可调大）
 	viper.SetDefault("gateway.max_idle_conns_per_host", 120)  // 每主机最大空闲连接（HTTP/2 场景默认）
@@ -4063,4 +4072,40 @@ func warnIfInsecureURL(field, raw string) {
 	if strings.EqualFold(u.Scheme, "http") {
 		slog.Warn("url uses http scheme; use https in production to avoid token leakage", "field", field)
 	}
+}
+
+func parseInt64SliceEnv(raw string) []int64 {
+	parts := strings.Split(raw, ",")
+	out := make([]int64, 0, len(parts))
+	seen := make(map[int64]struct{}, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		id, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// IsClaude55DefaultLowEffortGroup reports whether groupID is configured to default
+// claude-sonnet-5-5 requests without explicit effort/thinking to output_config.effort="low".
+func (c *Config) IsClaude55DefaultLowEffortGroup(groupID *int64) bool {
+	if c == nil || groupID == nil || *groupID <= 0 {
+		return false
+	}
+	for _, id := range c.Gateway.Claude55DefaultLowEffortGroupIDs {
+		if id == *groupID {
+			return true
+		}
+	}
+	return false
 }

@@ -93,6 +93,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	if err != nil {
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
+	if parsed != nil && s.shouldApplyClaude55DefaultLowEffort(parsed.GroupID) {
+		anthropicBody, _ = applyClaude55DefaultLowEffort(anthropicBody, mappedModel)
+	}
 	if !account.IsOAuth() {
 		// OAuth accounts get their id from the mimicry below.
 		anthropicBody = withChatCompletionsMetadataUserID(body, anthropicBody)
