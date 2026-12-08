@@ -1171,12 +1171,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					submitForwardUsage(result)
 					// 上游已接受并计量本次会话（流中断），会话槽保持既有语义
 					upstreamServedSession = true
-				} else if upstreamReqID := service.ExtractResponseUpstreamRequestID(c); upstreamReqID != "" {
-					errStatus := c.Writer.Status()
-					if errStatus < http.StatusBadRequest {
-						errStatus = http.StatusBadGateway
-					}
-					service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, service.AnyTokenRelaySourceFromGinContext(c), reqModel, c.ClientIP(), errStatus, upstreamReqID, service.ExtractClientSessionID(c), fs.SwitchCount, "", false)
+				} else {
+					service.EmitAnyTokenForwardError(c, currentAPIKey, account, reqModel, fs.SwitchCount, err)
 				}
 				return
 			}

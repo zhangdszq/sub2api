@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,7 +18,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 const (
@@ -296,6 +299,8 @@ type AnyTokenTracePayload struct {
 	RiskGateBlocked     bool    `json:"risk_gate_blocked,omitempty"`
 	BlockReason         string  `json:"block_reason,omitempty"`
 	CalledAt            string  `json:"called_at"`
+
+	GatewayValidationRejected bool `json:"gateway_validation_rejected,omitempty"`
 }
 
 type anyTokenTraceEmitter struct {
@@ -377,6 +382,52 @@ func EmitAnyTokenTraceWithContext(ctx context.Context, log *UsageLog) {
 	}
 }
 
+// gatewayRequestValidationError identifies a request rejected before contacting an upstream.
+type gatewayRequestValidationError struct{ error }
+
+func (e *gatewayRequestValidationError) Unwrap() error { return e.error }
+
+// EmitAnyTokenForwardError reports a terminal forwarding error with no billable result.
+func EmitAnyTokenForwardError(c *gin.Context, apiKey *APIKey, account *Account, model string, failoverCount int, err error) {
+	var local *gatewayRequestValidationError
+	if errors.As(err, &local) {
+		e := getAnyTokenEmitter()
+		if e == nil {
+			return
+		}
+		// ClientRequestID middleware assigns this ID at ingress. A replay of the
+		// same event must hit the same trace row, independently of billing IDs.
+		clientID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
+		requestID, parseErr := uuid.Parse(clientID)
+		if parseErr != nil {
+			requestID = uuid.New()
+		}
+		payload := AnyTokenTracePayload{
+			TraceID:                   "local-400-" + requestID.String(),
+			GatewayValidationRejected: true,
+			SessionID:                 sanitizeSessionID(ExtractClientSessionID(c)),
+			Model:                     model,
+			ClientIP:                  c.ClientIP(),
+			FailoverCount:             failoverCount,
+			StatusCode:                http.StatusBadRequest,
+			StatusText:                "400 LOCAL_VALIDATION",
+			CalledAt:                  time.Now().UTC().Format(time.RFC3339Nano),
+		}
+		payload.setErrorAPIKey(apiKey)
+		e.enqueueErrorTrace(payload)
+		return
+	}
+
+	upstreamID := ExtractResponseUpstreamRequestID(c)
+	if upstreamID != "" {
+		status := c.Writer.Status()
+		if status < http.StatusBadRequest {
+			status = http.StatusBadGateway
+		}
+		EmitAnyTokenErrorTraceWithSource(apiKey, account, AnyTokenRelaySourceFromGinContext(c), model, c.ClientIP(), status, upstreamID, ExtractClientSessionID(c), failoverCount, "", false)
+	}
+}
+
 // EmitAnyTokenBlockedTrace asynchronously reports a terminally blocked request
 // prevented by the dual-pool risk/compliance gate.
 func EmitAnyTokenBlockedTrace(apiKey *APIKey, account *Account, model string, clientIP string, statusCode int, failoverCount int, blockReason string) {
@@ -446,16 +497,7 @@ func EmitAnyTokenErrorTraceWithSource(
 		BlockReason:       strings.TrimSpace(blockReason),
 		CalledAt:          time.Now().UTC().Format(time.RFC3339),
 	}
-	if apiKey != nil {
-		payload.Sub2ApiAPIKeyID = apiKey.ID
-		payload.Sub2ApiUserID = apiKey.UserID
-		payload.APIKeyName = strings.TrimSpace(apiKey.Name)
-		payload.APIKeyPrefix = maskAnyTokenAPIKey(apiKey.Key)
-		payload.Sub2ApiGroupID = apiKey.GroupID
-		if apiKey.Group != nil {
-			payload.ClusterCode = strings.TrimSpace(apiKey.Group.Name)
-		}
-	}
+	payload.setErrorAPIKey(apiKey)
 	if account != nil {
 		payload.Sub2ApiAccountID = account.ID
 		payload.SourceAccountCode = strings.TrimSpace(account.Name)
@@ -491,10 +533,28 @@ func EmitAnyTokenErrorTraceWithSource(
 		}
 	}
 	applyRelaySourceToTracePayload(&payload, relaySource)
+	e.enqueueErrorTrace(payload)
+}
+
+func (p *AnyTokenTracePayload) setErrorAPIKey(key *APIKey) {
+	if key == nil {
+		return
+	}
+	p.Sub2ApiAPIKeyID = key.ID
+	p.Sub2ApiUserID = key.UserID
+	p.APIKeyName = strings.TrimSpace(key.Name)
+	p.APIKeyPrefix = maskAnyTokenAPIKey(key.Key)
+	p.Sub2ApiGroupID = key.GroupID
+	if key.Group != nil {
+		p.ClusterCode = strings.TrimSpace(key.Group.Name)
+	}
+}
+
+func (e *anyTokenTraceEmitter) enqueueErrorTrace(payload AnyTokenTracePayload) {
 	select {
 	case e.ch <- payload:
 	default:
-		slog.Warn("anytoken trace queue full, dropping error trace", "trace_id", payload.TraceID, "risk_gate_blocked", riskGateBlocked)
+		slog.Warn("anytoken trace queue full, dropping error trace", "trace_id", payload.TraceID, "risk_gate_blocked", payload.RiskGateBlocked)
 	}
 }
 

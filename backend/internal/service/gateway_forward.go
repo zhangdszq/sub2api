@@ -134,7 +134,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err := validateAnthropicClientRequest(parsed.Body.Bytes(), headers, false); err != nil {
 			MarkResponseCommitted(c)
 			writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return nil, err
+			return nil, &gatewayRequestValidationError{err}
 		}
 	}
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
@@ -151,7 +151,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if account != nil && account.Platform == PlatformAnthropic {
 		if err := validateClaude55Request(parsed.Body.Bytes(), validationModel); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
-			return nil, err
+			return nil, &gatewayRequestValidationError{err}
 		}
 		if s.shouldApplyClaude55DefaultLowEffort(parsed.GroupID) {
 			if next, changed := applyClaude55DefaultLowEffort(parsed.Body.Bytes(), validationModel); changed {

@@ -3,12 +3,15 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -135,6 +138,61 @@ func TestBuildAnyTokenTracePayload_UpstreamRequestIDAndSessionID(t *testing.T) {
 		pSyn := buildAnyTokenTracePayloadWithContext(context.Background(), usage)
 		require.Empty(t, pSyn.UpstreamRequestID, "synthetic request id %q should not become upstream_request_id", synthetic)
 	}
+}
+
+func TestAnyTokenTerminalValidationAndUpstreamErrors(t *testing.T) {
+	e := &anyTokenTraceEmitter{ch: make(chan AnyTokenTracePayload, 4)}
+	anyTokenEmitterMu.Lock()
+	prev := anyTokenEmitterInst
+	anyTokenEmitterInst = e
+	anyTokenEmitterMu.Unlock()
+	t.Cleanup(func() {
+		anyTokenEmitterMu.Lock()
+		anyTokenEmitterInst = prev
+		anyTokenEmitterMu.Unlock()
+	})
+	key := &APIKey{ID: 7, UserID: 3, Name: "validation test"}
+	svc, acc := newProtocolFixtureService(t, nil)
+	for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5"} {
+		clientID := uuid.NewString()
+		ctx := context.WithValue(context.Background(), ctxkey.ClientRequestID, clientID)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(ctx)
+		body := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"test"}],"max_tokens":8,"thinking":{"type":"enabled","budget_tokens":4}}`)
+		req, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
+		require.NoError(t, err)
+		result, err := svc.Forward(ctx, c, acc, req)
+		require.Nil(t, result)
+		require.ErrorContains(t, err, "requires adaptive thinking")
+		require.Equal(t, http.StatusBadRequest, w.Code)
+		EmitAnyTokenForwardError(c, key, acc, model, 0, err)
+		require.Len(t, e.ch, 1)
+		trace := <-e.ch
+		require.Equal(t, "local-400-"+clientID, trace.TraceID)
+		require.True(t, trace.GatewayValidationRejected)
+		require.Equal(t, model, trace.Model)
+		require.Equal(t, key.ID, trace.Sub2ApiAPIKeyID)
+		require.Equal(t, http.StatusBadRequest, trace.StatusCode)
+		require.Empty(t, trace.UpstreamRequestID)
+		require.Zero(t, trace.Sub2ApiAccountID)
+		require.Nil(t, trace.SourceAccountID)
+		require.Zero(t, trace.TotalTokens)
+		require.Zero(t, trace.CostUSD)
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Header("request-id", "req_test_upstream_error")
+	c.Status(http.StatusBadRequest)
+	EmitAnyTokenForwardError(c, key, acc, "claude-opus-4-6", 0, errors.New("upstream rejection"))
+	require.Len(t, e.ch, 1)
+	trace := <-e.ch
+	require.False(t, trace.GatewayValidationRejected)
+	require.Equal(t, "req_test_upstream_error", trace.UpstreamRequestID)
+	require.Equal(t, http.StatusBadRequest, trace.StatusCode)
+	require.Equal(t, acc.ID, trace.Sub2ApiAccountID)
 }
 
 func TestEmitAnyTokenErrorTrace(t *testing.T) {
