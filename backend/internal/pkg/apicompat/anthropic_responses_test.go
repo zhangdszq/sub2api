@@ -1884,11 +1884,13 @@ func TestOpus55ResponsesAdaptiveThinkingAndToolChoice(t *testing.T) {
 		req := &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: effort}}
 		out, err := ResponsesToAnthropicRequest(req)
 		require.NoError(t, err)
+		if effort == "" {
+			require.Nil(t, out.Thinking)
+			require.Nil(t, out.OutputConfig)
+			continue
+		}
 		require.Equal(t, "adaptive", out.Thinking.Type)
 		require.Zero(t, out.Thinking.BudgetTokens)
-		if effort == "" {
-			effort = "medium"
-		}
 		require.Equal(t, effort, out.OutputConfig.Effort)
 	}
 	for _, choice := range []string{`"required"`, `{"type":"function","name":"lookup"}`} {
@@ -1932,15 +1934,17 @@ func TestSonnet55ResponsesThinkingAndSampling(t *testing.T) {
 		req := &ResponsesRequest{Model: "claude-sonnet-5-5", Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: effort}}
 		out, err := ResponsesToAnthropicRequest(req)
 		require.NoError(t, err, effort)
+		if effort == "" {
+			require.Nil(t, out.Thinking)
+			require.Nil(t, out.OutputConfig)
+			continue
+		}
 		require.Zero(t, out.Thinking.BudgetTokens)
 		if effort == "none" {
 			require.Equal(t, "between_tools", out.Thinking.Type)
 			require.Equal(t, "low", out.OutputConfig.Effort)
 		} else {
 			require.Equal(t, "adaptive", out.Thinking.Type)
-			if effort == "" {
-				effort = "high"
-			}
 			require.Equal(t, effort, out.OutputConfig.Effort)
 		}
 	}
@@ -1990,15 +1994,17 @@ func TestHaiku55ResponsesThinkingAndSampling(t *testing.T) {
 		req := &ResponsesRequest{Model: "claude-haiku-5-5", Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: effort}}
 		out, err := ResponsesToAnthropicRequest(req)
 		require.NoError(t, err, effort)
+		if effort == "" {
+			require.Nil(t, out.Thinking)
+			require.Nil(t, out.OutputConfig)
+			continue
+		}
 		require.Zero(t, out.Thinking.BudgetTokens)
 		if effort == "none" {
 			require.Equal(t, "disabled", out.Thinking.Type)
 			require.Equal(t, "low", out.OutputConfig.Effort)
 		} else {
 			require.Equal(t, "adaptive", out.Thinking.Type)
-			if effort == "" {
-				effort = "medium"
-			}
 			require.Equal(t, effort, out.OutputConfig.Effort)
 		}
 	}

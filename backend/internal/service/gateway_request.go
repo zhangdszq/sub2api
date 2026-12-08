@@ -381,7 +381,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 	}
 
 	parsed.MetadataUserID = strings.Clone(fields.metadataUID.String())
-	if protocol == "responses" && fields.promptCacheKey.Exists() && fields.promptCacheKey.Type == gjson.String {
+	if (protocol == "responses" || protocol == "chat_completions") && fields.promptCacheKey.Exists() && fields.promptCacheKey.Type == gjson.String {
 		parsed.PromptCacheKey = strings.Clone(strings.TrimSpace(fields.promptCacheKey.String()))
 	}
 

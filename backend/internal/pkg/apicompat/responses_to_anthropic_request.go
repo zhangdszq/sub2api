@@ -78,10 +78,6 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		if (choice.Type == "any" || choice.Type == "tool") && !isHaiku55 {
 			return nil, fmt.Errorf("%s does not support forced tool_choice; use auto or none", req.Model)
 		}
-		effort := "medium"
-		if isSonnet55 || isFableOrMythos52 {
-			effort = "high"
-		}
 		if isSonnet55 {
 			if req.Temperature != nil && *req.Temperature != 1 {
 				return nil, fmt.Errorf("claude-sonnet-5-5 does not support non-default temperature")
@@ -101,8 +97,15 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 				return nil, fmt.Errorf("%s does not allow temperature and top_p together; omit both", req.Model)
 			}
 		}
-		if req.Reasoning != nil && req.Reasoning.Effort != "" {
-			effort = req.Reasoning.Effort
+		effort := ""
+		if req.Reasoning != nil {
+			effort = strings.TrimSpace(req.Reasoning.Effort)
+		}
+		if effort == "" {
+			// Match native /v1/messages omission semantics: when the caller did not
+			// request reasoning effort, do not force adaptive high/medium effort
+			// (which adds extra hidden thinking tokens and latency).
+			return out, nil
 		}
 		if isSonnet55 && effort == "none" {
 			// OpenAI's no-reasoning request maps to Sonnet 5.5's lowest

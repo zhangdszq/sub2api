@@ -110,6 +110,12 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel)
 	}
 
+	// 6.5 Auto-inject Anthropic prompt cache breakpoints for Chat Completions requests
+	// forwarded to Anthropic, matching /v1/responses auto-caching behavior.
+	promptCacheKey := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
+	setResponsesPromptCacheKeyForRelay(c, promptCacheKey)
+	anthropicBody = applyResponsesAutoCacheBreakpoints(anthropicBody, promptCacheKey != "")
+
 	// 7. Enforce cache_control block limit
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 

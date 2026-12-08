@@ -3,12 +3,15 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -237,4 +240,124 @@ func TestApplyAnyTokenRelaySessionHeader_FallsBackToResponsesPromptCacheKey(t *t
 	require.NoError(t, err)
 	applyAnyTokenRelaySessionHeader(c, directAccount, directReq)
 	require.Empty(t, directReq.Header.Get(ClientSessionIDHeader), "must never leak prompt_cache_key header to direct Anthropic")
+}
+
+func TestGenerateSessionHash_ChatCompletionsCacheablePrefixAndPromptCacheKey(t *testing.T) {
+	t.Parallel()
+
+	svc := &GatewayService{}
+	ctx := &SessionContext{ClientIP: "101.47.155.44", UserAgent: "openai-sdk/1.0", APIKeyID: 13}
+	longSys := strings.Repeat("Shared Chat Completions system prompt prefix. ", 35)
+
+	parseCC := func(payload map[string]any, sessionCtx *SessionContext) *ParsedRequest {
+		raw, err := json.Marshal(payload)
+		require.NoError(t, err)
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef(raw), "chat_completions")
+		require.NoError(t, err)
+		parsed.SessionContext = sessionCtx
+		return parsed
+	}
+
+	hCold := svc.GenerateSessionHash(parseCC(map[string]any{
+		"model": "claude-sonnet-5-5",
+		"messages": []map[string]any{
+			{"role": "system", "content": longSys},
+			{"role": "user", "content": "Reply CACHE_A"},
+		},
+	}, ctx))
+	hChanged := svc.GenerateSessionHash(parseCC(map[string]any{
+		"model": "claude-sonnet-5-5",
+		"messages": []map[string]any{
+			{"role": "system", "content": longSys},
+			{"role": "user", "content": "Reply CACHE_B"},
+		},
+	}, ctx))
+	require.NotEmpty(t, hCold)
+	require.Equal(t, hCold, hChanged, "chat_completions changed suffix with same large system prefix must stay sticky")
+
+	// prompt_cache_key takes precedence over changing short messages and is isolated per API key.
+	hPCK1 := svc.GenerateSessionHash(parseCC(map[string]any{
+		"model":            "claude-sonnet-5-5",
+		"prompt_cache_key": "cc-pck-1",
+		"messages":         []map[string]any{{"role": "user", "content": "A"}},
+	}, ctx))
+	hPCK2 := svc.GenerateSessionHash(parseCC(map[string]any{
+		"model":            "claude-sonnet-5-5",
+		"prompt_cache_key": "cc-pck-1",
+		"messages":         []map[string]any{{"role": "user", "content": "B"}},
+	}, ctx))
+	hPCKOtherKey := svc.GenerateSessionHash(parseCC(map[string]any{
+		"model":            "claude-sonnet-5-5",
+		"prompt_cache_key": "cc-pck-1",
+		"messages":         []map[string]any{{"role": "user", "content": "A"}},
+	}, &SessionContext{ClientIP: "101.47.155.44", UserAgent: "openai-sdk/1.0", APIKeyID: 99}))
+	require.NotEmpty(t, hPCK1)
+	require.Equal(t, hPCK1, hPCK2)
+	require.NotEqual(t, hPCK1, hPCKOtherKey)
+}
+
+func TestForwardAsCompat_OmitsDefaultThinkingAndInjectsAutoCache(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+	longSys := strings.Repeat("Long shared system context for auto caching. ", 40)
+
+	for _, isChat := range []bool{false, true} {
+		name := "responses"
+		if isChat {
+			name = "chat_completions"
+		}
+		t.Run(name, func(t *testing.T) {
+			var payload map[string]any
+			if isChat {
+				payload = map[string]any{
+					"model": "claude-sonnet-5-5",
+					"messages": []map[string]any{
+						{"role": "system", "content": longSys},
+						{"role": "user", "content": "Reply PROBE_OK"},
+					},
+				}
+			} else {
+				payload = map[string]any{
+					"model":        "claude-sonnet-5-5",
+					"instructions": longSys,
+					"input":        []map[string]any{{"role": "user", "content": "Reply PROBE_OK"}},
+				}
+			}
+			body, err := json.Marshal(payload)
+			require.NoError(t, err)
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+name, strings.NewReader(string(body)))
+			upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(namespaceToolAnthropicStream())),
+			}}
+			svc := &GatewayService{
+				cfg:                 &config.Config{},
+				httpUpstream:        upstream,
+				tlsFPProfileService: &TLSFingerprintProfileService{},
+			}
+			account := &Account{
+				ID:       1,
+				Platform: PlatformAnthropic,
+				Type:     AccountTypeAPIKey,
+				Credentials: map[string]any{
+					"api_key": "fixture-key",
+				},
+			}
+			if isChat {
+				_, err = svc.ForwardAsChatCompletions(context.Background(), c, account, body, nil)
+			} else {
+				_, err = svc.ForwardAsResponses(context.Background(), c, account, body, nil)
+			}
+			require.NoError(t, err)
+			require.NotNil(t, upstream.lastBody)
+			require.False(t, gjson.GetBytes(upstream.lastBody, "thinking").Exists(), "must not force thinking when reasoning effort is omitted")
+			require.False(t, gjson.GetBytes(upstream.lastBody, "output_config").Exists(), "must not force output_config.effort when reasoning effort is omitted")
+			require.Equal(t, "ephemeral", gjson.GetBytes(upstream.lastBody, "system.0.cache_control.type").String())
+			require.Equal(t, "ephemeral", gjson.GetBytes(upstream.lastBody, "messages.0.content.0.cache_control.type").String())
+		})
+	}
 }

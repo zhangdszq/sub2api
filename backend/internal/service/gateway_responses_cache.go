@@ -26,6 +26,73 @@ const (
 	responsesEphemeralCacheControlJSON = `{"type":"ephemeral"}`
 )
 
+// compatStablePrefixAnchor returns a stable cacheable prefix for OpenAI
+// Responses and Chat Completions requests so repeated turns and changed-suffix
+// requests stay on the same upstream Anthropic account when no explicit session
+// or prompt_cache_key is supplied. Returns "" for short prompts so existing
+// behavior is kept.
+func compatStablePrefixAnchor(parsed *ParsedRequest) string {
+	if parsed == nil {
+		return ""
+	}
+	switch parsed.protocol {
+	case "responses":
+		return responsesStablePrefixAnchor(parsed)
+	case "chat_completions":
+		return chatCompletionsStablePrefixAnchor(parsed)
+	default:
+		return ""
+	}
+}
+
+func chatCompletionsStablePrefixAnchor(parsed *ParsedRequest) string {
+	if parsed == nil || parsed.protocol != "chat_completions" {
+		return ""
+	}
+	messages := parseRawJSONView(parsed.MessagesRaw())
+	if !messages.IsArray() {
+		return ""
+	}
+	var prefix strings.Builder
+	var firstUserContent gjson.Result
+	messages.ForEach(func(_, msg gjson.Result) bool {
+		switch msg.Get("role").String() {
+		case "system", "developer":
+			appendResponsesContentText(&prefix, msg.Get("content"))
+		case "user":
+			firstUserContent = msg.Get("content")
+			return false
+		}
+		return true
+	})
+	if prefix.Len() >= responsesCacheablePrefixMinBytes {
+		return "sys:" + prefix.String()
+	}
+	if firstUserContent.IsArray() {
+		parts := firstUserContent.Array()
+		if len(parts) >= 2 {
+			var lead strings.Builder
+			if prefix.Len() > 0 {
+				_, _ = lead.WriteString(prefix.String())
+				_, _ = lead.WriteString("\n")
+			}
+			for i := 0; i < len(parts)-1; i++ {
+				part := parts[i]
+				switch part.Get("type").String() {
+				case "input_text", "text":
+					if text := part.Get("text").String(); text != "" {
+						_, _ = lead.WriteString(text)
+					}
+				}
+			}
+			if lead.Len() >= responsesCacheablePrefixMinBytes {
+				return "lead:" + lead.String()
+			}
+		}
+	}
+	return ""
+}
+
 // responsesStablePrefixAnchor returns a stable cacheable prefix for OpenAI
 // Responses requests so repeated turns and changed-suffix requests stay on the
 // same upstream Anthropic account when no explicit session or prompt_cache_key

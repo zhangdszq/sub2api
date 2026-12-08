@@ -1075,19 +1075,19 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 		return hash
 	}
 
-	// 2.5 Responses API 无显式会话标识时，若存在可缓存规模（≥1024B）的稳定前缀
+	// 2.5 Responses / Chat Completions 无显式会话标识时，若存在可缓存规模（≥1024B）的稳定前缀
 	// （instructions / developer / system 或首条多块 user 的前置共享块），按 API Key + 稳定前缀
 	// 粘性路由，避免仅尾部后缀变化（changed_suffix）时跳号导致 Anthropic prompt cache 穿透。
-	if parsed.protocol == "responses" {
-		if prefixAnchor := responsesStablePrefixAnchor(parsed); prefixAnchor != "" {
+	if parsed.protocol == "responses" || parsed.protocol == "chat_completions" {
+		if prefixAnchor := compatStablePrefixAnchor(parsed); prefixAnchor != "" {
 			var keyID int64
 			if parsed.SessionContext != nil {
 				keyID = parsed.SessionContext.APIKeyID
 			}
-			seed := "responses-prefix:" + strconv.FormatInt(keyID, 10) + "|" + prefixAnchor
+			seed := parsed.protocol + "-prefix:" + strconv.FormatInt(keyID, 10) + "|" + prefixAnchor
 			hash := s.hashContent(seed)
 			slog.Info("sticky.hash_source",
-				"source", "responses_cacheable_prefix",
+				"source", parsed.protocol+"_cacheable_prefix",
 				"hash", hash,
 				"prefix_len", len(prefixAnchor),
 			)
