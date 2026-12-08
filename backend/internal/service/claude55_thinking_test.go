@@ -38,8 +38,21 @@ func TestApplyClaude55DefaultLowEffort(t *testing.T) {
 		require.False(t, gjson.GetBytes(out, "output_config.effort").Exists())
 	})
 
-	t.Run("skips non-sonnet-5-5 models", func(t *testing.T) {
-		for _, model := range []string{"claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-4-6"} {
+	t.Run("injects low effort across all Claude 5 / 5.5 / Fable 5 models when omitted", func(t *testing.T) {
+		for _, model := range []string{
+			"claude-fable-5", "claude-fable-5-1", "claude-fable-5-2",
+			"claude-haiku-5-5", "claude-opus-5", "claude-opus-5-5",
+			"claude-sonnet-5", "claude-sonnet-5-5",
+		} {
+			body := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]}`)
+			out, changed := applyClaude55DefaultLowEffort(body, model)
+			require.True(t, changed, model)
+			require.Equal(t, "low", gjson.GetBytes(out, "output_config.effort").String(), model)
+		}
+	})
+
+	t.Run("skips Claude 4.x and non-Claude models", func(t *testing.T) {
+		for _, model := range []string{"claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5", "gpt-5.4"} {
 			body := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]}`)
 			out, changed := applyClaude55DefaultLowEffort(body, model)
 			require.False(t, changed, model)

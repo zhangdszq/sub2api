@@ -37,11 +37,11 @@ func (s *GatewayService) shouldApplyClaude55DefaultLowEffort(groupID *int64) boo
 	return s.cfg.IsClaude55DefaultLowEffortGroup(groupID)
 }
 
-// applyClaude55DefaultLowEffort sets output_config.effort="low" for claude-sonnet-5-5
-// requests that omitted both output_config.effort and thinking.type, avoiding implicit
+// applyClaude55DefaultLowEffort sets output_config.effort="low" for Claude 5 / 5.5 / Fable 5
+// family requests that omitted both output_config.effort and thinking.type, avoiding implicit
 // adaptive thinking latency spikes while preserving explicit caller controls.
 func applyClaude55DefaultLowEffort(body []byte, model string) ([]byte, bool) {
-	if !claude.IsSonnet55(model) {
+	if !claude.SupportsClaude5LowEffort(model) {
 		return body, false
 	}
 	if strings.TrimSpace(gjson.GetBytes(body, "output_config.effort").String()) != "" {

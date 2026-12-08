@@ -67,6 +67,29 @@ func IsMythos52(model string) bool {
 	return normalizeEffortModelID(model) == "claude-mythos-5-2"
 }
 
+// SupportsClaude5LowEffort reports whether model is a Claude 5 / 5.5 / Fable 5 / Mythos 5
+// family model that accepts output_config.effort="low".
+func SupportsClaude5LowEffort(model string) bool {
+	id := normalizeEffortModelID(model)
+	for _, prefix := range []string{
+		"claude-sonnet-5",
+		"claude-opus-5",
+		"claude-haiku-5",
+		"claude-fable-5",
+		"claude-mythos-5",
+	} {
+		if id == prefix || strings.HasPrefix(id, prefix+"-") {
+			for _, lvl := range EffortLevelsForModel(id) {
+				if lvl == "low" {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
 func normalizeEffortModelID(model string) string {
 	id := strings.ToLower(strings.TrimSpace(model))
 	id = strings.TrimPrefix(id, "models/")
