@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/setup"
 	"github.com/Wei-Shaw/sub2api/internal/web"
 
@@ -152,6 +153,15 @@ func runMainServer() {
 	if err != nil {
 		log.Fatalf("Failed to initialize application: %v", err)
 	}
+	// Initialize RocketMQ trace emitter single-threaded before serving traffic, and register
+	// its shutdown defer BEFORE app.Cleanup() so LIFO order drains usageRecordWorkerPool first
+	// and only then flushes remaining queued traces and closes the RocketMQ producer.
+	service.InitAnyTokenTraceEmitter()
+	defer func() {
+		traceCtx, traceCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer traceCancel()
+		service.ShutdownAnyTokenTraceEmitter(traceCtx)
+	}()
 	defer app.Cleanup()
 	if app.PluginManager != nil {
 		if err := app.PluginManager.Start(context.Background()); err != nil {

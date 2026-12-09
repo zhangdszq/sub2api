@@ -29,8 +29,8 @@ const (
 	anyTokenBridgeHeader          = "X-AnyToken-Bridge-Token"
 	AnyTokenRelaySourceMetaHeader = "X-AnyToken-Source-Meta"
 	anyTokenRelaySourceGinKey     = "anytoken_relay_source_meta"
-	anyTokenQueueSize             = 4096
-	anyTokenWorkerCount           = 4
+	anyTokenQueueSize             = 16384
+	anyTokenWorkerCount           = 8
 	maxAnyTokenUpstreamID         = 128
 	maxAnyTokenRelaySourceHeader  = 4096
 )
@@ -304,20 +304,37 @@ type AnyTokenTracePayload struct {
 }
 
 type anyTokenTraceEmitter struct {
-	endpoint string
-	token    string
-	client   *http.Client
-	ch       chan AnyTokenTracePayload
+	endpoint    string
+	token       string
+	client      *http.Client
+	rmqSink     anyTokenTraceSink
+	ch          chan AnyTokenTracePayload
+	stopCh      chan struct{}
+	drainCtx    context.Context
+	drainCancel context.CancelFunc
+	stopOnce    sync.Once
+	wg          sync.WaitGroup
 }
 
 var (
-	anyTokenEmitterOnce sync.Once
-	anyTokenEmitterInst *anyTokenTraceEmitter
-	anyTokenEmitterMu   sync.RWMutex
+	anyTokenEmitterOnce     sync.Once
+	anyTokenEmitterInst     *anyTokenTraceEmitter
+	anyTokenEmitterShutdown bool
+	anyTokenEmitterMu       sync.RWMutex
 )
+
+// InitAnyTokenTraceEmitter eagerly initializes the trace emitter (and RocketMQ SDK globals)
+// during single-threaded server startup before HTTP or background workers begin emitting traces.
+func InitAnyTokenTraceEmitter() {
+	_ = getAnyTokenEmitter()
+}
 
 func getAnyTokenEmitter() *anyTokenTraceEmitter {
 	anyTokenEmitterMu.RLock()
+	if anyTokenEmitterShutdown {
+		anyTokenEmitterMu.RUnlock()
+		return nil
+	}
 	inst := anyTokenEmitterInst
 	anyTokenEmitterMu.RUnlock()
 	if inst != nil {
@@ -325,34 +342,80 @@ func getAnyTokenEmitter() *anyTokenTraceEmitter {
 	}
 
 	anyTokenEmitterOnce.Do(func() {
+		rmqCfg := loadRocketMQTraceConfigFromEnv()
 		baseURL := strings.TrimRight(strings.TrimSpace(os.Getenv(anyTokenBridgeURLEnv)), "/")
-		if baseURL == "" {
+		if rmqCfg == nil && baseURL == "" {
 			return
 		}
+		var rmqSink anyTokenTraceSink
+		if rmqCfg != nil {
+			rmqSink = newRocketMQTraceSink(*rmqCfg)
+		}
+		httpEndpoint := ""
+		if baseURL != "" {
+			httpEndpoint = baseURL + "/api/internal/traces/ingest"
+		}
 		token := strings.TrimSpace(os.Getenv(anyTokenBridgeTokenEnv))
-		e := newAnyTokenTraceEmitter(baseURL+"/api/internal/traces/ingest", token, nil)
+		e := newAnyTokenTraceEmitterWithSink(httpEndpoint, token, nil, rmqSink)
 		anyTokenEmitterMu.Lock()
+		if anyTokenEmitterShutdown {
+			anyTokenEmitterMu.Unlock()
+			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			e.shutdown(stopCtx)
+			return
+		}
 		anyTokenEmitterInst = e
 		anyTokenEmitterMu.Unlock()
-		slog.Info("anytoken trace emitter enabled", "endpoint", e.endpoint, "workers", anyTokenWorkerCount)
+		slog.Info("anytoken trace emitter enabled",
+			"rocketmq_enabled", rmqCfg != nil,
+			"http_fallback_enabled", httpEndpoint != "",
+			"workers", anyTokenWorkerCount,
+			"queue_size", anyTokenQueueSize,
+		)
 	})
 
 	anyTokenEmitterMu.RLock()
 	defer anyTokenEmitterMu.RUnlock()
+	if anyTokenEmitterShutdown {
+		return nil
+	}
 	return anyTokenEmitterInst
 }
 
+// ShutdownAnyTokenTraceEmitter drains queued traces and gracefully closes any RocketMQ producer.
+// Also prevents lazy initialization of a new emitter after shutdown has started.
+func ShutdownAnyTokenTraceEmitter(ctx context.Context) {
+	anyTokenEmitterMu.Lock()
+	anyTokenEmitterShutdown = true
+	e := anyTokenEmitterInst
+	anyTokenEmitterMu.Unlock()
+	if e != nil {
+		e.shutdown(ctx)
+	}
+}
+
 func newAnyTokenTraceEmitter(endpoint, token string, client *http.Client) *anyTokenTraceEmitter {
+	return newAnyTokenTraceEmitterWithSink(endpoint, token, client, nil)
+}
+
+func newAnyTokenTraceEmitterWithSink(endpoint, token string, client *http.Client, rmqSink anyTokenTraceSink) *anyTokenTraceEmitter {
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Second}
 	}
+	drainCtx, drainCancel := context.WithCancel(context.Background())
 	e := &anyTokenTraceEmitter{
-		endpoint: endpoint,
-		token:    token,
-		client:   client,
-		ch:       make(chan AnyTokenTracePayload, anyTokenQueueSize),
+		endpoint:    endpoint,
+		token:       token,
+		client:      client,
+		rmqSink:     rmqSink,
+		ch:          make(chan AnyTokenTracePayload, anyTokenQueueSize),
+		stopCh:      make(chan struct{}),
+		drainCtx:    drainCtx,
+		drainCancel: drainCancel,
 	}
 	for range anyTokenWorkerCount {
+		e.wg.Add(1)
 		go e.worker()
 	}
 	return e
@@ -559,25 +622,130 @@ func (e *anyTokenTraceEmitter) enqueueErrorTrace(payload AnyTokenTracePayload) {
 }
 
 func (e *anyTokenTraceEmitter) worker() {
-	for payload := range e.ch {
-		e.deliverWithRetry(payload)
+	defer e.wg.Done()
+	ctx := e.drainCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		select {
+		case payload := <-e.ch:
+			e.deliverWithRetry(ctx, payload)
+		case <-e.stopCh:
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case payload := <-e.ch:
+					e.deliverWithRetry(ctx, payload)
+				default:
+					return
+				}
+			}
+		}
 	}
 }
 
-func (e *anyTokenTraceEmitter) deliverWithRetry(payload AnyTokenTracePayload) {
+func (e *anyTokenTraceEmitter) shutdown(ctx context.Context) {
+	e.stopOnce.Do(func() {
+		if e.stopCh != nil {
+			close(e.stopCh)
+		}
+	})
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		// Cancel in-flight worker sleeps/sends so they exit promptly before closing the sink.
+		if e.drainCancel != nil {
+			e.drainCancel()
+		}
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	if e.drainCancel != nil {
+		e.drainCancel()
+	}
+	if e.rmqSink != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := e.rmqSink.Close(closeCtx); err != nil {
+			slog.Warn("anytoken rocketmq trace sink close failed", "error", err)
+		}
+	}
+}
+
+func (e *anyTokenTraceEmitter) deliverWithRetry(ctx context.Context, payload AnyTokenTracePayload) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		slog.Warn("anytoken trace marshal failed", "trace_id", payload.TraceID, "error", err)
 		return
 	}
 
+	if e.rmqSink != nil {
+		if err := e.deliverViaRocketMQ(ctx, payload, body); err == nil {
+			return
+		} else if e.endpoint == "" {
+			slog.Warn("anytoken rocketmq trace delivery failed", "trace_id", payload.TraceID, "error", err)
+			return
+		} else {
+			slog.Warn("anytoken rocketmq trace delivery failed, falling back to http bridge", "trace_id", payload.TraceID, "error", err)
+		}
+	}
+
+	if e.endpoint == "" || ctx.Err() != nil {
+		return
+	}
+	e.deliverViaHTTP(ctx, payload, body)
+}
+
+func (e *anyTokenTraceEmitter) deliverViaRocketMQ(ctx context.Context, payload AnyTokenTracePayload, body []byte) error {
+	// Keep retry budget tight when HTTP fallback is configured so transient broker hiccups
+	// never starve HTTP delivery throughput.
+	backoffs := []time.Duration{0, 200 * time.Millisecond, 800 * time.Millisecond, 2000 * time.Millisecond}
+	if e.endpoint != "" {
+		backoffs = []time.Duration{0, 250 * time.Millisecond}
+	}
+	var lastErr error
+	for _, wait := range backoffs {
+		if wait > 0 && !anyTokenSleepWithContext(ctx, wait) {
+			return ctx.Err()
+		}
+		if err := e.rmqSink.Send(ctx, payload, body); err == nil {
+			return nil
+		} else {
+			lastErr = err
+			// Fast-fail immediately if HTTP fallback is available and producer is still cold-starting;
+			// in RocketMQ-only mode allow retries to ride out the brief startup handshake.
+			if errors.Is(err, errRocketMQStarting) {
+				if e.endpoint != "" {
+					return err
+				}
+				continue
+			}
+			if isNonRetryableRocketMQError(err) {
+				return err
+			}
+		}
+	}
+	return lastErr
+}
+
+func (e *anyTokenTraceEmitter) deliverViaHTTP(parentCtx context.Context, payload AnyTokenTracePayload, body []byte) {
 	backoffs := []time.Duration{0, 300 * time.Millisecond, 1200 * time.Millisecond}
 	var lastErr error
 	for attempt, wait := range backoffs {
-		if wait > 0 {
-			time.Sleep(wait)
+		if wait > 0 && !anyTokenSleepWithContext(parentCtx, wait) {
+			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, bytes.NewReader(body))
 		if err != nil {
 			cancel()
@@ -590,13 +758,17 @@ func (e *anyTokenTraceEmitter) deliverWithRetry(payload AnyTokenTracePayload) {
 		}
 
 		resp, err := e.client.Do(req)
-		cancel()
 		if err != nil {
+			cancel()
 			lastErr = err
+			if parentCtx.Err() != nil {
+				return
+			}
 			continue
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		cancel()
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return
@@ -607,6 +779,17 @@ func (e *anyTokenTraceEmitter) deliverWithRetry(payload AnyTokenTracePayload) {
 		}
 	}
 	slog.Warn("anytoken trace delivery failed", "trace_id", payload.TraceID, "error", lastErr)
+}
+
+func anyTokenSleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func buildAnyTokenTracePayload(u *UsageLog) AnyTokenTracePayload {
