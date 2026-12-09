@@ -163,3 +163,86 @@ func TestSelectAccountWithLoadAwareness_RestrictModelsDisabledKeepsPriorityOrder
 	require.NotNil(t, result.Account)
 	require.Equal(t, int64(1), result.Account.ID, "未开启限制时不应因定价列表过滤账号")
 }
+
+func TestLegacySchedulingHonorsUpstreamChannelPricing(t *testing.T) {
+	const model = "claude-fable-5-1"
+	for _, entry := range []string{"legacy", "load_batch_off"} {
+		for _, platformMode := range []string{"mixed", "forced_platform"} {
+			for _, tt := range []struct {
+				name          string
+				routed        []int64
+				bound         int64
+				restrict      bool
+				noAlternative bool
+				want          int64
+			}{
+				{name: "general", restrict: true, want: 2},
+				{name: "sticky", bound: 1, restrict: true, want: 2},
+				{name: "routed", routed: []int64{1}, restrict: true, want: 2},
+				{name: "routed_sticky", routed: []int64{1, 2}, bound: 1, restrict: true, want: 2},
+				{name: "routed_no_alternative", routed: []int64{1}, bound: 1, restrict: true, noAlternative: true},
+				{name: "unrestricted", routed: []int64{1}, bound: 1, want: 1},
+			} {
+				t.Run(entry+"/"+platformMode+"/"+tt.name, func(t *testing.T) {
+					var routes map[string][]int64
+					if len(tt.routed) > 0 {
+						routes = map[string][]int64{model: tt.routed}
+					}
+					f := newLoadAwareRestrictionFixture(t, tt.restrict, map[string]int64{"session": tt.bound}, routes)
+					f.svc.cfg.Gateway.Scheduling.LoadBatchEnabled = false
+					for _, a := range f.svc.accountRepo.(*mockAccountRepoForPlatform).accountsByID {
+						a.AccountGroups = []AccountGroup{{GroupID: f.groupID, AccountID: a.ID}}
+					}
+					if platformMode == "forced_platform" {
+						f.ctx = context.WithValue(f.ctx, ctxkey.ForcePlatform, PlatformAnthropic)
+					}
+					var excluded map[int64]struct{}
+					if tt.noAlternative {
+						excluded = map[int64]struct{}{2: {}}
+					}
+					var a *Account
+					var err error
+					if entry == "legacy" {
+						a, err = f.svc.SelectAccountForModelWithExclusions(f.ctx, &f.groupID, "session", model, excluded)
+					} else {
+						var selected *AccountSelectionResult
+						selected, err = f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "session", model, excluded, "", 0)
+						if selected != nil {
+							a = selected.Account
+							t.Cleanup(selected.ReleaseFunc)
+						}
+					}
+					if tt.noAlternative {
+						require.ErrorIs(t, err, ErrNoAvailableAccounts)
+						require.Nil(t, a)
+						require.Zero(t, f.concurrencyCache.acquireAccountCalls)
+						return
+					}
+					require.NoError(t, err)
+					require.NotNil(t, a)
+					require.Equal(t, tt.want, a.ID)
+					require.Equal(t, tt.want, f.cache.sessionBindings["session"])
+				})
+			}
+		}
+	}
+}
+
+func TestLegacySchedulingRechecksUpdatedUpstreamMapping(t *testing.T) {
+	const model = "claude-fable-5-1"
+	f := newLoadAwareRestrictionFixture(t, true, nil, map[string][]int64{model: {1}})
+	accounts := f.svc.accountRepo.(*mockAccountRepoForPlatform).accountsByID
+	// The cached list still presents account 1 with account 2's allowed mapping.
+	stale := *accounts[1]
+	stale.Credentials = accounts[2].Credentials
+	cache := &snapshotHydrationCache{snapshot: []*Account{&stale, accounts[2]}, accounts: accounts}
+	f.svc.schedulerSnapshot = NewSchedulerSnapshotService(cache, nil, nil, nil, nil)
+	f.svc.cfg.Gateway.Scheduling.LoadBatchEnabled = false
+
+	selected, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "", model, nil, "", 0)
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	t.Cleanup(selected.ReleaseFunc)
+	require.Equal(t, int64(2), selected.Account.ID)
+	require.Equal(t, 1, f.concurrencyCache.acquireAccountCalls)
+}

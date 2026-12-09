@@ -22,6 +22,11 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 		group, _ = s.groupRepo.GetByIDLite(ctx, *groupID)
 	}
 
+	restrictUpstream := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
+	isRestricted := func(a *Account) bool {
+		return restrictUpstream && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, a, model)
+	}
+
 	// The lightweight snapshot supplies the ordering. The full account supplies
 	// the actual risk, concurrency and session settings used for admission.
 	diagnosticExcluded := excluded
@@ -33,6 +38,10 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 		account, err := s.hydrateSelectedAccount(ctx, a)
 		if err != nil {
 			return nil, err
+		}
+		// A fresh account can have a different upstream mapping from the snapshot.
+		if account != a && isRestricted(account) {
+			return nil, nil
 		}
 		selection := &AccountSelectionResult{Account: account}
 		if admit != nil {
@@ -78,15 +87,12 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 			_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 			return nil, nil
 		}
-		// Preserve the legacy routed/single-platform and general/mixed sticky
-		// channel-policy checks as well as sticky-specific RPM/window limits.
-		checkStickyChannel := (stickyRouted && !mixed) || (!stickyRouted && mixed)
 		if !s.isGatewayAccountProfitEligible(ctx, a) || !s.isAccountInGroup(a, groupID) ||
 			!s.isAccountAllowedForPlatform(a, platform, mixed) ||
 			(model != "" && !s.isModelSupportedByAccountWithContext(ctx, a, model)) ||
 			!s.isAccountSchedulableForModelSelection(ctx, a, model) || !s.isAccountSchedulableForQuota(a) ||
 			!s.isAccountSchedulableForWindowCost(ctx, a, true) || !s.isAccountSchedulableForRPM(ctx, a, true) ||
-			(checkStickyChannel && s.isStickyAccountUpstreamRestricted(ctx, groupID, a, model)) {
+			isRestricted(a) {
 			return nil, nil
 		}
 		triedSticky = a.ID
@@ -105,7 +111,6 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 	}
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
-	restrictUpstream := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
 	opts := schedulingOrderOptions{preferOAuth: platform == PlatformGemini}
 	if mixed {
 		opts.preferOAuthPlatform = PlatformGemini
@@ -131,7 +136,7 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 			}
 			if (mixed && a.Platform == PlatformAntigravity && !a.IsMixedSchedulingEnabled()) ||
 				(model != "" && !s.isModelSupportedByAccountWithContext(ctx, a, model)) ||
-				(!routedTier && restrictUpstream && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, a, model)) ||
+				isRestricted(a) ||
 				!s.isAccountSchedulableForModelSelection(ctx, a, model) || !s.isAccountSchedulableForQuota(a) ||
 				!s.isAccountSchedulableForWindowCost(ctx, a, false) || !s.isAccountSchedulableForRPM(ctx, a, false) {
 				continue
