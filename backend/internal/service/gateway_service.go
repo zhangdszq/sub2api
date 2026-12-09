@@ -480,6 +480,7 @@ var (
 
 // ErrNoAvailableAccounts 表示没有可用的账号
 var ErrNoAvailableAccounts = errors.New("no available accounts")
+var ErrAccountWaitQueueFull = errors.New("account wait queues are full")
 
 // ErrClaudeCodeOnly 表示分组仅允许 Claude Code 客户端访问
 var ErrClaudeCodeOnly = errors.New("this group only allows Claude Code clients")
@@ -658,9 +659,19 @@ type AccountWaitPlan struct {
 	MaxConcurrency int
 	Timeout        time.Duration
 	MaxWaiting     int
+	release        func()
+}
+
+// Release returns this request's reserved queue place when waiting ends or
+// when the selection is discarded. It is safe to call after cancellation.
+func (p *AccountWaitPlan) Release() {
+	if p != nil && p.release != nil {
+		p.release()
+	}
 }
 
 type AccountSelectionResult struct {
+	sessionReservation  *sessionReservation
 	ProCapacityFallback bool // A preferred Pro candidate was unavailable during this selection.
 	Account             *Account
 	Acquired            bool

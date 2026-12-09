@@ -19,7 +19,7 @@ import (
 // - Member: sessionUUID（从 metadata.user_id 中提取）
 // - Score: Unix 时间戳（会话最后活跃时间）
 //
-// 通过 ZREMRANGEBYSCORE 自动清理过期会话，无需手动管理 TTL
+// 按时间范围统计活跃成员，每次新增最多回收一个过期成员。
 const (
 	// 会话限制键前缀
 	// 格式: session_limit:account:{accountID}
@@ -34,50 +34,67 @@ const (
 )
 
 var (
-	// registerSessionScript 注册会话活动
-	// 使用 Redis TIME 命令获取服务器时间，避免多实例时钟不同步
-	// KEYS[1] = session_limit:account:{accountID}
-	// ARGV[1] = maxSessions
-	// ARGV[2] = idleTimeout（秒）
-	// ARGV[3] = sessionUUID
-	// 返回: 1 = 允许, 0 = 拒绝
+	// Whole-second scores are established sessions (including all legacy writes).
+	// A half-second marker denotes a provisional slot with per-request owners.
+	// Production scores remain Unix timestamps for old readers and rolling upgrades.
 	registerSessionScript = redis.NewScript(`
-		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
-		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
 		redis.replicate_commands()
-		local key = KEYS[1]
-		local maxSessions = tonumber(ARGV[1])
-		local idleTimeout = tonumber(ARGV[2])
-		local sessionUUID = ARGV[3]
+		local key, owners = KEYS[1], KEYS[2]
+		local limit, idle = tonumber(ARGV[1]), tonumber(ARGV[2])
+		local session, owner = ARGV[3], ARGV[4]
+		local now = tonumber(redis.call('TIME')[1])
+		local cutoff = now - idle
+		local score = tonumber(redis.call('ZSCORE', key, session))
 
-		-- 使用 Redis 服务器时间，确保多实例时钟一致
-		local timeResult = redis.call('TIME')
-		local now = tonumber(timeResult[1])
-		local expireBefore = now - idleTimeout
-
-		-- 清理过期会话
-		redis.call('ZREMRANGEBYSCORE', key, '-inf', expireBefore)
-
-		-- 检查会话是否已存在（支持刷新时间戳）
-		local exists = redis.call('ZSCORE', key, sessionUUID)
-		if exists ~= false then
-			-- 会话已存在，刷新时间戳
-			redis.call('ZADD', key, now, sessionUUID)
-			redis.call('EXPIRE', key, idleTimeout + 60)
-			return 1
+		if not score or score <= cutoff then
+			if redis.call('ZCOUNT', key, '(' .. cutoff, '+inf') >= limit then
+				return 0
+			end
+			-- Reclaim at most one expired entry for each admission. ZCOUNT
+			-- excludes the remaining expired entries without walking them.
+			local expired = redis.call('ZRANGEBYSCORE', key, '-inf', cutoff, 'LIMIT', 0, 1)
+			if #expired > 0 then redis.call('ZREM', key, expired[1]) end
+			redis.call('UNLINK', owners)
+			score = nil
 		end
 
-		-- 检查是否达到会话数量上限
-		local count = redis.call('ZCARD', key)
-		if count < maxSessions then
-			-- 未达上限，添加新会话
-			redis.call('ZADD', key, now, sessionUUID)
-			redis.call('EXPIRE', key, idleTimeout + 60)
-			return 1
+		local value = now
+		local status = 1
+		if owner ~= '' and (not score or score ~= math.floor(score)) then
+			-- A crashed gateway's owner expires independently even if other
+			-- requests keep refreshing this same provisional session.
+			local stale = redis.call('ZRANGEBYSCORE', owners, '-inf', now, 'LIMIT', 0, 1)
+			if #stale > 0 then redis.call('ZREM', owners, stale[1]) end
+			redis.call('ZADD', owners, now + idle, owner)
+			redis.call('EXPIRE', owners, idle + 60)
+			value = now - 0.5
+			status = 2
 		end
+		redis.call('ZADD', key, value, session)
+		redis.call('EXPIRE', key, idle + 60)
+		return status
+	`)
 
-		-- 达到上限，拒绝新会话
-		return 0
+	// The request token makes retries idempotent and fences out stale owners
+	// after expiry and re-registration of the same session.
+	finishSessionScript = redis.NewScript(`
+		local key, owners = KEYS[1], KEYS[2]
+		local session, owner = ARGV[1], ARGV[2]
+		redis.replicate_commands()
+		local expiry = tonumber(redis.call('ZSCORE', owners, owner))
+		if not expiry then return 0 end
+		redis.call('ZREM', owners, owner)
+		local now = tonumber(redis.call('TIME')[1])
+		local score = tonumber(redis.call('ZSCORE', key, session))
+		if score and score ~= math.floor(score) then
+			if ARGV[3] == '1' and expiry > now then
+				-- Preserve last admission time, including concurrent refreshes.
+				redis.call('ZADD', key, math.ceil(score), session)
+			elseif redis.call('ZCOUNT', owners, '(' .. now, '+inf') == 0 then
+				redis.call('ZREM', key, session)
+			end
+		end
+		return 1
 	`)
 
 	// refreshSessionScript 刷新会话时间戳
@@ -118,10 +135,7 @@ var (
 		local now = tonumber(timeResult[1])
 		local expireBefore = now - idleTimeout
 
-		-- 清理过期会话
-		redis.call('ZREMRANGEBYSCORE', key, '-inf', expireBefore)
-
-		return redis.call('ZCARD', key)
+		return redis.call('ZCOUNT', key, '(' .. expireBefore, '+inf')
 	`)
 
 	// isSessionActiveScript 检查会话是否活跃
@@ -171,6 +185,7 @@ func NewSessionLimitCache(rdb *redis.Client, defaultIdleTimeoutMinutes int) serv
 	ctx := context.Background()
 	scripts := []*redis.Script{
 		registerSessionScript,
+		finishSessionScript,
 		refreshSessionScript,
 		getActiveSessionCountScript,
 		isSessionActiveScript,
@@ -199,25 +214,37 @@ func windowCostKey(accountID int64) string {
 
 // RegisterSession 注册会话活动
 func (c *sessionLimitCache) RegisterSession(ctx context.Context, accountID int64, sessionUUID string, maxSessions int, idleTimeout time.Duration) (bool, error) {
-	if sessionUUID == "" || maxSessions <= 0 {
-		return true, nil // 无效参数，默认允许
-	}
+	allowed, _, err := c.ReserveSession(ctx, accountID, sessionUUID, maxSessions, idleTimeout, "")
+	return allowed, err
+}
 
+func sessionReservationKeys(accountID int64, session string) []string {
 	key := sessionLimitKey(accountID)
-	idleTimeoutSeconds := int(idleTimeout.Seconds())
-	if idleTimeoutSeconds <= 0 {
-		idleTimeoutSeconds = int(c.defaultIdleTimeout.Seconds())
-	}
+	// The tag keeps this side key in the same slot as the existing untagged key.
+	return []string{key, "{" + key + "}:pending:" + session}
+}
 
-	result, err := registerSessionScript.Run(ctx, c.rdb, []string{key}, maxSessions, idleTimeoutSeconds, sessionUUID).Int()
-	if err != nil {
-		return true, err // 失败开放：缓存错误时允许请求通过
+func (c *sessionLimitCache) ReserveSession(ctx context.Context, accountID int64, session string, maxSessions int, idleTimeout time.Duration, owner string) (allowed, pending bool, err error) {
+	if session == "" || maxSessions <= 0 {
+		return true, false, nil
 	}
-	return result == 1, nil
+	seconds := int(idleTimeout.Seconds())
+	if seconds <= 0 {
+		seconds = int(c.defaultIdleTimeout.Seconds())
+	}
+	status, err := registerSessionScript.Run(ctx, c.rdb, sessionReservationKeys(accountID, session), maxSessions, seconds, session, owner).Int()
+	if err != nil {
+		return true, false, err
+	}
+	return status != 0, status == 2, nil
+}
+
+func (c *sessionLimitCache) FinishSession(ctx context.Context, accountID int64, session, owner string, served bool) error {
+	return finishSessionScript.Run(ctx, c.rdb, sessionReservationKeys(accountID, session), session, owner, served).Err()
 }
 
 // UnregisterSession 立即移除会话注册（不等待空闲超时）
-// 请求最终失败时调用：上游从未服务该会话，继续占槽会卡住 max_sessions 受限的账号
+// This operation is unconditional. Requests finish their own reservations instead.
 func (c *sessionLimitCache) UnregisterSession(ctx context.Context, accountID int64, sessionUUID string) error {
 	if sessionUUID == "" {
 		return nil

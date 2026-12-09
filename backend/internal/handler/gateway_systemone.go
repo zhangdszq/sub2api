@@ -130,6 +130,10 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 		if err == nil && (selection == nil || selection.Account == nil) {
 			err = service.ErrNoAvailableAccounts
 		}
+		if errors.Is(err, service.ErrAccountWaitQueueFull) {
+			h.handleConcurrencyError(c, err, "account", false)
+			return
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("systemone.account_select_aborted_client_disconnected", zap.Error(err))
@@ -169,7 +173,7 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 				h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
 				return
 			}
-			accountRelease, err = h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(c, account.ID, selection.WaitPlan.MaxConcurrency, selection.WaitPlan.Timeout, false, &streamStarted)
+			accountRelease, err = h.concurrencyHelper.acquireReservedAccountSlot(c, selection.WaitPlan, false, &streamStarted)
 			if err != nil {
 				reqLog.Warn("systemone.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				h.handleConcurrencyError(c, err, "account", false)

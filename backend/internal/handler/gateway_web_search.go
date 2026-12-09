@@ -154,6 +154,10 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 		selected, selectErr := h.gatewayService.SelectAccountWithLoadAwareness(
 			c.Request.Context(), groupID, "", searchModel, failedAccounts, "", 0,
 		)
+		if errors.Is(selectErr, service.ErrAccountWaitQueueFull) {
+			h.handleConcurrencyError(c, selectErr, "account", false)
+			return
+		}
 		if selectErr != nil {
 			if attempt == 0 {
 				c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{
@@ -279,8 +283,7 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 
 // acquireWebSearchAccountSlot resolves an immediate slot or WaitPlan wait.
 // On failure returns (nil, false, err); err is non-nil for concurrency acquire
-// failures so the first hop can map them to HTTP. Wait-queue full returns
-// (nil, false, nil) so failover can try another account.
+// failures so the first hop can map them to HTTP.
 func (h *GatewayHandler) acquireWebSearchAccountSlot(
 	c *gin.Context,
 	selected *service.AccountSelectionResult,
@@ -292,38 +295,11 @@ func (h *GatewayHandler) acquireWebSearchAccountSlot(
 		return selected.ReleaseFunc, true, nil
 	}
 	if selected.WaitPlan == nil || h.concurrencyHelper == nil {
+		selected.WaitPlan.Release()
 		return nil, false, nil
-	}
-	account := selected.Account
-	accountWaitCounted := false
-	canWait, waitErr := h.concurrencyHelper.IncrementAccountWaitCount(c.Request.Context(), account.ID, selected.WaitPlan.MaxWaiting)
-	if waitErr != nil {
-		logger.L().Warn("gateway.web_search.account_wait_counter_increment_failed",
-			zap.Int64("account_id", account.ID),
-			zap.Error(waitErr),
-		)
-		// Best-effort wait without counter (same as first-hop legacy path).
-	} else if !canWait {
-		return nil, false, nil
-	} else {
-		accountWaitCounted = true
-	}
-	releaseWait := func() {
-		if accountWaitCounted {
-			h.concurrencyHelper.DecrementAccountWaitCount(c.Request.Context(), account.ID)
-			accountWaitCounted = false
-		}
 	}
 	streamStarted := false
-	slotRelease, err := h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
-		c,
-		account.ID,
-		selected.WaitPlan.MaxConcurrency,
-		selected.WaitPlan.Timeout,
-		false,
-		&streamStarted,
-	)
-	releaseWait()
+	slotRelease, err := h.concurrencyHelper.acquireReservedAccountSlot(c, selected.WaitPlan, false, &streamStarted)
 	if err != nil {
 		return nil, false, err
 	}

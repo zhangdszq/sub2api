@@ -395,7 +395,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_Anthropic(t *testing.T
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(1), acc.ID, "应选择优先级最高的 anthropic 账户")
@@ -480,7 +480,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_Antigravity(t *testing
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "claude-sonnet-4-5", nil, PlatformAntigravity)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-sonnet-4-5", nil, PlatformAntigravity, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID)
@@ -511,7 +511,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_PriorityAndLastUsed(t 
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID, "同优先级应选择最久未用的账户")
@@ -539,7 +539,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_GeminiOAuthPreference(
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "gemini-2.5-pro", nil, PlatformGemini)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "gemini-2.5-pro", nil, PlatformGemini, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID, "同优先级且未使用时应优先选择OAuth账户")
@@ -562,7 +562,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_NoAvailableAccounts(t 
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, false, nil)
 	require.Error(t, err)
 	require.Nil(t, acc)
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
@@ -592,7 +592,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_AllExcluded(t *testing
 	}
 
 	excludedIDs := map[int64]struct{}{1: {}, 2: {}}
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "claude-3-5-sonnet-20241022", excludedIDs, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", excludedIDs, PlatformAnthropic, false, nil)
 	require.Error(t, err)
 	require.Nil(t, acc)
 }
@@ -667,7 +667,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_Schedulability(t *test
 				cfg:         testConfig(),
 			}
 
-			acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+			acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, false, nil)
 			require.NoError(t, err)
 			require.NotNil(t, acc)
 			require.Equal(t, tt.expectedID, acc.ID)
@@ -701,7 +701,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_StickySession(t *testi
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, false, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(1), acc.ID, "应返回粘性会话绑定的账户")
@@ -730,7 +730,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_StickySession(t *testi
 		}
 
 		// 请求 anthropic 平台，但粘性会话绑定的是 antigravity 账户
-		acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, false, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID, "粘性会话账户平台不匹配，应降级选择同平台账户")
@@ -760,7 +760,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_StickySession(t *testi
 		}
 
 		excludedIDs := map[int64]struct{}{1: {}}
-		acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", excludedIDs, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", excludedIDs, PlatformAnthropic, false, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID, "粘性会话账户被排除，应选择其他账户")
@@ -788,7 +788,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_StickySession(t *testi
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, false, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID, "粘性会话账户不可调度，应选择其他账户")
@@ -868,7 +868,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_RoutedStickySessionCle
 		groupRepo:   groupRepo,
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, &groupID, "session-123", requestedModel, nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, &groupID, "session-123", requestedModel, nil, PlatformAnthropic, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID)
@@ -919,7 +919,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_RoutedStickySessionHit
 		groupRepo:   groupRepo,
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, &groupID, "session-456", requestedModel, nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, &groupID, "session-456", requestedModel, nil, PlatformAnthropic, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(1), acc.ID)
@@ -966,7 +966,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_RoutedFallbackToNormal
 		groupRepo:   groupRepo,
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, &groupID, "", requestedModel, nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, &groupID, "", requestedModel, nil, PlatformAnthropic, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(1), acc.ID)
@@ -1000,7 +1000,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_NoModelSupport(t *test
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, false, nil)
 	require.Error(t, err)
 	require.Nil(t, acc)
 	require.Contains(t, err.Error(), "supporting model")
@@ -1028,7 +1028,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_GeminiPreferOAuth(t *t
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "gemini-2.5-pro", nil, PlatformGemini)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "gemini-2.5-pro", nil, PlatformGemini, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID)
@@ -1072,12 +1072,12 @@ func TestGatewayService_SelectAccountForModelWithPlatform_GeminiAPIKeyModelMappi
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "gemini-2.5-flash", nil, PlatformGemini)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "gemini-2.5-flash", nil, PlatformGemini, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID, "应过滤不支持请求模型的 APIKey 账号")
 
-	acc, err = svc.selectAccountForModelWithPlatform(ctx, nil, "", "gemini-3-pro-preview", nil, PlatformGemini)
+	acc, err = svc.selectLegacyFromPool(ctx, nil, "", "gemini-3-pro-preview", nil, PlatformGemini, false, nil)
 	require.Error(t, err)
 	require.Nil(t, acc)
 	require.Contains(t, err.Error(), "supporting model")
@@ -1108,7 +1108,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_StickyInGroup(t *testi
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, &groupID, "session-group", "", nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, &groupID, "session-group", "", nil, PlatformAnthropic, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(1), acc.ID)
@@ -1145,7 +1145,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_StickyModelMismatchFal
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "session-miss", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "session-miss", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID)
@@ -1174,7 +1174,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_PreferNeverUsed(t *tes
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID)
@@ -1195,7 +1195,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_NoAccounts(t *testing.
 		cfg:         testConfig(),
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, nil, "", "", nil, PlatformAnthropic)
+	acc, err := svc.selectLegacyFromPool(ctx, nil, "", "", nil, PlatformAnthropic, false, nil)
 	require.Error(t, err)
 	require.Nil(t, acc)
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
@@ -1322,7 +1322,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "", "gemini-2.5-pro", nil, PlatformGemini)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "", "gemini-2.5-pro", nil, PlatformGemini, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID, "同优先级且未使用时应优先选择OAuth账户")
@@ -1348,7 +1348,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "", "claude-sonnet-4-5", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-sonnet-4-5", nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID, "应选择优先级最高的账户（包含启用混合调度的antigravity）")
@@ -1409,7 +1409,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "", "gemini-3-pro-preview", nil, PlatformGemini)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "", "gemini-3-pro-preview", nil, PlatformGemini, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(3), acc.ID)
@@ -1448,7 +1448,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "", "claude-sonnet-4-5", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-sonnet-4-5", nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(1), acc.ID)
@@ -1493,7 +1493,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			groupRepo:   groupRepo,
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, &groupID, "", requestedModel, nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, &groupID, "", requestedModel, nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID)
@@ -1540,7 +1540,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			groupRepo:   groupRepo,
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, &groupID, "session-777", requestedModel, nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, &groupID, "session-777", requestedModel, nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID)
@@ -1585,7 +1585,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			groupRepo:   groupRepo,
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, &groupID, "", requestedModel, nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, &groupID, "", requestedModel, nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(1), acc.ID)
@@ -1630,7 +1630,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			groupRepo:   groupRepo,
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, &groupID, "", requestedModel, nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, &groupID, "", requestedModel, nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(1), acc.ID)
@@ -1702,7 +1702,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 		}
 
 		excluded := map[int64]struct{}{1: {}}
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, &groupID, "", requestedModel, excluded, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, &groupID, "", requestedModel, excluded, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(7), acc.ID)
@@ -1743,7 +1743,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			groupRepo:   groupRepo,
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, &groupID, "session-group", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, &groupID, "session-group", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(1), acc.ID)
@@ -1769,7 +1769,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(1), acc.ID, "未启用mixed_scheduling的antigravity账户应被过滤")
@@ -1798,7 +1798,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "session-123", "claude-sonnet-4-5", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "session-123", "claude-sonnet-4-5", nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID, "应返回粘性会话绑定的启用mixed_scheduling的antigravity账户")
@@ -1826,7 +1826,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(1), acc.ID, "粘性会话绑定的账户未启用mixed_scheduling，应降级选择anthropic账户")
@@ -1854,7 +1854,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "session-123", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID)
@@ -1903,7 +1903,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			groupRepo:   groupRepo,
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, &groupID, "session-123", requestedModel, nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, &groupID, "session-123", requestedModel, nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID)
@@ -1930,7 +1930,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "", "claude-sonnet-4-5", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-sonnet-4-5", nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(1), acc.ID)
@@ -1956,7 +1956,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, true, nil)
 		require.Error(t, err)
 		require.Nil(t, acc)
 		require.ErrorIs(t, err, ErrNoAvailableAccounts)
@@ -1988,7 +1988,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, true, nil)
 		require.Error(t, err)
 		require.Nil(t, acc)
 		require.Contains(t, err.Error(), "supporting model")
@@ -2015,7 +2015,7 @@ func TestGatewayService_selectAccountWithMixedScheduling(t *testing.T) {
 			cfg:         testConfig(),
 		}
 
-		acc, err := svc.selectAccountWithMixedScheduling(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic)
+		acc, err := svc.selectLegacyFromPool(ctx, nil, "", "claude-3-5-sonnet-20241022", nil, PlatformAnthropic, true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, acc)
 		require.Equal(t, int64(2), acc.ID)
@@ -3588,7 +3588,7 @@ func TestGatewayService_SelectAccountForModelWithPlatform_RoutedOpenAIGroup(t *t
 		groupRepo:   groupRepo,
 	}
 
-	acc, err := svc.selectAccountForModelWithPlatform(ctx, &groupID, "", requestedModel, nil, PlatformOpenAI)
+	acc, err := svc.selectLegacyFromPool(ctx, &groupID, "", requestedModel, nil, PlatformOpenAI, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID, "routed account must win over the higher-priority unrouted one")

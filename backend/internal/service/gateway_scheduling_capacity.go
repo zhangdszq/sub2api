@@ -1,6 +1,7 @@
 package service
 
 import (
+	"container/list"
 	mathrand "math/rand"
 	"sync"
 	"time"
@@ -11,8 +12,7 @@ const (
 	// influence equal-weight LRU tie-breaking. It comfortably bridges the 10s
 	// DeferredService DB flush interval and sustained 4xx bursts without letting
 	// retired accounts accumulate indefinitely.
-	localSelectionFreshnessTTL           = 10 * time.Minute
-	localSelectionFreshnessPruneInterval = 256
+	localSelectionFreshnessTTL = 10 * time.Minute
 
 	// maxAccountCapacityWeight caps a single account's scheduling weight so
 	// summing weights across arbitrarily large candidate slices can never
@@ -26,71 +26,55 @@ const (
 // GatewayService instances used in tests work without init.
 type localSelectionFreshness struct {
 	mu           sync.RWMutex
-	entries      map[int64]time.Time
+	entries      map[int64]selectionTimestamp
+	oldestFirst  list.List
+	pending      map[int64]int
 	lastRecorded time.Time
-	writeCount   uint64
+}
+
+type selectionTimestamp struct {
+	at       time.Time
+	position *list.Element
 }
 
 func (f *localSelectionFreshness) record(accountID int64) {
+	f.recordAt(accountID, time.Now())
+}
+
+func (f *localSelectionFreshness) recordAt(accountID int64, now time.Time) {
 	if f == nil || accountID <= 0 {
 		return
 	}
-	realNow := time.Now()
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.entries == nil {
-		f.entries = make(map[int64]time.Time)
+		f.entries = make(map[int64]selectionTimestamp)
 	}
-	ts := realNow
+	ts := now
 	if !ts.After(f.lastRecorded) {
 		ts = f.lastRecorded.Add(time.Nanosecond)
 	}
 	f.lastRecorded = ts
-	f.entries[accountID] = ts
-	f.writeCount++
-	if f.writeCount%localSelectionFreshnessPruneInterval == 0 {
-		for id, recordedAt := range f.entries {
-			if realNow.Sub(recordedAt) > localSelectionFreshnessTTL {
-				delete(f.entries, id)
-			}
-		}
+	entry := f.entries[accountID]
+	if entry.position == nil {
+		entry.position = f.oldestFirst.PushBack(accountID)
+	} else {
+		f.oldestFirst.MoveToBack(entry.position)
 	}
-	f.mu.Unlock()
-}
+	entry.at = ts
+	f.entries[accountID] = entry
 
-// lookupBatch snapshots the effective LastUsedAt for every candidate under a
-// single RLock so concurrent writers cannot invalidate the minimum between
-// passes or trigger N-per-selection lock contention.
-func (f *localSelectionFreshness) lookupBatch(accounts []accountWithLoad, now time.Time) []*time.Time {
-	effTimes := make([]*time.Time, len(accounts))
-	if f == nil {
-		for i, item := range accounts {
-			if item.account != nil {
-				effTimes[i] = item.account.LastUsedAt
-			}
+	// Each commit creates at most one new entry. Evict at most two expired
+	// accounts so a long idle period never forces a full scan under the lock.
+	for i := 0; i < 2; i++ {
+		oldest := f.oldestFirst.Front()
+		id := oldest.Value.(int64)
+		if now.Sub(f.entries[id].at) <= localSelectionFreshnessTTL {
+			break
 		}
-		return effTimes
+		delete(f.entries, id)
+		f.oldestFirst.Remove(oldest)
 	}
-
-	f.mu.RLock()
-	hasEntries := len(f.entries) > 0
-	for i, item := range accounts {
-		if item.account == nil {
-			continue
-		}
-		dbTime := item.account.LastUsedAt
-		if hasEntries && item.account.ID > 0 {
-			if localTime, ok := f.entries[item.account.ID]; ok && now.Sub(localTime) <= localSelectionFreshnessTTL {
-				if dbTime == nil || localTime.After(*dbTime) {
-					t := localTime
-					effTimes[i] = &t
-					continue
-				}
-			}
-		}
-		effTimes[i] = dbTime
-	}
-	f.mu.RUnlock()
-	return effTimes
 }
 
 func (f *localSelectionFreshness) lookup(accountID int64, now time.Time) (time.Time, bool) {
@@ -104,10 +88,10 @@ func (f *localSelectionFreshness) lookup(accountID int64, now time.Time) (time.T
 	}
 	ts, ok := f.entries[accountID]
 	f.mu.RUnlock()
-	if !ok || now.Sub(ts) > localSelectionFreshnessTTL {
+	if !ok || now.Sub(ts.at) > localSelectionFreshnessTTL {
 		return time.Time{}, false
 	}
-	return ts, true
+	return ts.at, true
 }
 
 func (s *GatewayService) recordLocalSelection(accountID int64) {
@@ -200,102 +184,6 @@ func selectByWeightedCapacity(accounts []accountWithLoad) *accountWithLoad {
 	return &accounts[len(accounts)-1]
 }
 
-// selectByCapacityOrLRU chooses a candidate from an already priority- and
-// load-rate-filtered slice:
-//   - When candidates have differing capacity weights (e.g. direct single
-//     accounts alongside multi-account regional relays, or relays of different
-//     sizes), it selects proportionally to EffectiveLoadFactor() across all
-//     candidates in the tier so every underlying account receives equal traffic
-//     even at LoadRate == 0 (intentionally overriding preferOAuth tie-breaking
-//     so relays are not starved on mixed-capacity tiers).
-//   - When all candidates have equal capacity weights (homogeneous single-account
-//     pools), it preserves deterministic LRU (including preferOAuth tie-breaking)
-//     augmented with in-memory local selection freshness to eliminate 10s
-//     deferred flush herding and 4xx stacking.
-func (s *GatewayService) selectByCapacityOrLRU(accounts []accountWithLoad, preferOAuth bool) *accountWithLoad {
-	return s.selectByCapacityOrLRUWithPlatform(accounts, preferOAuth, "")
-}
-
-func (s *GatewayService) selectByCapacityOrLRUWithPlatform(accounts []accountWithLoad, preferOAuth bool, preferOAuthPlatform string) *accountWithLoad {
-	if len(accounts) == 0 {
-		return nil
-	}
-	if len(accounts) == 1 {
-		return &accounts[0]
-	}
-	if hasCapacityWeightVariance(accounts) {
-		return selectByWeightedCapacity(accounts)
-	}
-	var freshness *localSelectionFreshness
-	if s != nil {
-		freshness = &s.selectionFreshness
-	}
-	effTimes := freshness.lookupBatch(accounts, time.Now())
-	return selectByLRUWithTimes(accounts, preferOAuth, preferOAuthPlatform, effTimes)
-}
-
-// selectForFallbackWait chooses a wait-plan target from an equal-priority tier.
-// Heterogeneous-capacity tiers always weight by EffectiveLoadFactor so waiting
-// requests do not stampede small direct accounts' wait queues; equal-weight
-// tiers honor FallbackSelectionMode ("random" or default freshness-aware LRU).
-func (s *GatewayService) selectForFallbackWait(accounts []accountWithLoad, preferOAuth bool, mode string) *accountWithLoad {
-	if len(accounts) == 0 {
-		return nil
-	}
-	if len(accounts) == 1 {
-		return &accounts[0]
-	}
-	if hasCapacityWeightVariance(accounts) {
-		return selectByWeightedCapacity(accounts)
-	}
-	if mode == "random" {
-		if preferOAuth {
-			oauthIdxs := make([]int, 0, len(accounts))
-			for i, item := range accounts {
-				if item.account != nil && item.account.Type == AccountTypeOAuth {
-					oauthIdxs = append(oauthIdxs, i)
-				}
-			}
-			if len(oauthIdxs) > 0 {
-				return &accounts[oauthIdxs[mathrand.Intn(len(oauthIdxs))]]
-			}
-		}
-		return &accounts[mathrand.Intn(len(accounts))]
-	}
-	return s.selectByCapacityOrLRU(accounts, preferOAuth)
-}
-
-// selectLegacyCandidate selects a single account from eligible legacy/count_tokens
-// candidates using the same min-priority + capacity-weighted / local-freshness
-// LRU policy as load-aware selection.
-func (s *GatewayService) selectLegacyCandidate(candidates []*Account, preferOAuth bool, preferOAuthPlatform string, requestedModel string) *Account {
-	if len(candidates) == 0 {
-		return nil
-	}
-	if len(candidates) == 1 {
-		return candidates[0]
-	}
-	wrapped := make([]accountWithLoad, 0, len(candidates))
-	for _, acc := range candidates {
-		if acc == nil {
-			continue
-		}
-		wrapped = append(wrapped, accountWithLoad{
-			account:  acc,
-			loadInfo: &AccountLoadInfo{AccountID: acc.ID},
-		})
-	}
-	if len(wrapped) == 0 {
-		return nil
-	}
-	tier := filterByMinPriorityForModel(wrapped, requestedModel)
-	selected := s.selectByCapacityOrLRUWithPlatform(tier, preferOAuth, preferOAuthPlatform)
-	if selected == nil {
-		return nil
-	}
-	return selected.account
-}
-
 func selectByLRUWithTimes(accounts []accountWithLoad, preferOAuth bool, preferOAuthPlatform string, effTimes []*time.Time) *accountWithLoad {
 	if len(accounts) == 0 {
 		return nil
@@ -364,18 +252,4 @@ func selectByLRUWithTimes(accounts []accountWithLoad, preferOAuth bool, preferOA
 
 	selectedIdx := candidateIdxs[mathrand.Intn(len(candidateIdxs))]
 	return &accounts[selectedIdx]
-}
-
-func removeAccountWithLoad(accounts []accountWithLoad, accountID int64) []accountWithLoad {
-	capHint := len(accounts) - 1
-	if capHint < 0 {
-		capHint = 0
-	}
-	next := make([]accountWithLoad, 0, capHint)
-	for _, acc := range accounts {
-		if acc.account == nil || acc.account.ID != accountID {
-			next = append(next, acc)
-		}
-	}
-	return next
 }

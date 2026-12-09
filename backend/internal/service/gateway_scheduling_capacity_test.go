@@ -13,6 +13,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Exercise the production first-choice policy without committing a selection.
+func (s *GatewayService) selectByCapacityOrLRU(accounts []accountWithLoad, preferOAuth bool) *accountWithLoad {
+	order := s.newSchedulingOrder(accounts, "", schedulingOrderOptions{preferOAuth: preferOAuth})
+	defer order.close()
+	return order.next()
+}
+
 type failingHydrationAccountRepo struct {
 	*mockAccountRepoForPlatform
 	failGetByID  map[int64]error
@@ -36,15 +43,31 @@ type rejectingSessionLimitCache struct {
 	registerCalls map[int64]int
 }
 
-func (c *rejectingSessionLimitCache) RegisterSession(_ context.Context, accountID int64, _ string, _ int, _ time.Duration) (bool, error) {
+func (c *rejectingSessionLimitCache) ReserveSession(_ context.Context, accountID int64, _ string, _ int, _ time.Duration, _ string) (bool, bool, error) {
 	if c.registerCalls == nil {
 		c.registerCalls = make(map[int64]int)
 	}
 	c.registerCalls[accountID]++
 	if c.rejectIDs[accountID] {
-		return false, nil
+		return false, false, nil
 	}
-	return true, nil
+	return true, false, nil
+}
+
+type recordingSessionReservation struct {
+	SessionLimitCache
+	reserved, released string
+	served             bool
+}
+
+func (c *recordingSessionReservation) ReserveSession(_ context.Context, _ int64, _ string, _ int, _ time.Duration, owner string) (bool, bool, error) {
+	c.reserved = owner
+	return true, true, nil
+}
+
+func (c *recordingSessionReservation) FinishSession(_ context.Context, _ int64, _ string, owner string, served bool) error {
+	c.released, c.served = owner, served
+	return nil
 }
 
 func newCapacitySchedulingService(accounts []Account, group *Group, loadMap map[int64]*AccountLoadInfo, acquireResults map[int64]bool, loadErr error) (*GatewayService, *mockGatewayCacheForPlatform) {
@@ -522,21 +545,14 @@ func TestLocalSelectionFreshness_ConcurrentAndExpiry(t *testing.T) {
 	wg.Wait()
 	require.Zero(t, nilSelections.Load(), "selectByCapacityOrLRU must never return nil for non-empty candidates")
 
-	// Verify expired entries are ignored and pruned on the prune interval.
-	expiredTime := time.Now().Add(-(localSelectionFreshnessTTL + time.Minute))
-	svc.selectionFreshness.mu.Lock()
-	svc.selectionFreshness.entries[999] = expiredTime
-	svc.selectionFreshness.writeCount = localSelectionFreshnessPruneInterval - 1
-	svc.selectionFreshness.mu.Unlock()
-
-	_, ok := svc.selectionFreshness.lookup(999, time.Now())
-	require.False(t, ok, "expired entry must not be returned by lookup")
-
-	svc.recordLocalSelection(1)
-	svc.selectionFreshness.mu.RLock()
-	_, stillPresent := svc.selectionFreshness.entries[999]
-	svc.selectionFreshness.mu.RUnlock()
-	require.False(t, stillPresent, "expired entry must be pruned on write threshold")
+	// Expired timestamps are ignored immediately and evicted on a new commit.
+	var expired localSelectionFreshness
+	expired.recordAt(999, time.Now().Add(-(localSelectionFreshnessTTL + time.Minute)))
+	_, ok := expired.lookup(999, time.Now())
+	require.False(t, ok)
+	expired.record(1)
+	_, stillPresent := expired.entries[999]
+	require.False(t, stillPresent)
 }
 
 func TestSelectAccountForModel_CountTokensAndLegacyPathRespectWeightAndFreshness(t *testing.T) {
@@ -857,7 +873,7 @@ func TestSelectAccountWithLoadAwareness_FailedSessionOrHydrationDoesNotAdvanceFr
 		t2 := time.Now().Add(-10 * time.Minute)
 		hydrateErr := errors.New("hydrate db error")
 		accounts := []Account{
-			{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 10, Concurrency: 12, Status: StatusActive, Schedulable: true, LastUsedAt: &t1},
+			{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 10, Concurrency: 12, Status: StatusActive, Schedulable: true, LastUsedAt: &t1, Extra: map[string]any{"max_sessions": 1}},
 			{ID: 2, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 10, Concurrency: 12, Status: StatusActive, Schedulable: true, LastUsedAt: &t2},
 		}
 		loadMap := map[int64]*AccountLoadInfo{1: {AccountID: 1}, 2: {AccountID: 2}}
@@ -874,8 +890,13 @@ func TestSelectAccountWithLoadAwareness_FailedSessionOrHydrationDoesNotAdvanceFr
 		}
 		svc.schedulerSnapshot = NewSchedulerSnapshotService(snapCache, nil, failRepo, nil, nil)
 
-		_, err := svc.SelectAccountWithLoadAwareness(ctx, &groupID, "", "claude-sonnet-5", nil, "", 0)
+		reservations := &recordingSessionReservation{}
+		svc.sessionLimitCache = reservations
+		_, err := svc.SelectAccountWithLoadAwareness(ctx, &groupID, "session", "claude-sonnet-5", nil, "", 0)
 		require.ErrorIs(t, err, hydrateErr)
+		require.NotEmpty(t, reservations.reserved)
+		require.Equal(t, reservations.reserved, reservations.released)
+		require.False(t, reservations.served)
 		require.Equal(t, 1, failRepo.getByIDCalls[1], "hydrateSelectedAccount must have invoked GetByID for account 1")
 
 		_, recorded := svc.selectionFreshness.lookup(1, time.Now())

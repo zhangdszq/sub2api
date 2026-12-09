@@ -29,14 +29,17 @@ type SessionLimitCache interface {
 	//   error: 操作错误
 	RegisterSession(ctx context.Context, accountID int64, sessionUUID string, maxSessions int, idleTimeout time.Duration) (allowed bool, err error)
 
+	// ReserveSession returns pending only when this request owns a provisional
+	// slot. Completed sessions can be reused without acquiring ownership.
+	ReserveSession(ctx context.Context, accountID int64, session string, maxSessions int, idleTimeout time.Duration, owner string) (allowed, pending bool, err error)
+	FinishSession(ctx context.Context, accountID int64, session, owner string, served bool) error
+
 	// RefreshSession 刷新现有会话的时间戳
 	// 用于活跃会话保持活动状态
 	RefreshSession(ctx context.Context, accountID int64, sessionUUID string, idleTimeout time.Duration) error
 
-	// UnregisterSession 立即移除会话注册（不等待空闲超时）
-	// 用于请求最终失败的场景：上游从未真正服务该会话，不应继续占用会话槽，
-	// 否则 max_sessions 受限的账号会被失败请求的 session hash 卡满整个空闲窗口，
-	// 导致后续新会话在超时窗口内全部被拒
+	// UnregisterSession forcibly removes a session, including one in use.
+	// Request cleanup uses the owner-scoped FinishSession operation.
 	UnregisterSession(ctx context.Context, accountID int64, sessionUUID string) error
 
 	// GetActiveSessionCount 获取当前活跃会话数

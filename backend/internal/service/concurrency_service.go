@@ -525,16 +525,35 @@ func (s *ConcurrencyService) DecrementWaitCount(ctx context.Context, userID int6
 
 // IncrementAccountWaitCount increments the wait queue counter for an account.
 func (s *ConcurrencyService) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	if s.cache == nil {
-		return true, nil
-	}
+	allowed, _ := s.incrementAccountWait(ctx, accountID, maxWait)
+	return allowed, nil
+}
 
-	result, err := s.cache.IncrementAccountWaitCount(ctx, accountID, maxWait)
+func (s *ConcurrencyService) incrementAccountWait(ctx context.Context, accountID int64, maxWait int) (allowed, counted bool) {
+	if s == nil || s.cache == nil {
+		return true, false
+	}
+	allowed, err := s.cache.IncrementAccountWaitCount(ctx, accountID, maxWait)
 	if err != nil {
 		logger.LegacyPrintf("service.concurrency", "Warning: increment wait count failed for account %d: %v", accountID, err)
-		return true, nil
+		return true, false
 	}
-	return result, nil
+	return allowed, allowed
+}
+
+// reserveAccountWait atomically checks the live limit and reserves one place.
+// On cache failure, retain fail-open behavior without decrementing another waiter.
+func (s *ConcurrencyService) reserveAccountWait(ctx context.Context, accountID int64, maxWait int) (allowed bool, release func()) {
+	allowed, counted := s.incrementAccountWait(ctx, accountID, maxWait)
+	if !counted {
+		return allowed, nil
+	}
+	releaseOnce := sync.OnceFunc(func() { s.DecrementAccountWaitCount(ctx, accountID) })
+	stop := context.AfterFunc(ctx, releaseOnce)
+	return true, func() {
+		stop()
+		releaseOnce()
+	}
 }
 
 // DecrementAccountWaitCount decrements the wait queue counter for an account.

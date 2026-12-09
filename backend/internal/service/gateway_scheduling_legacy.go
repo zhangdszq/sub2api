@@ -1,0 +1,179 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"maps"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+)
+
+// A nil result without an error rejects this candidate and continues the same traversal.
+type legacyAccountAdmission func(context.Context, *Account, string) (*AccountSelectionResult, error)
+
+// selectLegacyFromPool keeps routed and general candidates disjoint. Each candidate
+// is admitted at most once, including a sticky account encountered in either tier.
+func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int64, sessionHash, model string, excluded map[int64]struct{}, platform string, mixed bool, admit legacyAccountAdmission) (*legacyAccountChoice, error) {
+	routeIDs := s.routingAccountIDsForRequest(ctx, groupID, model, platform)
+	routed := accountIDSet(routeIDs)
+	var group *Group
+	if groupID != nil && s.groupRepo != nil {
+		group, _ = s.groupRepo.GetByIDLite(ctx, *groupID)
+	}
+
+	// The lightweight snapshot supplies the ordering. The full account supplies
+	// the actual risk, concurrency and session settings used for admission.
+	diagnosticExcluded := excluded
+	var rejected map[int64]struct{}
+	try := func(a *Account, sticky bool, route []int64) (*legacyAccountChoice, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		account, err := s.hydrateSelectedAccount(ctx, a)
+		if err != nil {
+			return nil, err
+		}
+		selection := &AccountSelectionResult{Account: account}
+		if admit != nil {
+			selection, err = admit(ctx, account, model)
+			if err != nil {
+				return nil, err
+			}
+			if selection == nil {
+				if rejected == nil {
+					rejected = make(map[int64]struct{}, len(excluded)+1)
+					maps.Copy(rejected, excluded)
+					diagnosticExcluded = rejected
+				}
+				rejected[a.ID] = struct{}{}
+				return nil, nil
+			}
+		} else {
+			s.recordLocalSelection(account.ID)
+		}
+		if !sticky && sessionHash != "" && s.cache != nil {
+			if err := s.bindGatewayStickySessionForAccountDuringSelection(ctx, groupID, sessionHash, selection.Account); err != nil {
+				logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, account.ID, err)
+			}
+		}
+		return &legacyAccountChoice{Account: selection.Account, sticky: sticky, routedIDs: route, selection: selection}, nil
+	}
+
+	var stickyID int64
+	if sessionHash != "" && s.cache != nil {
+		stickyID, _ = s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
+	}
+	_, stickyRouted := routed[stickyID]
+	var triedSticky int64
+	trySticky := func() (*legacyAccountChoice, error) {
+		if _, skip := excluded[stickyID]; stickyID <= 0 || skip {
+			return nil, nil
+		}
+		a, err := s.getSchedulableAccount(ctx, stickyID)
+		if err != nil || a == nil {
+			return nil, nil
+		}
+		if shouldClearStickySession(a, model) {
+			_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
+			return nil, nil
+		}
+		// Preserve the legacy routed/single-platform and general/mixed sticky
+		// channel-policy checks as well as sticky-specific RPM/window limits.
+		checkStickyChannel := (stickyRouted && !mixed) || (!stickyRouted && mixed)
+		if !s.isGatewayAccountProfitEligible(ctx, a) || !s.isAccountInGroup(a, groupID) ||
+			!s.isAccountAllowedForPlatform(a, platform, mixed) ||
+			(model != "" && !s.isModelSupportedByAccountWithContext(ctx, a, model)) ||
+			!s.isAccountSchedulableForModelSelection(ctx, a, model) || !s.isAccountSchedulableForQuota(a) ||
+			!s.isAccountSchedulableForWindowCost(ctx, a, true) || !s.isAccountSchedulableForRPM(ctx, a, true) ||
+			(checkStickyChannel && s.isStickyAccountUpstreamRestricted(ctx, groupID, a, model)) {
+			return nil, nil
+		}
+		triedSticky = a.ID
+		return try(a, true, nil)
+	}
+	if len(routeIDs) == 0 || stickyRouted {
+		if choice, err := trySticky(); choice != nil || err != nil {
+			return choice, err
+		}
+	}
+
+	forcePlatform, _ := ctx.Value(ctxkey.ForcePlatform).(string)
+	accounts, _, err := s.listSchedulableAccounts(ctx, groupID, platform, !mixed && forcePlatform != "")
+	if err != nil {
+		return nil, fmt.Errorf("query accounts failed: %w", err)
+	}
+	ctx = s.withWindowCostPrefetch(ctx, accounts)
+	ctx = s.withRPMPrefetch(ctx, accounts)
+	restrictUpstream := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
+	opts := schedulingOrderOptions{preferOAuth: platform == PlatformGemini}
+	if mixed {
+		opts.preferOAuthPlatform = PlatformGemini
+	}
+	tryTier := func(route []int64) (*legacyAccountChoice, error) {
+		routedTier := len(route) > 0
+		var candidates []accountWithLoad
+		for i := range accounts {
+			a := &accounts[i]
+			_, inRoute := routed[a.ID]
+			if inRoute != routedTier {
+				continue
+			}
+			if _, skip := diagnosticExcluded[a.ID]; skip || a.ID == triedSticky {
+				continue
+			}
+			if !s.isAccountSchedulableForSelection(a) || !s.isGatewayAccountProfitEligible(ctx, a) {
+				continue
+			}
+			if group != nil && group.RequirePrivacySet && !a.IsPrivacySet() {
+				_ = s.accountRepo.SetError(ctx, a.ID, fmt.Sprintf("Privacy not set, required by group [%s]", group.Name))
+				continue
+			}
+			if (mixed && a.Platform == PlatformAntigravity && !a.IsMixedSchedulingEnabled()) ||
+				(model != "" && !s.isModelSupportedByAccountWithContext(ctx, a, model)) ||
+				(!routedTier && restrictUpstream && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, a, model)) ||
+				!s.isAccountSchedulableForModelSelection(ctx, a, model) || !s.isAccountSchedulableForQuota(a) ||
+				!s.isAccountSchedulableForWindowCost(ctx, a, false) || !s.isAccountSchedulableForRPM(ctx, a, false) {
+				continue
+			}
+			candidates = append(candidates, accountWithLoad{account: a})
+		}
+		order := s.newSchedulingOrder(candidates, model, opts)
+		defer order.close()
+		for next := order.next(); next != nil; next = order.next() {
+			if choice, err := try(next.account, false, route); choice != nil || err != nil {
+				return choice, err
+			}
+		}
+		return nil, nil
+	}
+	if len(routeIDs) > 0 {
+		if choice, err := tryTier(routeIDs); choice != nil || err != nil {
+			return choice, err
+		}
+	}
+	if len(routeIDs) > 0 && !stickyRouted {
+		if choice, err := trySticky(); choice != nil || err != nil {
+			return choice, err
+		}
+	}
+	if choice, err := tryTier(nil); choice != nil || err != nil {
+		return choice, err
+	}
+	stats := s.logDetailedSelectionFailure(ctx, groupID, sessionHash, model, platform, accounts, diagnosticExcluded, mixed)
+	if model != "" {
+		return nil, fmt.Errorf("%w supporting model: %s (%s)", ErrNoAvailableAccounts, model, summarizeSelectionFailureStats(stats))
+	}
+	return nil, ErrNoAvailableAccounts
+}
+
+func accountIDSet(ids []int64) map[int64]struct{} {
+	if len(ids) == 0 {
+		return nil
+	}
+	set := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	return set
+}

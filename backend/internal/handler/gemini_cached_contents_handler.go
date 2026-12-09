@@ -170,6 +170,10 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 	var ttlRejectedLimit time.Duration
 	for attempts := 0; attempts < geminiCachedContentCreateMaxAttempts; {
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, "", modelName, excluded, "", int64(0))
+		if errors.Is(err, service.ErrAccountWaitQueueFull) {
+			googleConcurrencyError(c, err, "account")
+			return
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				return
@@ -179,6 +183,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		}
 		account := selection.Account
 		if !service.IsGeminiExplicitCacheAccount(account) {
+			selection.WaitPlan.Release()
 			if selection.Acquired && selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
 			}
@@ -187,6 +192,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		}
 		ttl, ttlAllowed := req.TTLForAccount(account)
 		if !ttlAllowed {
+			selection.WaitPlan.Release()
 			if selection.Acquired && selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
 			}
@@ -633,18 +639,8 @@ func (h *GatewayHandler) acquireGeminiCachedContentAccountSlot(c *gin.Context, r
 		googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts")
 		return nil, false
 	}
-	canWait, err := helper.IncrementAccountWaitCount(c.Request.Context(), account.ID, selection.WaitPlan.MaxWaiting)
-	if err != nil {
-		reqLog.Warn("gemini.cached_content.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-	} else if !canWait {
-		googleError(c, http.StatusTooManyRequests, "Too many pending requests, please retry later")
-		return nil, false
-	}
 	streamStarted := false
-	release, acquireErr := helper.AcquireAccountSlotWithWaitTimeout(c, account.ID, selection.WaitPlan.MaxConcurrency, selection.WaitPlan.Timeout, false, &streamStarted)
-	if err == nil {
-		helper.DecrementAccountWaitCount(c.Request.Context(), account.ID)
-	}
+	release, acquireErr := helper.acquireReservedAccountSlot(c, selection.WaitPlan, false, &streamStarted)
 	if acquireErr != nil {
 		reqLog.Warn("gemini.cached_content.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(acquireErr))
 		googleConcurrencyError(c, acquireErr, "account")

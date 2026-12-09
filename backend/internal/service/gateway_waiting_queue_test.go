@@ -5,7 +5,9 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -117,4 +119,153 @@ func TestCalculateMaxWait_Scenarios(t *testing.T) {
 		result := CalculateMaxWait(tt.concurrency)
 		require.Equal(t, tt.expected, result, "CalculateMaxWait(%d)", tt.concurrency)
 	}
+}
+
+// queueAdmissionTestCache separates the live Redis counter from cached load
+// snapshots and records each admission probe, including rejected probes.
+type queueAdmissionTestCache struct {
+	*mockConcurrencyCache
+	mu           sync.Mutex
+	used, probes map[int64]int
+	err          error
+}
+
+func (c *queueAdmissionTestCache) IncrementAccountWaitCount(_ context.Context, id int64, limit int) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.probes[id]++
+	if c.err != nil || c.used[id] >= limit {
+		return false, c.err
+	}
+	c.used[id]++
+	return true, nil
+}
+
+func (c *queueAdmissionTestCache) DecrementAccountWaitCount(_ context.Context, id int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.used[id]--
+	return nil
+}
+
+func (c *queueAdmissionTestCache) count(id int64) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.used[id]
+}
+
+func TestGatewayWaitAdmissionUsesLiveCapacity(t *testing.T) {
+	const model = "claude-sonnet-5"
+	for _, routed := range []bool{false, true} {
+		name, load := "fallback", 100
+		if routed {
+			name, load = "routed", 0
+		}
+		t.Run(name, func(t *testing.T) {
+			group := &Group{ID: 71, Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+			if routed {
+				group.ModelRoutingEnabled = true
+				group.ModelRouting = map[string][]int64{model: {1, 2}}
+			}
+			for _, full := range []bool{false, true} {
+				accounts := []Account{
+					{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 1, Concurrency: 1, Status: StatusActive, Schedulable: true},
+					{ID: 2, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 2, Concurrency: 1, Status: StatusActive, Schedulable: true},
+				}
+				// The first queue looks empty but is full; the second looks full but may have drained.
+				loads := map[int64]*AccountLoadInfo{1: {AccountID: 1, LoadRate: load}, 2: {AccountID: 2, LoadRate: load, WaitingCount: 1}}
+				svc, _ := newCapacitySchedulingService(accounts, group, loads, map[int64]bool{1: false, 2: false}, nil)
+				svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 1
+				svc.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 1
+				c := &queueAdmissionTestCache{mockConcurrencyCache: svc.concurrencyService.cache.(*mockConcurrencyCache), used: map[int64]int{1: 1}, probes: map[int64]int{}}
+				if full {
+					c.used[2] = 1
+				}
+				svc.concurrencyService = NewConcurrencyService(c)
+				res, err := svc.SelectAccountWithLoadAwareness(context.Background(), &group.ID, "", model, nil, "", 0)
+				require.Equal(t, map[int64]int{1: 1, 2: 1}, c.probes, "already-full limits must not be probed again when routed selection falls through")
+				if full {
+					require.ErrorIs(t, err, ErrAccountWaitQueueFull)
+					require.Nil(t, res)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, int64(2), res.Account.ID)
+					require.Equal(t, 1, c.count(2))
+					res.WaitPlan.Release()
+					res.WaitPlan.Release()
+					require.Zero(t, c.count(2))
+				}
+				require.Equal(t, 1, c.count(1))
+			}
+		})
+	}
+}
+
+func TestGatewayWaitReservationCleanup(t *testing.T) {
+	account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"max_sessions": 1}}
+	newService := func() (*GatewayService, *queueAdmissionTestCache) {
+		cache := &queueAdmissionTestCache{used: map[int64]int{}, probes: map[int64]int{}}
+		return &GatewayService{concurrencyService: NewConcurrencyService(cache)}, cache
+	}
+	t.Run("cancellation before handler consumes selection", func(t *testing.T) {
+		svc, cache := newService()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var queues accountWaitQueues
+		res, err := queues.try(ctx, svc, account, "", "", time.Second, 3)
+		require.NoError(t, err)
+		require.Equal(t, 1, cache.count(1))
+		cancel()
+		require.Eventually(t, func() bool { return cache.count(1) == 0 }, time.Second, time.Millisecond)
+		res.WaitPlan.Release()
+		require.Zero(t, cache.count(1))
+	})
+	t.Run("redis failure does not decrement an unrelated waiter", func(t *testing.T) {
+		svc, cache := newService()
+		cache.used[1] = 1
+		cache.err = errors.New("redis unavailable")
+		var queues accountWaitQueues
+		res, err := queues.try(context.Background(), svc, account, "", "", time.Second, 3)
+		require.NoError(t, err)
+		res.WaitPlan.Release()
+		require.Equal(t, 1, cache.count(1))
+	})
+	t.Run("session rejection releases reservation", func(t *testing.T) {
+		svc, cache := newService()
+		svc.sessionLimitCache = &rejectingSessionLimitCache{rejectIDs: map[int64]bool{1: true}}
+		ctx := context.WithValue(context.Background(), selectionSessionKey{}, &selectionSessionState{})
+		var queues accountWaitQueues
+		res, err := queues.try(ctx, svc, account, "", "new-session", time.Second, 3)
+		require.NoError(t, err)
+		require.Nil(t, res)
+		require.Zero(t, cache.count(1))
+		require.ErrorIs(t, queues.exhausted(), ErrNoAvailableAccounts)
+	})
+	t.Run("hydration rejection releases reservation", func(t *testing.T) {
+		svc, cache := newService()
+		repo := &failingHydrationAccountRepo{failGetByID: map[int64]error{account.ID: errors.New("hydration failed")}}
+		svc.schedulerSnapshot = NewSchedulerSnapshotService(&snapshotHydrationCache{}, nil, repo, nil, nil)
+		var queues accountWaitQueues
+		res, err := queues.try(context.Background(), svc, account, "", "", time.Second, 3)
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.Zero(t, cache.count(1))
+	})
+	t.Run("fallback can use a higher limit", func(t *testing.T) {
+		svc, cache := newService()
+		cache.used[1] = 2
+		var queues accountWaitQueues
+		for _, limit := range []int{2, 1, 3} {
+			res, err := queues.try(context.Background(), svc, account, "", "", time.Second, limit)
+			require.NoError(t, err)
+			if limit == 3 {
+				require.NotNil(t, res)
+				res.WaitPlan.Release()
+			} else {
+				require.Nil(t, res)
+			}
+		}
+		require.Equal(t, 2, cache.probes[1])
+		require.Equal(t, 2, cache.count(1))
+	})
 }

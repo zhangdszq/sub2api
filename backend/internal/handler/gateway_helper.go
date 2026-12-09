@@ -456,6 +456,13 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 	}
 }
 
+// acquireReservedAccountSlot returns the scheduler's queue place as soon as
+// the wait ends, including timeout, cancellation, and successful admission.
+func (h *ConcurrencyHelper) acquireReservedAccountSlot(c *gin.Context, plan *service.AccountWaitPlan, isStream bool, streamStarted *bool) (func(), error) {
+	defer plan.Release()
+	return h.AcquireAccountSlotWithWaitTimeout(c, plan.AccountID, plan.MaxConcurrency, plan.Timeout, isStream, streamStarted)
+}
+
 // AcquireAccountSlotWithWaitTimeout acquires an account slot with a custom timeout (keeps SSE ping).
 func (h *ConcurrencyHelper) AcquireAccountSlotWithWaitTimeout(c *gin.Context, accountID int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool) (func(), error) {
 	return h.waitForSlotWithPingTimeout(c, "account", accountID, maxConcurrency, timeout, isStream, streamStarted, true)
