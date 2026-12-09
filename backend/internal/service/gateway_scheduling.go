@@ -37,6 +37,7 @@ type legacyAccountChoice struct {
 	sticky           bool
 	routedIDs        []int64
 	capacityFallback bool
+	model            string
 	selection        *AccountSelectionResult
 }
 
@@ -100,6 +101,7 @@ func (s *GatewayService) selectLegacyAccount(ctx context.Context, groupID *int64
 	if err != nil {
 		return nil, err
 	}
+	choice.model = requestedModel
 	if admit != nil && !choice.sticky && choice.IsDualPoolEnabled() && choice.GetPoolTier() == "MAX" && !choice.IsModelDedicatedLane(requestedModel) {
 		restricted := func(a *Account) bool { return s.isStickyAccountUpstreamRestricted(ctx, groupID, a, requestedModel) }
 		choice.capacityFallback = s.hasTemporarilyUnavailablePrimaryPool(ctx, groupID, platform, useMixed, requestedModel, choice.routedIDs, excludedIDs, restricted, choice.Account)
@@ -233,13 +235,18 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				capacityFallback.unavailable(account, model)
 				return nil, nil
 			}
-			if stickyAccountID == account.ID && s.concurrencyService != nil {
+			if stickyAccountID > 0 && stickyAccountID == account.ID && s.concurrencyService != nil {
 				plan, err := waitQueues.reservePlan(ctx, s, account, model, sessionHash, cfg.StickySessionWaitTimeout, cfg.StickySessionMaxWaiting)
 				if err != nil {
 					return nil, err
 				}
 				if plan != nil {
 					return s.hydratedSelectionResult(ctx, account, false, nil, plan), nil
+				}
+				// Sticky session_limit rejection must not re-probe FallbackMaxWaiting on the same account.
+				if !waitQueues.full(account.ID, cfg.StickySessionMaxWaiting) {
+					capacityFallback.unavailable(account, model)
+					return nil, nil
 				}
 			}
 			plan, err := waitQueues.reservePlan(ctx, s, account, model, sessionHash, cfg.FallbackWaitTimeout, cfg.FallbackMaxWaiting)
@@ -260,6 +267,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			return nil, err
 		}
 		stickyHit, legacyFallback = choice.sticky, choice.capacityFallback
+		if choice.model != "" {
+			requestedModel = choice.model
+		}
 		return choice.selection, nil
 	}
 
@@ -303,7 +313,21 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	isChannelRestricted := func(account *Account) bool {
 		return needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel)
 	}
-	channelRestricted = isChannelRestricted
+	var hydratedRestricted map[int64]struct{}
+	markHydratedRestricted := func(accountID int64) {
+		if hydratedRestricted == nil {
+			hydratedRestricted = make(map[int64]struct{})
+		}
+		hydratedRestricted[accountID] = struct{}{}
+		delete(waitQueues.fullLimits, accountID)
+	}
+	isHydratedRestricted := func(accountID int64) bool {
+		_, restricted := hydratedRestricted[accountID]
+		return restricted
+	}
+	channelRestricted = func(account *Account) bool {
+		return isHydratedRestricted(account.ID) || isChannelRestricted(account)
+	}
 
 	// Bind only an admitted, fully hydrated account. Wait plans bind in the
 	// handler after acquiring a slot. Existing routed sticky hits need no write.
@@ -486,28 +510,40 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 									stickyCacheMissReason = "session_limit"
 									// 继续到负载感知选择
 								} else {
-									slog.Debug("sticky.layer1_5_hit",
-										"account_id", stickyAccountID,
-										"session", shortSessionHash(sessionHash),
-										"result", "slot_acquired",
-									)
-									if s.debugModelRoutingEnabled() {
-										logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), stickyAccountID)
+									selected, selectErr := s.newSelectionResult(ctx, stickyAccount, true, result.ReleaseFunc, nil, isChannelRestricted)
+									if errors.Is(selectErr, errHydratedChannelRestricted) {
+										markHydratedRestricted(stickyAccountID)
+										stickyCacheMissReason = "channel_restricted"
+									} else {
+										if selectErr == nil && selected != nil {
+											slog.Debug("sticky.layer1_5_hit",
+												"account_id", stickyAccountID,
+												"session", shortSessionHash(sessionHash),
+												"result", "slot_acquired",
+											)
+											if s.debugModelRoutingEnabled() {
+												logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), stickyAccountID)
+											}
+											stickyHit = true
+										}
+										return selected, selectErr
 									}
-									stickyHit = true
-									return s.newSelectionResult(ctx, stickyAccount, true, result.ReleaseFunc, nil, isChannelRestricted)
 								}
 							}
 
 							if stickyCacheMissReason == "" {
 								selected, err := waitQueues.try(ctx, s, stickyAccount, requestedModel, sessionHash, cfg.StickySessionWaitTimeout, cfg.StickySessionMaxWaiting, isChannelRestricted)
-								if selected != nil || err != nil {
+								if errors.Is(err, errHydratedChannelRestricted) {
+									markHydratedRestricted(stickyAccountID)
+									stickyCacheMissReason = "channel_restricted"
+								} else if selected != nil || err != nil {
 									stickyHit = selected != nil
 									return selected, err
-								}
-								stickyCacheMissReason = "session_limit"
-								if waitQueues.full(stickyAccountID, cfg.StickySessionMaxWaiting) {
-									stickyCacheMissReason = "wait_queue_full"
+								} else {
+									stickyCacheMissReason = "session_limit"
+									if waitQueues.full(stickyAccountID, cfg.StickySessionMaxWaiting) {
+										stickyCacheMissReason = "wait_queue_full"
+									}
 								}
 							}
 							// 粘性账号槽位满且等待队列已满，继续使用负载感知选择
@@ -538,6 +574,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			// 2. 批量获取负载信息（按风控闸门先过滤路由候选）
 			filteredRoutingCandidates := make([]*Account, 0, len(routingCandidates))
 			for _, acc := range routingCandidates {
+				if isHydratedRestricted(acc.ID) {
+					continue
+				}
 				if acc.IsAllowedByDualPoolRiskGate(ctx) {
 					filteredRoutingCandidates = append(filteredRoutingCandidates, acc)
 				}
@@ -584,10 +623,15 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 							capacityFallback.unavailable(selected.account, requestedModel)
 							result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
 						} else {
-							if s.debugModelRoutingEnabled() {
+							selectedRes, selectErr := s.newSelectionResult(ctx, selected.account, true, result.ReleaseFunc, nil, isChannelRestricted)
+							if errors.Is(selectErr, errHydratedChannelRestricted) {
+								markHydratedRestricted(selected.account.ID)
+								continue
+							}
+							if selectErr == nil && selectedRes != nil && s.debugModelRoutingEnabled() {
 								logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), selected.account.ID)
 							}
-							return s.newSelectionResult(ctx, selected.account, true, result.ReleaseFunc, nil, isChannelRestricted)
+							return selectedRes, selectErr
 						}
 					} else if err == nil {
 						capacityFallback.unavailable(selected.account, requestedModel)
@@ -596,10 +640,23 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 				// 5. 所有路由账号槽位满，按相同的分层策略（有效优先级 → 负载率 → 容量加权/LRU+本地新鲜度）
 				// 选择等待计划目标，避免等待队列全部扎堆打满单个直连小号的 MaxWaiting 限额。
-				waitOrder := s.newSchedulingOrder(routingAvailable, requestedModel, schedulingOrderOptions{queueLimit: cfg.StickySessionMaxWaiting})
+				routingWaitCandidates := routingAvailable
+				if len(hydratedRestricted) > 0 {
+					routingWaitCandidates = make([]accountWithLoad, 0, len(routingAvailable))
+					for _, item := range routingAvailable {
+						if !isHydratedRestricted(item.account.ID) {
+							routingWaitCandidates = append(routingWaitCandidates, item)
+						}
+					}
+				}
+				waitOrder := s.newSchedulingOrder(routingWaitCandidates, requestedModel, schedulingOrderOptions{queueLimit: cfg.StickySessionMaxWaiting})
 				defer waitOrder.close()
 				for candidate := waitOrder.next(); candidate != nil; candidate = waitOrder.next() {
 					selected, err := waitQueues.try(ctx, s, candidate.account, requestedModel, sessionHash, cfg.StickySessionWaitTimeout, cfg.StickySessionMaxWaiting, isChannelRestricted)
+					if errors.Is(err, errHydratedChannelRestricted) {
+						markHydratedRestricted(candidate.account.ID)
+						continue
+					}
 					if selected != nil || err != nil {
 						return selected, err
 					}
@@ -660,25 +717,40 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 				if !clearSticky && riskGateAllowed && platformOK && profitOK && modelSupported && channelOK && modelSchedulable && quotaOK && windowCostOK && rpmOK && schedulable {
 					effConc := account.GetEffectiveConcurrencyForModel(requestedModel)
+					skipStickyWait := false
 					result, err := s.tryAcquireAccountSlot(ctx, accountID, effConc)
 					if err == nil && result.Acquired {
 						// 会话数量限制检查
 						if !s.checkAndRegisterSession(ctx, account, sessionHash) {
 							result.ReleaseFunc() // 释放槽位，继续到 Layer 2
+							skipStickyWait = true
 							slog.Debug("sticky.layer1_5_no_routing_miss",
 								"account_id", accountID,
 								"reason", "session_limit",
 								"session", shortSessionHash(sessionHash),
 							)
 						} else {
-							slog.Debug("sticky.layer1_5_no_routing_hit",
-								"account_id", accountID,
-								"session", shortSessionHash(sessionHash),
-								"result", "slot_acquired",
-							)
-							refreshSticky = true
-							stickyHit = true
-							return s.newSelectionResult(ctx, account, true, result.ReleaseFunc, nil, isChannelRestricted)
+							selected, selectErr := s.newSelectionResult(ctx, account, true, result.ReleaseFunc, nil, isChannelRestricted)
+							if errors.Is(selectErr, errHydratedChannelRestricted) {
+								markHydratedRestricted(accountID)
+								skipStickyWait = true
+								slog.Debug("sticky.layer1_5_no_routing_miss",
+									"account_id", accountID,
+									"reason", "channel_restricted",
+									"session", shortSessionHash(sessionHash),
+								)
+							} else {
+								if selectErr == nil && selected != nil {
+									slog.Debug("sticky.layer1_5_no_routing_hit",
+										"account_id", accountID,
+										"session", shortSessionHash(sessionHash),
+										"result", "slot_acquired",
+									)
+									refreshSticky = true
+									stickyHit = true
+								}
+								return selected, selectErr
+							}
 						}
 					} else {
 						slog.Debug("sticky.layer1_5_no_routing_slot_busy",
@@ -687,10 +759,19 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 						)
 					}
 
-					selected, err := waitQueues.try(ctx, s, account, requestedModel, sessionHash, cfg.StickySessionWaitTimeout, cfg.StickySessionMaxWaiting, isChannelRestricted)
-					if selected != nil || err != nil {
-						stickyHit = selected != nil
-						return selected, err
+					if !skipStickyWait {
+						selected, err := waitQueues.try(ctx, s, account, requestedModel, sessionHash, cfg.StickySessionWaitTimeout, cfg.StickySessionMaxWaiting, isChannelRestricted)
+						if errors.Is(err, errHydratedChannelRestricted) {
+							markHydratedRestricted(accountID)
+							slog.Debug("sticky.layer1_5_no_routing_miss",
+								"account_id", accountID,
+								"reason", "channel_restricted",
+								"session", shortSessionHash(sessionHash),
+							)
+						} else if selected != nil || err != nil {
+							stickyHit = selected != nil
+							return selected, err
+						}
 					}
 				} else if !clearSticky {
 					slog.Debug("sticky.layer1_5_no_routing_miss",
@@ -734,7 +815,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	channelRestrictedCount := 0
 	for i := range accounts {
 		acc := &accounts[i]
-		if isExcluded(acc.ID) {
+		if isExcluded(acc.ID) || isHydratedRestricted(acc.ID) {
 			continue
 		}
 		// Scheduler snapshots can be temporarily stale (bucket rebuild is throttled);
@@ -795,11 +876,11 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		if len(waitQueues.fullLimits) != 0 {
 			return nil, ErrAccountWaitQueueFull
 		}
-		if channelRestrictedCount > 0 {
+		if totalRestricted := channelRestrictedCount + len(hydratedRestricted); totalRestricted > 0 {
 			slog.Warn("channel pricing restriction blocked request",
 				"group_id", derefGroupID(groupID),
 				"model", requestedModel,
-				"restricted_accounts", channelRestrictedCount,
+				"restricted_accounts", totalRestricted,
 				"total_accounts", len(accounts))
 			return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
 		}
@@ -817,7 +898,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 	loadMap, err := s.concurrencyService.GetAccountsLoadBatch(ctx, accountLoads)
 	if err != nil {
-		if result, ok, legacyErr := s.tryAcquireByLegacyOrder(ctx, candidates, sessionHash, preferOAuth, requestedModel, &capacityFallback, isChannelRestricted); legacyErr != nil {
+		if result, ok, legacyErr := s.tryAcquireByLegacyOrder(ctx, candidates, sessionHash, preferOAuth, requestedModel, &capacityFallback, isChannelRestricted, markHydratedRestricted); legacyErr != nil {
 			return nil, legacyErr
 		} else if ok {
 			return result, nil
@@ -856,7 +937,12 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				if !s.checkAndRegisterSession(ctx, selected.account, sessionHash) {
 					result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
 				} else {
-					return s.newSelectionResult(ctx, selected.account, true, result.ReleaseFunc, nil, isChannelRestricted)
+					selectedRes, selectErr := s.newSelectionResult(ctx, selected.account, true, result.ReleaseFunc, nil, isChannelRestricted)
+					if errors.Is(selectErr, errHydratedChannelRestricted) {
+						markHydratedRestricted(selected.account.ID)
+						continue
+					}
+					return selectedRes, selectErr
 				}
 			}
 
@@ -869,6 +955,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	// ============ Layer 3: 兜底排队 ============
 	waitCandidates := make([]accountWithLoad, 0, len(candidates))
 	for _, acc := range candidates {
+		if isHydratedRestricted(acc.ID) {
+			continue
+		}
 		waitCandidates = append(waitCandidates, accountWithLoad{account: acc, loadInfo: loadMap[acc.ID]})
 	}
 	order := s.newSchedulingOrder(waitCandidates, requestedModel, schedulingOrderOptions{
@@ -880,11 +969,34 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	defer order.close()
 	for candidate := order.next(); candidate != nil; candidate = order.next() {
 		selected, err := waitQueues.try(ctx, s, candidate.account, requestedModel, sessionHash, cfg.FallbackWaitTimeout, cfg.FallbackMaxWaiting, isChannelRestricted)
+		if errors.Is(err, errHydratedChannelRestricted) {
+			markHydratedRestricted(candidate.account.ID)
+			continue
+		}
 		if selected != nil || err != nil {
 			return selected, err
 		}
 	}
-	return nil, waitQueues.exhausted()
+	if err := waitQueues.exhausted(); errors.Is(err, ErrAccountWaitQueueFull) {
+		return nil, err
+	}
+	allCandidatesRestricted := true
+	for _, acc := range candidates {
+		if !isHydratedRestricted(acc.ID) {
+			allCandidatesRestricted = false
+			break
+		}
+	}
+	if allCandidatesRestricted && (channelRestrictedCount > 0 || len(hydratedRestricted) > 0) {
+		totalRestricted := channelRestrictedCount + len(hydratedRestricted)
+		slog.Warn("channel pricing restriction blocked request",
+			"group_id", derefGroupID(groupID),
+			"model", requestedModel,
+			"restricted_accounts", totalRestricted,
+			"total_accounts", len(accounts))
+		return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
+	}
+	return nil, ErrNoAvailableAccounts
 }
 
 // accountWaitQueues remembers authoritative rejections within one selection.
@@ -949,7 +1061,7 @@ func (q *accountWaitQueues) reservePlan(ctx context.Context, s *GatewayService, 
 	return plan, nil
 }
 
-func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates []*Account, sessionHash string, preferOAuth bool, requestedModel string, capacityFallback *dualPoolCapacityFallback, isRestricted func(*Account) bool) (*AccountSelectionResult, bool, error) {
+func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates []*Account, sessionHash string, preferOAuth bool, requestedModel string, capacityFallback *dualPoolCapacityFallback, isRestricted func(*Account) bool, onRestricted func(int64)) (*AccountSelectionResult, bool, error) {
 	available := make([]accountWithLoad, 0, len(candidates))
 	for _, acc := range candidates {
 		available = append(available, accountWithLoad{account: acc})
@@ -969,6 +1081,12 @@ func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates
 				result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
 			} else {
 				selection, err := s.newSelectionResult(ctx, acc, true, result.ReleaseFunc, nil, isRestricted)
+				if errors.Is(err, errHydratedChannelRestricted) {
+					if onRestricted != nil {
+						onRestricted(acc.ID)
+					}
+					continue
+				}
 				if err != nil {
 					return nil, false, err
 				}
@@ -1871,7 +1989,8 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 	allowed, pending, err := s.sessionLimitCache.ReserveSession(ctx, account.ID, sessionID, maxSessions, idleTimeout, lease.owner)
 	if err != nil {
 		// An interrupted Redis response may already have acquired the slot.
-		lease.finish(false)
+		// Release asynchronously so fail-open requests never stall inline during Redis outages.
+		go lease.finish(false)
 		return true
 	}
 	if pending {
@@ -1970,11 +2089,25 @@ func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Ac
 	return hydrated, nil
 }
 
+var errHydratedChannelRestricted = errors.New("channel pricing restriction after account hydration")
+
+func (s *GatewayService) releasePendingSession(ctx context.Context, accountID int64) {
+	state, _ := ctx.Value(selectionSessionKey{}).(*selectionSessionState)
+	if state == nil || state.pending == nil {
+		return
+	}
+	if accountID > 0 && state.pending.accountID != accountID {
+		return
+	}
+	state.pending.finish(false)
+	state.pending = nil
+}
+
 func (s *GatewayService) newSelectionResult(ctx context.Context, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan, isRestricted func(*Account) bool) (*AccountSelectionResult, error) {
 	hydrated, err := s.hydrateSelectedAccount(ctx, account)
 	// The full account can map to a different upstream model from the snapshot.
 	if err == nil && hydrated != nil && isRestricted != nil && isRestricted(hydrated) {
-		err = fmt.Errorf("%w (channel pricing restriction after account hydration)", ErrNoAvailableAccounts)
+		err = errHydratedChannelRestricted
 	}
 	if err != nil {
 		waitPlan.Release()
@@ -1982,6 +2115,9 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, account *Accoun
 		// 已从 Redis 占用的槽位会一直泄漏到 TTL 到期。
 		if release != nil {
 			release()
+		}
+		if account != nil {
+			s.releasePendingSession(ctx, account.ID)
 		}
 		return nil, err
 	}

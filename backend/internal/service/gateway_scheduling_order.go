@@ -61,8 +61,7 @@ func (o *schedulingOrder) next() *accountWithLoad {
 		if o.tierRemaining == 0 {
 			// Refresh the entire equal-capacity tier on entry. This covers
 			// simultaneous failover to a lower-priority or higher-load tier.
-			for window < len(rows) && rows[window].localTier == rows[0].localTier &&
-				(!o.options.soonestReset || resetEligible(rows[window]) == resetEligible(rows[0])) {
+			for window < len(rows) && rows[window].localTier == rows[0].localTier {
 				window++
 			}
 			o.tierRemaining = window
@@ -117,7 +116,7 @@ func (o *schedulingOrder) close() {
 	}
 	f := o.freshness
 	f.mu.Lock()
-	if f.pending[o.held] == 1 {
+	if f.pending[o.held] <= 1 {
 		delete(f.pending, o.held)
 	} else {
 		f.pending[o.held]--

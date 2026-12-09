@@ -152,6 +152,45 @@ func TestSchedulingOrder_RetryRestoresSoonestResetAfterMixedTier(t *testing.T) {
 	require.Equal(t, []int64{1, 2, 4, 3}, ids)
 }
 
+func TestSchedulingOrder_MixedSoonestResetTierRefreshesPendingOnRetry(t *testing.T) {
+	// Alternating OAuth + APIKey accounts in the same equal-weight, equal-load
+	// priority tier (where soonestReset does NOT apply) must still refresh live
+	// pending claims across the whole tier when concurrent retries enter it.
+	t1 := time.Unix(10, 0)
+	t2 := time.Unix(20, 0)
+	t3 := time.Unix(30, 0)
+	t4 := time.Unix(40, 0)
+	rows := []accountWithLoad{
+		{account: &Account{ID: 1, Priority: 0}},
+		{account: &Account{ID: 2, Priority: 1, Concurrency: 5, Type: AccountTypeOAuth, LastUsedAt: &t1}, loadInfo: &AccountLoadInfo{LoadRate: 0}},
+		{account: &Account{ID: 3, Priority: 1, Concurrency: 5, Type: AccountTypeAPIKey, LastUsedAt: &t2}, loadInfo: &AccountLoadInfo{LoadRate: 0}},
+		{account: &Account{ID: 4, Priority: 1, Concurrency: 5, Type: AccountTypeOAuth, LastUsedAt: &t3}, loadInfo: &AccountLoadInfo{LoadRate: 0}},
+		{account: &Account{ID: 5, Priority: 1, Concurrency: 5, Type: AccountTypeAPIKey, LastUsedAt: &t4}, loadInfo: &AccountLoadInfo{LoadRate: 0}},
+	}
+	s := &GatewayService{}
+	o1 := s.newSchedulingOrder(rows, "", schedulingOrderOptions{soonestReset: true})
+	defer o1.close()
+	o2 := s.newSchedulingOrder(rows, "", schedulingOrderOptions{soonestReset: true})
+	defer o2.close()
+	o3 := s.newSchedulingOrder(rows, "", schedulingOrderOptions{soonestReset: true})
+	defer o3.close()
+	o4 := s.newSchedulingOrder(rows, "", schedulingOrderOptions{soonestReset: true})
+	defer o4.close()
+
+	// All 4 fail on priority 0 (account 1) and fall over into priority 1 concurrently.
+	for _, o := range []*schedulingOrder{o1, o2, o3, o4} {
+		require.EqualValues(t, 1, o.next().account.ID)
+	}
+	seen := map[int64]bool{}
+	for _, o := range []*schedulingOrder{o1, o2, o3, o4} {
+		picked := o.next()
+		require.NotNil(t, picked)
+		seen[picked.account.ID] = true
+	}
+	require.Equal(t, map[int64]bool{2: true, 3: true, 4: true, 5: true}, seen,
+		"mixed equal-weight tier with soonestReset=true must spread concurrent retries across all 4 accounts")
+}
+
 func BenchmarkSchedulingOrder(b *testing.B) {
 	for _, n := range []int{64, 256, 1024, 4096} {
 		items := make([]accountWithLoad, n)

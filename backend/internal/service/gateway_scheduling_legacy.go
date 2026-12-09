@@ -61,7 +61,7 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 		} else {
 			s.recordLocalSelection(account.ID)
 		}
-		if !sticky && sessionHash != "" && s.cache != nil {
+		if !sticky && (admit == nil || selection.Acquired) && sessionHash != "" && s.cache != nil {
 			if err := s.bindGatewayStickySessionForAccountDuringSelection(ctx, groupID, sessionHash, selection.Account); err != nil {
 				logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, account.ID, err)
 			}

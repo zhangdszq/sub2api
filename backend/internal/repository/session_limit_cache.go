@@ -87,11 +87,13 @@ var (
 		local now = tonumber(redis.call('TIME')[1])
 		local score = tonumber(redis.call('ZSCORE', key, session))
 		if score and score ~= math.floor(score) then
-			if ARGV[3] == '1' and expiry > now then
+			if ARGV[3] == '1' then
 				-- Preserve last admission time, including concurrent refreshes.
 				redis.call('ZADD', key, math.ceil(score), session)
+				redis.call('UNLINK', owners)
 			elseif redis.call('ZCOUNT', owners, '(' .. now, '+inf') == 0 then
 				redis.call('ZREM', key, session)
+				redis.call('UNLINK', owners)
 			end
 		end
 		return 1
@@ -112,10 +114,14 @@ var (
 		local timeResult = redis.call('TIME')
 		local now = tonumber(timeResult[1])
 
-		-- 检查会话是否存在
-		local exists = redis.call('ZSCORE', key, sessionUUID)
-		if exists ~= false then
-			redis.call('ZADD', key, now, sessionUUID)
+		-- 仅刷新仍在活跃窗口内的会话，且保留未提交占位的 .5 标记，避免复活已过期会话或提前转正
+		local score = tonumber(redis.call('ZSCORE', key, sessionUUID))
+		if score and score > now - idleTimeout then
+			local value = now
+			if score ~= math.floor(score) then
+				value = now - 0.5
+			end
+			redis.call('ZADD', key, value, sessionUUID)
 			redis.call('EXPIRE', key, idleTimeout + 60)
 		end
 		return 1

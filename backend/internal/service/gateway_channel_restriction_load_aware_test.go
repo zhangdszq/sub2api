@@ -284,61 +284,197 @@ func TestLoadAwareHydratedChannelRestriction(t *testing.T) {
 		{name: "routed_sticky_slot", routed: true, sticky: true},
 		{name: "load_read_error", loadError: true},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			var routes map[string][]int64
-			if test.routed {
-				routes = map[string][]int64{model: {1}}
-			}
-			bindings := map[string]int64{}
-			if test.sticky {
-				bindings["session"] = 1
-			}
-			f := newLoadAwareRestrictionFixture(t, true, bindings, routes)
-			f.svc.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
-			f.svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 3
-			sticky := &channelRecheckSticky{mockGatewayCacheForPlatform: f.cache}
-			f.svc.cache = sticky
-			cs := &channelRecheckConcurrency{queueAdmissionTestCache: &queueAdmissionTestCache{mockConcurrencyCache: f.concurrencyCache, used: map[int64]int{}, probes: map[int64]int{}}}
-			if test.wait {
-				cs.acquireResults = map[int64]bool{1: false, 2: false}
-			}
-			if test.loadError {
-				cs.loadBatchErr = errors.New("load read unavailable")
+		for _, mode := range []string{"failover_to_healthy", "all_restricted"} {
+			t.Run(test.name+"/"+mode, func(t *testing.T) {
+				var routes map[string][]int64
+				if test.routed {
+					routes = map[string][]int64{model: {1}}
+				}
+				bindings := map[string]int64{}
+				if test.sticky {
+					bindings["session"] = 1
+				}
+				f := newLoadAwareRestrictionFixture(t, true, bindings, routes)
+				f.svc.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
+				f.svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 3
+				sticky := &channelRecheckSticky{mockGatewayCacheForPlatform: f.cache}
+				f.svc.cache = sticky
+				cs := &channelRecheckConcurrency{queueAdmissionTestCache: &queueAdmissionTestCache{mockConcurrencyCache: f.concurrencyCache, used: map[int64]int{}, probes: map[int64]int{}}}
+				if test.wait {
+					cs.acquireResults = map[int64]bool{1: false, 2: false}
+				}
+				if test.loadError {
+					cs.loadBatchErr = errors.New("load read unavailable")
+				}
+				f.svc.concurrencyService = NewConcurrencyService(cs)
+				sessions := &recordingSessionReservation{}
+				f.svc.sessionLimitCache = sessions
+				accounts := f.svc.accountRepo.(*mockAccountRepoForPlatform).accountsByID
+				accounts[1].Type = AccountTypeOAuth
+				accounts[1].Extra = map[string]any{"max_sessions": 3}
+				stale := *accounts[1]
+				stale.Credentials = accounts[2].Credentials
+				f.svc.schedulerSnapshot = NewSchedulerSnapshotService(&snapshotHydrationCache{
+					snapshot: []*Account{&stale, accounts[2]}, accounts: accounts,
+				}, nil, nil, nil, nil)
+
+				var excluded map[int64]struct{}
+				if mode == "all_restricted" {
+					excluded = map[int64]struct{}{2: {}}
+				}
+
+				got, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "session", model, excluded, "", 0)
+				if mode == "failover_to_healthy" {
+					require.NoError(t, err)
+					require.NotNil(t, got)
+					require.NotNil(t, got.Account)
+					require.Equal(t, int64(2), got.Account.ID, "hydrated 渠道受限账号释放后应继续回退到健康账号")
+					if got.WaitPlan != nil {
+						t.Cleanup(got.WaitPlan.Release)
+					}
+					if got.ReleaseFunc != nil {
+						t.Cleanup(got.ReleaseFunc)
+					}
+					require.NotEmpty(t, sessions.reserved)
+					require.Equal(t, sessions.reserved, sessions.released)
+					require.False(t, sessions.served)
+					require.Zero(t, cs.count(1))
+					if test.wait {
+						require.Equal(t, 1, cs.probes[1])
+						require.Equal(t, 1, cs.count(2))
+						require.Zero(t, cs.releases)
+						require.False(t, got.Acquired)
+					} else {
+						require.Equal(t, 1, cs.releases)
+						require.True(t, got.Acquired)
+						require.Equal(t, int64(2), bindings["session"], "回退拿到槽位后粘性会话应重新绑定到健康账号")
+					}
+					require.Zero(t, sticky.refreshes)
+					_, fresh := f.svc.selectionFreshness.lookup(1, time.Now())
+					require.False(t, fresh)
+					return
+				}
+
+				require.ErrorIs(t, err, ErrNoAvailableAccounts)
+				require.ErrorContains(t, err, "channel pricing restriction")
+				require.Nil(t, got)
+				require.NotEmpty(t, sessions.reserved)
+				require.Equal(t, sessions.reserved, sessions.released)
+				require.False(t, sessions.served)
+				require.Zero(t, cs.count(1))
+				if test.wait {
+					require.Equal(t, 1, cs.probes[1])
+					require.Zero(t, cs.releases)
+				} else {
+					require.Equal(t, 1, cs.releases)
+				}
+				require.Zero(t, sticky.refreshes)
+				if test.sticky {
+					require.Equal(t, int64(1), bindings["session"])
+				} else {
+					require.Empty(t, bindings)
+				}
+				_, fresh := f.svc.selectionFreshness.lookup(1, time.Now())
+				require.False(t, fresh)
+			})
+		}
+	}
+}
+
+func TestLayer15StickySessionLimitDoesNotProbeStickyWaitQueue(t *testing.T) {
+	const model = "claude-fable-5-1"
+	for _, allRejected := range []bool{false, true} {
+		name := "fallthrough_to_layer2"
+		if allRejected {
+			name = "no_double_probe_on_all_rejected"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newLoadAwareRestrictionFixture(t, false, map[string]int64{"sticky-sess": 1}, nil)
+			f.svc.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 1
+			f.svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 1
+			accounts := f.svc.accountRepo.(*mockAccountRepoForPlatform).accounts
+			accounts[0].Type = AccountTypeOAuth
+			accounts[0].Extra = map[string]any{"max_sessions": 1}
+			accounts[1].Type = AccountTypeOAuth
+			accounts[1].Extra = map[string]any{"max_sessions": 1}
+			cs := &queueAdmissionTestCache{
+				mockConcurrencyCache: f.concurrencyCache,
+				used:                 map[int64]int{1: 1}, // sticky wait queue is already full
+				probes:               map[int64]int{},
 			}
 			f.svc.concurrencyService = NewConcurrencyService(cs)
-			sessions := &recordingSessionReservation{}
-			f.svc.sessionLimitCache = sessions
-			accounts := f.svc.accountRepo.(*mockAccountRepoForPlatform).accountsByID
-			accounts[1].Type = AccountTypeOAuth
-			accounts[1].Extra = map[string]any{"max_sessions": 3}
-			stale := *accounts[1]
-			stale.Credentials = accounts[2].Credentials
-			f.svc.schedulerSnapshot = NewSchedulerSnapshotService(&snapshotHydrationCache{
-				snapshot: []*Account{&stale, accounts[2]}, accounts: accounts,
-			}, nil, nil, nil, nil)
+			rejectIDs := map[int64]bool{1: true}
+			if allRejected {
+				rejectIDs[2] = true
+			}
+			f.svc.sessionLimitCache = &rejectingSessionLimitCache{rejectIDs: rejectIDs}
 
-			got, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "session", model, nil, "", 0)
-			require.ErrorIs(t, err, ErrNoAvailableAccounts)
-			require.ErrorContains(t, err, "channel pricing restriction")
-			require.Nil(t, got)
-			require.NotEmpty(t, sessions.reserved)
-			require.Equal(t, sessions.reserved, sessions.released)
-			require.False(t, sessions.served)
-			require.Zero(t, cs.count(1))
-			if test.wait {
-				require.Equal(t, 1, cs.probes[1])
-				require.Zero(t, cs.releases)
-			} else {
-				require.Equal(t, 1, cs.releases)
+			res, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "sticky-sess", model, nil, "", 0)
+			if allRejected {
+				require.Nil(t, res)
+				require.ErrorIs(t, err, ErrAccountWaitQueueFull)
+				require.Equal(t, 1, cs.probes[1], "仅应在 Layer 3 探测一次，Layer 1.5 不应对因 session_limit 被拒的粘性账号探测等待队列")
+				return
 			}
-			require.Zero(t, sticky.refreshes)
-			if test.sticky {
-				require.Equal(t, int64(1), bindings["session"])
-			} else {
-				require.Empty(t, bindings)
-			}
-			_, fresh := f.svc.selectionFreshness.lookup(1, time.Now())
-			require.False(t, fresh)
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			require.Equal(t, int64(2), res.Account.ID)
+			require.Zero(t, cs.probes[1], "Layer 1.5 粘性账号因 session_limit 被拒后不应探测其等待队列")
 		})
 	}
+}
+
+func TestLoadBatchDisabledStickySessionLimitDoesNotDoubleProbe(t *testing.T) {
+	const model = "claude-fable-5-1"
+	f := newLoadAwareRestrictionFixture(t, false, map[string]int64{"sticky-sess": 1}, nil)
+	f.svc.cfg.Gateway.Scheduling.LoadBatchEnabled = false
+	f.svc.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 2
+	f.svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 5
+	accounts := f.svc.accountRepo.(*mockAccountRepoForPlatform).accountsByID
+	for _, a := range accounts {
+		a.Type = AccountTypeOAuth
+		a.Extra = map[string]any{"max_sessions": 1}
+		a.AccountGroups = []AccountGroup{{GroupID: f.groupID, AccountID: a.ID}}
+	}
+	cs := &queueAdmissionTestCache{
+		mockConcurrencyCache: f.concurrencyCache,
+		used:                 map[int64]int{},
+		probes:               map[int64]int{},
+	}
+	cs.acquireResults = map[int64]bool{1: false, 2: true}
+	f.svc.concurrencyService = NewConcurrencyService(cs)
+	f.svc.sessionLimitCache = &rejectingSessionLimitCache{rejectIDs: map[int64]bool{1: true}}
+
+	res, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "sticky-sess", model, nil, "", 0)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, int64(2), res.Account.ID)
+	require.Equal(t, 1, cs.probes[1], "LoadBatchEnabled=false 下粘性账号因 session_limit 拒绝时不应再用 FallbackMaxWaiting 二次探测")
+	require.Zero(t, cs.count(1))
+}
+
+func TestLoadBatchDisabledWaitPlanDoesNotBindStickySession(t *testing.T) {
+	const model = "claude-fable-5-1"
+	bindings := map[string]int64{}
+	f := newLoadAwareRestrictionFixture(t, false, bindings, nil)
+	f.svc.cfg.Gateway.Scheduling.LoadBatchEnabled = false
+	f.svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 2
+	for _, a := range f.svc.accountRepo.(*mockAccountRepoForPlatform).accountsByID {
+		a.AccountGroups = []AccountGroup{{GroupID: f.groupID, AccountID: a.ID}}
+	}
+	cs := &queueAdmissionTestCache{
+		mockConcurrencyCache: f.concurrencyCache,
+		used:                 map[int64]int{},
+		probes:               map[int64]int{},
+	}
+	cs.acquireResults = map[int64]bool{1: false, 2: false}
+	f.svc.concurrencyService = NewConcurrencyService(cs)
+
+	res, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "wait-only", model, nil, "", 0)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.False(t, res.Acquired)
+	require.NotNil(t, res.WaitPlan)
+	t.Cleanup(res.WaitPlan.Release)
+	require.Empty(t, bindings, "未拿到槽位的等待计划不得提前写入粘性会话绑定")
 }

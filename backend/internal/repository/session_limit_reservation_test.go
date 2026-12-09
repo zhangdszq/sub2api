@@ -72,4 +72,41 @@ func TestSessionLimitReservationOwnership(t *testing.T) {
 	server.SetTime(now.Add(130 * time.Second))
 	finish("a", "survivor", false)
 	reserve("b", "next", true, true)
+
+	// A late-succeeding owner (expiry <= now) in the same generation must commit,
+	// never fall into the failure branch and evict a live sibling-refreshed session.
+	t0 := now.Add(5 * time.Minute)
+	server.SetTime(t0)
+	reserve("c", "late-ok", true, true)
+	server.SetTime(t0.Add(50 * time.Second))
+	reserve("c", "sibling", true, true)
+	server.SetTime(t0.Add(55 * time.Second))
+	finish("c", "sibling", false)
+	server.SetTime(t0.Add(65 * time.Second))
+	finish("c", "late-ok", true)
+	active, err := cache.IsSessionActive(ctx, 42, "c")
+	require.NoError(t, err)
+	require.True(t, active, "successful completion must commit and preserve active session")
+	reserve("d", "blocked", false, false)
+
+	// RefreshSession preserves provisional .5 state (does not prematurely commit)
+	// and never resurrects a lazily-retained expired session.
+	t1 := now.Add(10 * time.Minute)
+	server.SetTime(t1)
+	reserve("d", "prov", true, true)
+	server.SetTime(t1.Add(20 * time.Second))
+	require.NoError(t, cache.RefreshSession(ctx, 42, "d", time.Minute))
+	finish("d", "prov", false)
+	active, err = cache.IsSessionActive(ctx, 42, "d")
+	require.NoError(t, err)
+	require.False(t, active, "RefreshSession must not prematurely commit a provisional session")
+
+	server.SetTime(t1.Add(30 * time.Second))
+	reserve("e", "ok", true, true)
+	finish("e", "ok", true)
+	server.SetTime(t1.Add(95 * time.Second)) // past 60s idle timeout, lazily retained in ZSET
+	require.NoError(t, cache.RefreshSession(ctx, 42, "e", time.Minute))
+	active, err = cache.IsSessionActive(ctx, 42, "e")
+	require.NoError(t, err)
+	require.False(t, active, "RefreshSession must not resurrect a lazily-retained expired session")
 }
