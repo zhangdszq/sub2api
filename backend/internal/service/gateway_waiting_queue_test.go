@@ -212,7 +212,7 @@ func TestGatewayWaitReservationCleanup(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		var queues accountWaitQueues
-		res, err := queues.try(ctx, svc, account, "", "", time.Second, 3)
+		res, err := queues.try(ctx, svc, account, "", "", time.Second, 3, nil)
 		require.NoError(t, err)
 		require.Equal(t, 1, cache.count(1))
 		cancel()
@@ -225,7 +225,7 @@ func TestGatewayWaitReservationCleanup(t *testing.T) {
 		cache.used[1] = 1
 		cache.err = errors.New("redis unavailable")
 		var queues accountWaitQueues
-		res, err := queues.try(context.Background(), svc, account, "", "", time.Second, 3)
+		res, err := queues.try(context.Background(), svc, account, "", "", time.Second, 3, nil)
 		require.NoError(t, err)
 		res.WaitPlan.Release()
 		require.Equal(t, 1, cache.count(1))
@@ -235,7 +235,7 @@ func TestGatewayWaitReservationCleanup(t *testing.T) {
 		svc.sessionLimitCache = &rejectingSessionLimitCache{rejectIDs: map[int64]bool{1: true}}
 		ctx := context.WithValue(context.Background(), selectionSessionKey{}, &selectionSessionState{})
 		var queues accountWaitQueues
-		res, err := queues.try(ctx, svc, account, "", "new-session", time.Second, 3)
+		res, err := queues.try(ctx, svc, account, "", "new-session", time.Second, 3, nil)
 		require.NoError(t, err)
 		require.Nil(t, res)
 		require.Zero(t, cache.count(1))
@@ -246,7 +246,7 @@ func TestGatewayWaitReservationCleanup(t *testing.T) {
 		repo := &failingHydrationAccountRepo{failGetByID: map[int64]error{account.ID: errors.New("hydration failed")}}
 		svc.schedulerSnapshot = NewSchedulerSnapshotService(&snapshotHydrationCache{}, nil, repo, nil, nil)
 		var queues accountWaitQueues
-		res, err := queues.try(context.Background(), svc, account, "", "", time.Second, 3)
+		res, err := queues.try(context.Background(), svc, account, "", "", time.Second, 3, nil)
 		require.Error(t, err)
 		require.Nil(t, res)
 		require.Zero(t, cache.count(1))
@@ -256,7 +256,7 @@ func TestGatewayWaitReservationCleanup(t *testing.T) {
 		cache.used[1] = 2
 		var queues accountWaitQueues
 		for _, limit := range []int{2, 1, 3} {
-			res, err := queues.try(context.Background(), svc, account, "", "", time.Second, limit)
+			res, err := queues.try(context.Background(), svc, account, "", "", time.Second, limit, nil)
 			require.NoError(t, err)
 			if limit == 3 {
 				require.NotNil(t, res)

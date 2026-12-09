@@ -4,7 +4,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/stretchr/testify/require"
@@ -245,4 +247,98 @@ func TestLegacySchedulingRechecksUpdatedUpstreamMapping(t *testing.T) {
 	t.Cleanup(selected.ReleaseFunc)
 	require.Equal(t, int64(2), selected.Account.ID)
 	require.Equal(t, 1, f.concurrencyCache.acquireAccountCalls)
+}
+
+type channelRecheckConcurrency struct {
+	*queueAdmissionTestCache
+	releases int
+}
+
+func (c *channelRecheckConcurrency) ReleaseAccountSlot(context.Context, int64, string) error {
+	c.releases++
+	return nil
+}
+
+type channelRecheckSticky struct {
+	*mockGatewayCacheForPlatform
+	refreshes int
+}
+
+func (c *channelRecheckSticky) RefreshSessionTTL(context.Context, int64, string, time.Duration) error {
+	c.refreshes++
+	return nil
+}
+
+func TestLoadAwareHydratedChannelRestriction(t *testing.T) {
+	const model = "claude-fable-5-1"
+	for _, test := range []struct {
+		name                            string
+		routed, sticky, wait, loadError bool
+	}{
+		{name: "general_slot"},
+		{name: "general_wait", wait: true},
+		{name: "routed_slot", routed: true},
+		{name: "routed_wait", routed: true, wait: true},
+		{name: "sticky_slot", sticky: true},
+		{name: "sticky_wait", sticky: true, wait: true},
+		{name: "routed_sticky_slot", routed: true, sticky: true},
+		{name: "load_read_error", loadError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var routes map[string][]int64
+			if test.routed {
+				routes = map[string][]int64{model: {1}}
+			}
+			bindings := map[string]int64{}
+			if test.sticky {
+				bindings["session"] = 1
+			}
+			f := newLoadAwareRestrictionFixture(t, true, bindings, routes)
+			f.svc.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
+			f.svc.cfg.Gateway.Scheduling.FallbackMaxWaiting = 3
+			sticky := &channelRecheckSticky{mockGatewayCacheForPlatform: f.cache}
+			f.svc.cache = sticky
+			cs := &channelRecheckConcurrency{queueAdmissionTestCache: &queueAdmissionTestCache{mockConcurrencyCache: f.concurrencyCache, used: map[int64]int{}, probes: map[int64]int{}}}
+			if test.wait {
+				cs.acquireResults = map[int64]bool{1: false, 2: false}
+			}
+			if test.loadError {
+				cs.loadBatchErr = errors.New("load read unavailable")
+			}
+			f.svc.concurrencyService = NewConcurrencyService(cs)
+			sessions := &recordingSessionReservation{}
+			f.svc.sessionLimitCache = sessions
+			accounts := f.svc.accountRepo.(*mockAccountRepoForPlatform).accountsByID
+			accounts[1].Type = AccountTypeOAuth
+			accounts[1].Extra = map[string]any{"max_sessions": 3}
+			stale := *accounts[1]
+			stale.Credentials = accounts[2].Credentials
+			f.svc.schedulerSnapshot = NewSchedulerSnapshotService(&snapshotHydrationCache{
+				snapshot: []*Account{&stale, accounts[2]}, accounts: accounts,
+			}, nil, nil, nil, nil)
+
+			got, err := f.svc.SelectAccountWithLoadAwareness(f.ctx, &f.groupID, "session", model, nil, "", 0)
+			require.ErrorIs(t, err, ErrNoAvailableAccounts)
+			require.ErrorContains(t, err, "channel pricing restriction")
+			require.Nil(t, got)
+			require.NotEmpty(t, sessions.reserved)
+			require.Equal(t, sessions.reserved, sessions.released)
+			require.False(t, sessions.served)
+			require.Zero(t, cs.count(1))
+			if test.wait {
+				require.Equal(t, 1, cs.probes[1])
+				require.Zero(t, cs.releases)
+			} else {
+				require.Equal(t, 1, cs.releases)
+			}
+			require.Zero(t, sticky.refreshes)
+			if test.sticky {
+				require.Equal(t, int64(1), bindings["session"])
+			} else {
+				require.Empty(t, bindings)
+			}
+			_, fresh := f.svc.selectionFreshness.lookup(1, time.Now())
+			require.False(t, fresh)
+		})
+	}
 }
