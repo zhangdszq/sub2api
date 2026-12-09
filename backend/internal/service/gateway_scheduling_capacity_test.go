@@ -15,10 +15,15 @@ import (
 
 type failingHydrationAccountRepo struct {
 	*mockAccountRepoForPlatform
-	failGetByID map[int64]error
+	failGetByID  map[int64]error
+	getByIDCalls map[int64]int
 }
 
 func (r *failingHydrationAccountRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	if r.getByIDCalls == nil {
+		r.getByIDCalls = make(map[int64]int)
+	}
+	r.getByIDCalls[id]++
 	if err := r.failGetByID[id]; err != nil {
 		return nil, err
 	}
@@ -27,10 +32,15 @@ func (r *failingHydrationAccountRepo) GetByID(ctx context.Context, id int64) (*A
 
 type rejectingSessionLimitCache struct {
 	SessionLimitCache
-	rejectIDs map[int64]bool
+	rejectIDs     map[int64]bool
+	registerCalls map[int64]int
 }
 
 func (c *rejectingSessionLimitCache) RegisterSession(_ context.Context, accountID int64, _ string, _ int, _ time.Duration) (bool, error) {
+	if c.registerCalls == nil {
+		c.registerCalls = make(map[int64]int)
+	}
+	c.registerCalls[accountID]++
 	if c.rejectIDs[accountID] {
 		return false, nil
 	}
@@ -409,6 +419,8 @@ func TestSelectAccountWithLoadAwareness_BusySlotDoesNotAdvanceLocalFreshness(t *
 	res1, err := svc.SelectAccountWithLoadAwareness(ctx, &groupID, "", "claude-sonnet-5", nil, "", 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), res1.Account.ID)
+	_, recordedBusy := svc.selectionFreshness.lookup(1, time.Now())
+	require.False(t, recordedBusy, "slot-busy account must not advance local freshness")
 
 	// Now Account 1 becomes available again; it must still be selected first.
 	acquireResults[1] = true
@@ -602,6 +614,27 @@ func TestSelectAccountForModel_CountTokensAndLegacyPathRespectWeightAndFreshness
 			}
 		}
 		require.Equal(t, []int64{1, 2, 3, 1, 2, 3}, seq)
+
+		// Also verify weighted capacity with LoadBatchEnabled=false on single-platform path.
+		groupID2 := int64(430)
+		now := time.Now()
+		older := now.Add(-2 * time.Hour)
+		weightedAccounts := []Account{
+			{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Priority: 10, Concurrency: 12, Status: StatusActive, Schedulable: true, LastUsedAt: &older},
+			{ID: 19, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Priority: 10, Concurrency: 360, Status: StatusActive, Schedulable: true, LastUsedAt: &now},
+		}
+		group2 := &Group{ID: groupID2, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true}
+		svc2, _ := newCapacitySchedulingService(weightedAccounts, group2, nil, nil, nil)
+		svc2.cfg.Gateway.Scheduling.LoadBatchEnabled = false
+
+		const total = 3100
+		counts := map[int64]int{}
+		for i := 0; i < total; i++ {
+			res, err := svc2.SelectAccountWithLoadAwareness(ctx, &groupID2, "", "gpt-5", nil, "", 0)
+			require.NoError(t, err)
+			counts[res.Account.ID]++
+		}
+		require.InDelta(t, 360.0/372.0, float64(counts[19])/float64(total), 0.02)
 	})
 }
 
@@ -730,6 +763,30 @@ func TestSelectAccountWithLoadAwareness_WaitPlansRespectCapacityAndFreshness(t *
 			seq = append(seq, res.WaitPlan.AccountID)
 		}
 		require.Equal(t, []int64{1, 2, 3, 1, 2, 3}, seq)
+
+		// Heterogeneous Layer 3 WaitPlan weights by capacity even in random mode.
+		groupID2 := int64(480)
+		older := time.Now().Add(-2 * time.Hour)
+		now := time.Now()
+		hetAccounts := []Account{
+			{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 10, Concurrency: 12, Status: StatusActive, Schedulable: true, LastUsedAt: &older},
+			{ID: 19, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Priority: 10, Concurrency: 360, Status: StatusActive, Schedulable: true, LastUsedAt: &now},
+		}
+		hetLoad := map[int64]*AccountLoadInfo{1: {AccountID: 1, LoadRate: 100}, 19: {AccountID: 19, LoadRate: 100}}
+		group2 := &Group{ID: groupID2, Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+		svc2, _ := newCapacitySchedulingService(hetAccounts, group2, hetLoad, nil, nil)
+		svc2.cfg.Gateway.Scheduling.FallbackSelectionMode = "random"
+
+		const total = 3100
+		counts := map[int64]int{}
+		for i := 0; i < total; i++ {
+			res, err := svc2.SelectAccountWithLoadAwareness(ctx, &groupID2, "", "claude-sonnet-5", nil, "", 0)
+			require.NoError(t, err)
+			require.False(t, res.Acquired)
+			require.NotNil(t, res.WaitPlan)
+			counts[res.WaitPlan.AccountID]++
+		}
+		require.InDelta(t, 360.0/372.0, float64(counts[19])/float64(total), 0.02)
 	})
 }
 
@@ -737,29 +794,30 @@ func TestSelectAccountWithLoadAwareness_DuplicateModelRoutingIDsDoNotMultiplyWei
 	ctx := context.Background()
 	groupID := int64(49)
 	const model = "claude-fable-5-2"
-	stale1 := time.Now().Add(-20 * time.Minute)
-	stale2 := time.Now().Add(-10 * time.Minute)
 
+	// Unequal weights ensure selectByWeightedCapacity is exercised: if ID 1 were
+	// NOT deduplicated across 5 copies, ID 1 would get 40/80 (50%) instead of 8/48 (16.7%).
 	accounts := []Account{
-		{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 80, Concurrency: 8, Status: StatusActive, Schedulable: true, LastUsedAt: &stale1},
-		{ID: 2, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 80, Concurrency: 8, Status: StatusActive, Schedulable: true, LastUsedAt: &stale2},
+		{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 80, Concurrency: 8, Status: StatusActive, Schedulable: true},
+		{ID: 21, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Priority: 80, Concurrency: 40, Status: StatusActive, Schedulable: true},
 	}
-	loadMap := map[int64]*AccountLoadInfo{1: {AccountID: 1}, 2: {AccountID: 2}}
+	loadMap := map[int64]*AccountLoadInfo{1: {AccountID: 1}, 21: {AccountID: 21}}
 	group := &Group{
 		ID: groupID, Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true,
 		ModelRoutingEnabled: true,
-		ModelRouting:        map[string][]int64{model: {1, 1, 1, 1, 2}},
+		ModelRouting:        map[string][]int64{model: {1, 1, 1, 1, 1, 21}},
 	}
 	svc, _ := newCapacitySchedulingService(accounts, group, loadMap, nil, nil)
 
-	// Equal weights + deduplicated IDs => exact alternation 1, 2, 1, 2.
-	var seq []int64
-	for i := 0; i < 4; i++ {
+	const total = 3000
+	counts := map[int64]int{}
+	for i := 0; i < total; i++ {
 		res, err := svc.SelectAccountWithLoadAwareness(ctx, &groupID, "", model, nil, "", 0)
 		require.NoError(t, err)
-		seq = append(seq, res.Account.ID)
+		counts[res.Account.ID]++
 	}
-	require.Equal(t, []int64{1, 2, 1, 2}, seq)
+	require.InDelta(t, 8.0/48.0, float64(counts[1])/float64(total), 0.03)
+	require.InDelta(t, 40.0/48.0, float64(counts[21])/float64(total), 0.03)
 }
 
 func TestSelectAccountWithLoadAwareness_FailedSessionOrHydrationDoesNotAdvanceFreshness(t *testing.T) {
@@ -782,6 +840,9 @@ func TestSelectAccountWithLoadAwareness_FailedSessionOrHydrationDoesNotAdvanceFr
 		res1, err := svc.SelectAccountWithLoadAwareness(ctx, &groupID, "sess-1", "claude-sonnet-5", nil, "", 0)
 		require.NoError(t, err)
 		require.Equal(t, int64(2), res1.Account.ID)
+		require.Equal(t, 1, sessCache.registerCalls[1], "RegisterSession must have rejected account 1")
+		_, recorded1 := svc.selectionFreshness.lookup(1, time.Now())
+		require.False(t, recorded1, "session-rejected account must not advance local freshness")
 
 		// Once account 1 allows sessions again, it must still be oldest and selected first.
 		sessCache.rejectIDs[1] = false
@@ -794,6 +855,7 @@ func TestSelectAccountWithLoadAwareness_FailedSessionOrHydrationDoesNotAdvanceFr
 		groupID := int64(51)
 		t1 := time.Now().Add(-20 * time.Minute)
 		t2 := time.Now().Add(-10 * time.Minute)
+		hydrateErr := errors.New("hydrate db error")
 		accounts := []Account{
 			{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 10, Concurrency: 12, Status: StatusActive, Schedulable: true, LastUsedAt: &t1},
 			{ID: 2, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Priority: 10, Concurrency: 12, Status: StatusActive, Schedulable: true, LastUsedAt: &t2},
@@ -803,13 +865,18 @@ func TestSelectAccountWithLoadAwareness_FailedSessionOrHydrationDoesNotAdvanceFr
 		svc, _ := newCapacitySchedulingService(accounts, group, loadMap, nil, nil)
 		failRepo := &failingHydrationAccountRepo{
 			mockAccountRepoForPlatform: svc.accountRepo.(*mockAccountRepoForPlatform),
-			failGetByID:                map[int64]error{1: errors.New("hydrate db error")},
+			failGetByID:                map[int64]error{1: hydrateErr},
 		}
 		svc.accountRepo = failRepo
-		svc.schedulerSnapshot = NewSchedulerSnapshotService(nil, nil, failRepo, nil, nil)
+		snapCache := &snapshotHydrationCache{
+			snapshot: []*Account{&accounts[0], &accounts[1]},
+			accounts: map[int64]*Account{},
+		}
+		svc.schedulerSnapshot = NewSchedulerSnapshotService(snapCache, nil, failRepo, nil, nil)
 
 		_, err := svc.SelectAccountWithLoadAwareness(ctx, &groupID, "", "claude-sonnet-5", nil, "", 0)
-		require.Error(t, err)
+		require.ErrorIs(t, err, hydrateErr)
+		require.Equal(t, 1, failRepo.getByIDCalls[1], "hydrateSelectedAccount must have invoked GetByID for account 1")
 
 		_, recorded := svc.selectionFreshness.lookup(1, time.Now())
 		require.False(t, recorded, "failed hydration must not mark account locally selected")

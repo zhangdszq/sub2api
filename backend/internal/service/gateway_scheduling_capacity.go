@@ -163,7 +163,10 @@ func shouldApplySoonestReset(accounts []accountWithLoad) bool {
 		return false
 	}
 	for _, item := range accounts {
-		if item.account != nil && item.account.Type == AccountTypeAPIKey {
+		if item.account == nil {
+			continue
+		}
+		if item.account.Type != "" && item.account.Type != AccountTypeOAuth && item.account.Type != AccountTypeSetupToken {
 			return false
 		}
 	}

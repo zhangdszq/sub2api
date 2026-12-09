@@ -1952,7 +1952,9 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, account *Accoun
 		}
 		return nil, err
 	}
-	s.recordLocalSelection(hydrated.ID)
+	if hydrated != nil {
+		s.recordLocalSelection(hydrated.ID)
+	}
 	return attachSelectionProfitGate(ctx, &AccountSelectionResult{
 		Account:     hydrated,
 		Acquired:    acquired,
