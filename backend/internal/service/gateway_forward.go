@@ -752,6 +752,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 				respBody, _ := s.readUpstreamErrorBody(resp)
 				_ = resp.Body.Close()
+				if isDeterministicForbidden(resp.StatusCode, respBody) {
+					resp.Body = io.NopCloser(bytes.NewReader(respBody))
+					break
+				}
 				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 					ProxyID:            opsUpstreamProxyID(account),
 					ProxyName:          opsUpstreamProxyName(account),
@@ -832,7 +836,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
 				ResponseHeaders:        resp.Header.Clone(),
-				RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+				RetryableOnSameAccount: !isDeterministicForbidden(resp.StatusCode, respBody) && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 			}
 		}
 		return s.handleRetryExhaustedError(ctx, resp, c, account, reqModel)
@@ -869,7 +873,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           respBody,
 			ResponseHeaders:        resp.Header.Clone(),
-			RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+			RetryableOnSameAccount: !isDeterministicForbidden(resp.StatusCode, respBody) && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 		}
 	}
 	if resp.StatusCode >= 400 {
@@ -936,9 +940,6 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if parsed.OnUpstreamAccepted != nil {
 		parsed.OnUpstreamAccepted()
 	}
-	if s.rateLimitService != nil {
-		s.rateLimitService.ResetOverloadStreak(account.ID, reqModel)
-	}
 
 	var usage *ClaudeUsage
 	var firstTokenMs *int
@@ -966,6 +967,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && !clientDisconnect {
+		s.rateLimitService.resetCompletedOverload(ctx, account.ID, reqModel)
 	}
 
 	return &ForwardResult{

@@ -106,6 +106,62 @@ func (r *resilienceAccountRepoStub) SetModelRateLimit(_ context.Context, id int6
 	return nil
 }
 
+func (r *resilienceAccountRepoStub) ApplyForbiddenPenalty(_ context.Context, p ForbiddenPenalty) (time.Time, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a := r.accounts[p.AccountID]
+	if a == nil || !a.Schedulable || a.Status != StatusActive {
+		return time.Time{}, nil
+	}
+	a.UpdatedAt = time.Now()
+	if p.Until == nil {
+		a.Status, a.Schedulable, a.ErrorMessage = StatusError, false, p.Reason
+	} else {
+		a.TempUnschedulableUntil, a.TempUnschedulableReason = p.Until, p.Reason
+	}
+	return a.UpdatedAt, nil
+}
+func (r *resilienceAccountRepoStub) RevertForbiddenPenalty(_ context.Context, p ForbiddenPenalty) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a := r.accounts[p.AccountID]
+	if a == nil || !a.UpdatedAt.Equal(p.Version) {
+		return false, nil
+	}
+	if p.Until == nil {
+		if a.Status != StatusError || a.ErrorMessage != p.Reason {
+			return false, nil
+		}
+		a.Status, a.Schedulable, a.ErrorMessage = StatusActive, true, ""
+	} else {
+		if a.Status != StatusActive || a.TempUnschedulableReason != p.Reason {
+			return false, nil
+		}
+		a.TempUnschedulableUntil, a.TempUnschedulableReason = nil, ""
+	}
+	return true, nil
+}
+
+// Match the production store's atomic maximum with a shared locked map.
+func (r *resilienceAccountRepoStub) ExtendOverloadDeadline(_ context.Context, id int64, scope string, until time.Time) (time.Time, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if scope == "" {
+		r.overloadGlobalCall++
+	}
+	if r.modelRateLimits == nil {
+		r.modelRateLimits = map[int64]map[string]time.Time{}
+	}
+	if r.modelRateLimits[id] == nil {
+		r.modelRateLimits[id] = map[string]time.Time{}
+	}
+	if prev := r.modelRateLimits[id][scope]; prev.After(until) {
+		return prev, nil
+	}
+	r.modelRateLimits[id][scope] = until
+	return until, nil
+}
+
 func (r *resilienceAccountRepoStub) SetOverloaded(_ context.Context, _ int64, _ time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -367,12 +423,131 @@ func TestAnthropicEgressCanary_SingleflightCallerCancelAndPanicSafety(t *testing
 	canary2.mu.Unlock()
 }
 
+func TestAnthropicEgressCanary_SoftTTLAsyncRefreshZeroTTFTAndHardTTLSyncBlock(t *testing.T) {
+	canary := newAnthropicEgressCanary()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 9, 21, 0, 0, 0, time.UTC)
+	canary.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var traceCalls atomic.Int32
+	var loc atomic.Value
+	loc.Store("US")
+	refreshStarted := make(chan struct{}, 4)
+	refreshGate := make(chan struct{})
+	gateActive := atomic.Bool{}
+
+	upstream := canaryUpstreamFunc(func(req *http.Request, _ string, _ int64) (*http.Response, error) {
+		traceCalls.Add(1)
+		if gateActive.Load() {
+			refreshStarted <- struct{}{}
+			<-refreshGate
+		}
+		country := loc.Load().(string)
+		body := "fl=1\nh=api.anthropic.com\nip=5.6.7.8\nloc=" + country + "\ncolo=SJC\n"
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+
+	acc := &Account{ID: 301, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
+	const proxy = "http://steady-proxy:8080"
+
+	// 1. Cold start: synchronous probe populates OK entry (soft=20s, hard=60s).
+	require.NoError(t, canary.check(context.Background(), upstream, proxy, acc, nil))
+	require.Equal(t, int32(1), traceCalls.Load())
+
+	// 2. Within soft TTL (15s): pure cache hit, 0 extra probes.
+	advance(15 * time.Second)
+	require.NoError(t, canary.check(context.Background(), upstream, proxy, acc, nil))
+	require.Equal(t, int32(1), traceCalls.Load())
+
+	// 3. Inside [SoftTTL=20s, HardTTL=60s) window (at 25s): MUST return nil immediately (0ms)
+	// while triggering a single async background probe that detects drift to HK.
+	advance(10 * time.Second) // t=25s
+	loc.Store("HK")
+	gateActive.Store(true)
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			require.NoError(t, canary.check(context.Background(), upstream, proxy, acc, nil))
+		}()
+	}
+	wg.Wait()
+	require.Less(t, time.Since(start), 100*time.Millisecond, "soft-TTL refresh must not block steady-state callers")
+
+	<-refreshStarted
+	require.Equal(t, int32(2), traceCalls.Load(), "concurrent callers in soft-TTL window must trigger only one background probe")
+
+	// Let async refresh complete -> cache now holds Blocked(HK), so next call blocks immediately at 0ms.
+	close(refreshGate)
+	require.Eventually(t, func() bool {
+		canary.mu.Lock()
+		defer canary.mu.Unlock()
+		e := canary.entries[proxy]
+		return e != nil && e.verdict == egressVerdictBlocked && len(canary.inflight) == 0
+	}, time.Second, 5*time.Millisecond)
+
+	err := canary.check(context.Background(), upstream, proxy, acc, nil)
+	var geoErr *EgressGeoBlockedError
+	require.ErrorAs(t, err, &geoErr)
+	require.Equal(t, "HK", geoErr.Country)
+	require.Equal(t, int32(2), traceCalls.Load(), "blocked entry served from cache without extra probe")
+
+	// 4. After blocked TTL expires and proxy recovers to US, then idles past HardTTL (65s) and drifts to HK:
+	// hard-TTL expiry MUST block synchronously BEFORE returning.
+	gateActive.Store(false)
+	loc.Store("US")
+	advance(egressCanaryBlockedTTL + time.Second)
+	require.NoError(t, canary.check(context.Background(), upstream, proxy, acc, nil))
+	require.Equal(t, int32(3), traceCalls.Load())
+
+	loc.Store("HK")
+	advance(egressCanaryOKTTL + time.Second) // idle > 60s hard TTL
+	errHard := canary.check(context.Background(), upstream, proxy, acc, nil)
+	require.ErrorAs(t, errHard, &geoErr)
+	require.Equal(t, "HK", geoErr.Country)
+	require.Equal(t, int32(4), traceCalls.Load())
+
+	// 5. Soft-TTL window while global circuit breaker is open must NOT spawn background probes.
+	loc.Store("US")
+	advance(egressCanaryBlockedTTL + time.Second)
+	require.NoError(t, canary.check(context.Background(), upstream, proxy, acc, nil))
+	require.Equal(t, int32(5), traceCalls.Load())
+
+	canary.mu.Lock()
+	canary.circuitOpenUntil = canary.now().Add(egressCanaryCircuitOpenTTL)
+	canary.mu.Unlock()
+
+	advance(egressCanaryOKSoftTTL + time.Second) // inside [20s, 60s), circuit open
+	require.NoError(t, canary.check(context.Background(), upstream, proxy, acc, nil))
+	require.Equal(t, int32(5), traceCalls.Load(), "open circuit breaker must skip background soft-TTL probes")
+}
+
 type runtimeBlockerStub struct {
 	mu      sync.Mutex
+	blocked []int64
 	cleared []int64
 }
 
-func (r *runtimeBlockerStub) BlockAccountScheduling(*Account, time.Time, string) {}
+func (r *runtimeBlockerStub) BlockAccountScheduling(account *Account, _ time.Time, _ string) {
+	if account == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.blocked = append(r.blocked, account.ID)
+}
 
 func (r *runtimeBlockerStub) ClearAccountSchedulingBlock(accountID int64) {
 	r.mu.Lock()
@@ -397,26 +572,32 @@ func TestPoisonForbiddenGuard_NormalizeAndSafeRecovery(t *testing.T) {
 		require.Empty(t, NormalizeForbiddenSignature(http.StatusForbidden, []byte(body)), body)
 	}
 
-	// RecoverPoison403Accounts only clears 403 errors, never unrelated errors.
-	future := time.Now().Add(5 * time.Minute)
-	repo := &resilienceAccountRepoStub{
-		accounts: map[int64]*Account{
-			1: {ID: 1, Name: "pro-1", Platform: PlatformAnthropic, Status: StatusError, ErrorMessage: "Access forbidden (403): Request not allowed"},
-			2: {ID: 2, Name: "pro-2", Platform: PlatformAnthropic, Status: StatusError, ErrorMessage: "Authentication failed (401): token revoked"},
-			3: {ID: 3, Name: "pro-3", Platform: PlatformOpenAI, Status: StatusActive, TempUnschedulableUntil: &future, TempUnschedulableReason: "OpenAI 403 temporary cooldown (1/3)"},
-		},
-	}
-	rl := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	ctx := WithForbiddenPenaltyTracking(context.Background())
+	repo := &resilienceAccountRepoStub{accounts: map[int64]*Account{}}
 	blocker := &runtimeBlockerStub{}
+	rl := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	rl.runtimeBlocker = blocker
 	gw := &GatewayService{rateLimitService: rl}
+	for _, id := range []int64{1, 2, 3} {
+		acc := &Account{ID: id, Platform: PlatformAnthropic, Status: StatusActive, Schedulable: true}
+		repo.accounts[id] = acc
+		require.True(t, rl.handle403(ctx, acc, "permission denied", []byte("permission denied")))
+		require.Equal(t, StatusError, acc.Status)
+	}
+	require.Equal(t, []int64{1, 2, 3}, blocker.blocked, "403 penalty must immediately register runtime scheduling block")
 
-	gw.RecoverPoison403Accounts(context.Background(), 1, 2, 3, 1)
+	// User intervention and a separately re-armed error must survive recovery.
+	repo.accounts[2].Status = StatusDisabled
+	repo.accounts[2].UpdatedAt = repo.accounts[2].UpdatedAt.Add(time.Second)
+	repo.accounts[3].UpdatedAt = repo.accounts[3].UpdatedAt.Add(time.Second)
+	gw.RecoverPoison403Accounts(context.Background(), 1)
+	require.Equal(t, StatusError, repo.accounts[1].Status)
+	gw.RecoverPoison403Accounts(ctx, 1, 2, 3, 1)
+	require.True(t, repo.accounts[1].Schedulable)
 	require.Equal(t, StatusActive, repo.accounts[1].Status)
-	require.Equal(t, []int64{1}, repo.clearErrorCalls, "must only clear 403 error, never 401")
-	require.Equal(t, StatusError, repo.accounts[2].Status)
-	require.Equal(t, []int64{3}, repo.clearTempCalls)
-	require.ElementsMatch(t, []int64{1, 3}, blocker.cleared, "must clear runtime scheduling blocks for recovered accounts")
+	require.Equal(t, StatusDisabled, repo.accounts[2].Status)
+	require.Equal(t, StatusError, repo.accounts[3].Status)
+	require.Equal(t, []int64{1}, blocker.cleared, "must clear runtime block ONLY for accounts whose DB CAS revert succeeded")
 
 	// Anthropic HTML 403 must skip permanent SetError.
 	acc4 := &Account{ID: 4, Name: "pro-4", Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive}
@@ -474,6 +655,7 @@ func TestHandle529_AnthropicModelFamilyIsolationBackoffAndJitter(t *testing.T) {
 	// 2xx success resets Opus streak back to 30s.
 	svc.overloadJitterFn = func() float64 { return 0.5 }
 	svc.ResetOverloadStreak(50, "claude-opus-5-5")
+	delete(repo.modelRateLimits[50], "anthropic:overload:opus") // prior cooling window has expired
 	beforeReset := time.Now()
 	svc.HandleUpstreamError(context.Background(), acc, 529, http.Header{}, nil, "claude-opus-5-5")
 	require.WithinDuration(t, beforeReset.Add(30*time.Second), repo.modelRateLimits[50]["anthropic:overload:opus"], 2*time.Second)

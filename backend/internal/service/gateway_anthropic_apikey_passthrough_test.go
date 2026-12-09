@@ -1187,9 +1187,15 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_ForwardDirect_NonStreamingSuc
 		rateLimitService: &RateLimitService{},
 	}
 
-	result, err := svc.forwardAnthropicAPIKeyPassthrough(context.Background(), c, newAnthropicAPIKeyAccountForTest(), body, "claude-3-5-sonnet-latest", "claude-3-5-sonnet-latest", false, time.Now())
+	account := newAnthropicAPIKeyAccountForTest()
+	const model = "claude-3-5-sonnet-latest"
+	scope := anthropicOverloadScopeForModel(model)
+	svc.rateLimitService.nextOverload529Cooldown(account.ID, scope, 10*time.Minute, time.Now())
+	result, err := svc.forwardAnthropicAPIKeyPassthrough(context.Background(), c, account, body, model, model, false, time.Now())
 	require.NoError(t, err)
 	require.NotNil(t, result)
+	_, streak := svc.rateLimitService.nextOverload529Cooldown(account.ID, scope, 10*time.Minute, time.Now())
+	require.Equal(t, 1, streak, "a completed API key request resets the failure streak")
 	require.Equal(t, 12, result.Usage.InputTokens)
 	require.Equal(t, 7, result.Usage.OutputTokens)
 	require.Equal(t, 5, result.Usage.CacheCreationInputTokens)

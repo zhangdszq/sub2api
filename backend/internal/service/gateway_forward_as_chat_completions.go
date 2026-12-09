@@ -208,7 +208,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
-				RetryableOnSameAccount: !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+				RetryableOnSameAccount: !shouldDisable && !isDeterministicForbidden(resp.StatusCode, respBody) && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 			}
 		}
 
@@ -217,11 +217,8 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil {
-		s.rateLimitService.ResetOverloadStreak(account.ID, mappedModel)
-		if account.IsAnthropicOAuthOrSetupToken() {
-			s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
-		}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil && account.IsAnthropicOAuthOrSetupToken() {
+		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
 	// 13. Handle normal response
@@ -242,6 +239,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		result, handleErr = s.handleCCBufferedFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime)
 	}
 
+	if handleErr == nil && result != nil && !result.ClientDisconnect && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		s.rateLimitService.resetCompletedOverload(ctx, account.ID, mappedModel)
+	}
 	return result, handleErr
 }
 

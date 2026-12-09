@@ -159,9 +159,9 @@ type FailoverState struct {
 
 	// 毒请求 403 跨账号同签名检测（forbiddenAlike / unforbid）：
 	// 跟踪本次请求在哪些不同账号上触发了非封禁类 403 及其归一化错误签名。
-	forbiddenAccountIDs   []int64
-	firstForbiddenSig     string
-	Poison403Detected     bool
+	forbiddenAccountIDs []int64
+	firstForbiddenSig   string
+	Poison403Detected   bool
 }
 
 // NewFailoverState 创建 failover 状态
@@ -347,8 +347,8 @@ func (s *FailoverState) RecordForbiddenAttempt(
 		if recoverer != nil {
 			recoverer.RecoverPoison403Accounts(ctx, s.forbiddenAccountIDs...)
 		}
-		logger.FromContext(ctx).Warn("gateway.poison_403_detected_and_recovered",
-			zap.Int64s("recovered_account_ids", s.forbiddenAccountIDs),
+		logger.FromContext(ctx).Warn("gateway.poison_403_detected",
+			zap.Int64s("affected_account_ids", s.forbiddenAccountIDs),
 			zap.String("forbidden_signature", sig),
 		)
 		return true

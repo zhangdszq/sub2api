@@ -146,6 +146,10 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 
 				respBody, _ := s.readUpstreamErrorBody(resp)
 				_ = resp.Body.Close()
+				if isDeterministicForbidden(resp.StatusCode, respBody) {
+					resp.Body = io.NopCloser(bytes.NewReader(respBody))
+					break
+				}
 				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 					ProxyID:            opsUpstreamProxyID(account),
 					ProxyName:          opsUpstreamProxyName(account),
@@ -214,7 +218,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
 				ResponseHeaders:        resp.Header.Clone(),
-				RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+				RetryableOnSameAccount: !isDeterministicForbidden(resp.StatusCode, respBody) && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 			}
 		}
 		return s.handleRetryExhaustedError(ctx, resp, c, account, input.RequestModel)
@@ -251,7 +255,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           respBody,
 			ResponseHeaders:        resp.Header.Clone(),
-			RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+			RetryableOnSameAccount: !isDeterministicForbidden(resp.StatusCode, respBody) && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 		}
 	}
 
@@ -283,6 +287,10 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	}
 	if usage == nil {
 		usage = &ClaudeUsage{}
+	}
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && !clientDisconnect {
+		s.rateLimitService.resetCompletedOverload(ctx, account.ID, input.RequestModel)
 	}
 
 	return &ForwardResult{

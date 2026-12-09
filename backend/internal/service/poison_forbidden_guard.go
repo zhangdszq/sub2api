@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
 
@@ -106,49 +108,147 @@ func NormalizeForbiddenSignature(statusCode int, body []byte) string {
 	return "403:" + normType + ":" + normMsg
 }
 
-// RecoverPoison403Account 在确认某条请求为“跨账号同签名 403 毒请求”后，撤销该账号刚被
-// 本次 403 误伤的惩罚（unforbid）。
-//
-// 安全守卫：
-//   - 仅当账号当前处于 StatusError 且 ErrorMessage 以 "Access forbidden (403):" 开头时才 ClearError，
-//     绝不误清管理员禁用、401 刷新耗尽或其他无关错误；
-//   - 若账号因 403 进入临时不可调度（如 OpenAI/CN 403 临时冷却），同步清除临时冷却与 403 计数。
+func isDeterministicForbidden(status int, body []byte) bool {
+	if status != http.StatusForbidden {
+		return false
+	}
+	_, deterministic, _ := ClassifyFailoverRiskGate(status, body)
+	return deterministic
+}
+
+// A receipt belongs to one upstream refusal in one client request. An ID or an
+// error message alone cannot identify the state that this request changed.
+type ForbiddenPenalty struct {
+	AccountID      int64
+	Reason         string
+	Until          *time.Time
+	Version        time.Time
+	counterReceipt string
+}
+
+type forbiddenPenaltyStore interface {
+	ApplyForbiddenPenalty(context.Context, ForbiddenPenalty) (time.Time, error)
+	RevertForbiddenPenalty(context.Context, ForbiddenPenalty) (bool, error)
+}
+
+type forbiddenRequestKey struct{}
+type forbiddenRequest struct {
+	mu       sync.Mutex
+	receipts map[int64]ForbiddenPenalty
+}
+
+func WithForbiddenPenaltyTracking(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forbiddenRequestKey{}, &forbiddenRequest{})
+}
+
+// Only generic 403 processing may create a reversible penalty.
+type reversibleForbiddenKey struct{}
+
+type forbiddenCounterReceiptKey struct{}
+type trackedForbiddenCounter interface {
+	IncrementTracked403(ctx context.Context, accountID int64, windowMinutes int, receipt string) (int64, error)
+	UndoTracked403(ctx context.Context, accountID int64, receipt string) error
+}
+
+func (s *RateLimitService) incrementForbiddenCounter(ctx context.Context, accountID int64) (context.Context, int64, error) {
+	eligible, _ := ctx.Value(reversibleForbiddenKey{}).(bool)
+	if counter, ok := s.openAI403CounterCache.(trackedForbiddenCounter); eligible && ok {
+		receipt := uuid.NewString()
+		count, err := counter.IncrementTracked403(ctx, accountID, openAI403CounterWindowMinutes, receipt)
+		return context.WithValue(ctx, forbiddenCounterReceiptKey{}, receipt), count, err
+	}
+	count, err := s.openAI403CounterCache.IncrementOpenAI403Count(ctx, accountID, openAI403CounterWindowMinutes)
+	return ctx, count, err
+}
+
+func (s *RateLimitService) applyRequestForbiddenPenalty(ctx context.Context, account *Account, reason string, until *time.Time) bool {
+	request, _ := ctx.Value(forbiddenRequestKey{}).(*forbiddenRequest)
+	eligible, _ := ctx.Value(reversibleForbiddenKey{}).(bool)
+	repo, ok := s.accountRepo.(forbiddenPenaltyStore)
+	if request == nil || !eligible || !ok {
+		return false
+	}
+
+	var normalizedUntil *time.Time
+	var hold time.Time
+	blockReason := "auth_error"
+	if until != nil {
+		u := until.UTC().Truncate(time.Microsecond)
+		normalizedUntil = &u
+		hold = u
+		blockReason = "openai_403_temp"
+	}
+
+	penalty := ForbiddenPenalty{AccountID: account.ID, Reason: reason, Until: normalizedUntil}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	opCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+	defer cancel()
+	version, err := repo.ApplyForbiddenPenalty(opCtx, penalty)
+	if err != nil {
+		s.notifyAccountSchedulingBlocked(account, hold, "403_write_failed")
+		slog.Error("request_403_penalty_write_failed", "account_id", account.ID, "error", err)
+		return true
+	}
+	s.notifyAccountSchedulingBlocked(account, hold, blockReason)
+	if normalizedUntil == nil {
+		slog.Warn("account_disabled_auth_error", "account_id", account.ID, "error", reason)
+	} else {
+		slog.Warn("openai_403_temp_unschedulable", "account_id", account.ID, "until", hold, "reason", reason)
+	}
+	if !version.IsZero() {
+		penalty.Version = version
+		penalty.counterReceipt, _ = ctx.Value(forbiddenCounterReceiptKey{}).(string)
+		request.mu.Lock()
+		if request.receipts == nil {
+			request.receipts = make(map[int64]ForbiddenPenalty)
+		}
+		request.receipts[account.ID] = penalty
+		request.mu.Unlock()
+	}
+	return true
+}
+
 func (s *RateLimitService) RecoverPoison403Account(ctx context.Context, accountID int64) bool {
-	if s == nil || s.accountRepo == nil || accountID <= 0 {
+	if s == nil || ctx == nil {
+		return false
+	}
+	request, _ := ctx.Value(forbiddenRequestKey{}).(*forbiddenRequest)
+	if request == nil {
+		return false
+	}
+	repo, ok := s.accountRepo.(forbiddenPenaltyStore)
+	if !ok {
+		return false
+	}
+	request.mu.Lock()
+	penalty, found := request.receipts[accountID]
+	delete(request.receipts, accountID)
+	request.mu.Unlock()
+	if !found {
 		return false
 	}
 	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-
-	acc, err := s.accountRepo.GetByID(opCtx, accountID)
-	if err != nil || acc == nil {
-		slog.Warn("poison_403_recover_load_account_failed", "account_id", accountID, "error", err)
-		return false
+	recovered, err := repo.RevertForbiddenPenalty(opCtx, penalty)
+	if err != nil {
+		slog.Warn("request_403_recovery_failed", "account_id", accountID, "error", err)
 	}
-
-	recovered := false
-	if acc.Status == StatusError && strings.HasPrefix(strings.TrimSpace(acc.ErrorMessage), "Access forbidden (403):") {
-		if err := s.accountRepo.ClearError(opCtx, accountID); err != nil {
-			slog.Warn("poison_403_clear_error_failed", "account_id", accountID, "error", err)
-		} else {
-			recovered = true
-		}
-	}
-	if acc.TempUnschedulableUntil != nil && strings.Contains(acc.TempUnschedulableReason, "403") {
-		if err := s.accountRepo.ClearTempUnschedulable(opCtx, accountID); err != nil {
-			slog.Warn("poison_403_clear_temp_unsched_failed", "account_id", accountID, "error", err)
-		} else {
-			recovered = true
-			if s.tempUnschedCache != nil {
-				_ = s.tempUnschedCache.DeleteTempUnsched(opCtx, accountID)
-			}
-		}
-	}
-	s.ResetOpenAI403Counter(opCtx, accountID)
-
 	if recovered {
 		s.notifyAccountSchedulingBlockCleared(accountID)
-		slog.Warn("poison_403_account_recovered", "account_id", accountID, "account_name", acc.Name, "platform", acc.Platform)
+		if penalty.Until != nil && s.tempUnschedCache != nil {
+			_ = s.tempUnschedCache.DeleteTempUnsched(opCtx, accountID)
+		}
+		if penalty.counterReceipt != "" {
+			if counter, ok := s.openAI403CounterCache.(trackedForbiddenCounter); ok {
+				if err := counter.UndoTracked403(opCtx, accountID, penalty.counterReceipt); err != nil {
+					slog.Warn("request_403_counter_recovery_failed", "account_id", accountID, "error", err)
+				}
+			}
+		}
+		slog.Warn("poison_403_account_recovered", "account_id", accountID)
 	}
 	return recovered
 }

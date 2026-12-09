@@ -248,6 +248,8 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		var geoErr *EgressGeoBlockedError
 		if errors.As(err, &geoErr) {
 			s.tempUnscheduleEgressGeoBlocked(ctx, account, geoErr)
+			c.Header("X-Should-Retry", "false")
+			s.countTokensError(c, http.StatusServiceUnavailable, "upstream_error", "Upstream unavailable")
 			return &UpstreamFailoverError{
 				StatusCode:   http.StatusServiceUnavailable,
 				Scope:        GatewayFailureScopeAccount,

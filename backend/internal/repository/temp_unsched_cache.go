@@ -141,3 +141,46 @@ func (c *tempUnschedCache) RecordOpenAIAPIKeyHealthFailure(ctx context.Context, 
 	}
 	return count, tripped == 1, nil
 }
+
+// Re-arm the quiet window for the current backoff step in the same operation as INCR.
+var incrementOverloadStreak = redis.NewScript(`
+	local n = redis.call('INCR', KEYS[1])
+	redis.call('EXPIRE', KEYS[1], ARGV[math.min(n, #ARGV)])
+	return n
+`)
+
+func overloadStreakRedisKey(id int64, scope string) string {
+	if scope == "" {
+		scope = "global"
+	}
+	return fmt.Sprintf("overload_529:{%d}:%s", id, scope)
+}
+
+func (c *tempUnschedCache) IncrementOverloadStreak(ctx context.Context, id int64, scope string, windows []time.Duration) (int, error) {
+	if c == nil || c.rdb == nil {
+		return 0, fmt.Errorf("increment overload streak: redis client unavailable")
+	}
+	if len(windows) == 0 {
+		windows = []time.Duration{2 * time.Minute}
+	}
+	args := make([]any, len(windows))
+	for i, window := range windows {
+		sec := int64(window / time.Second)
+		if sec < 1 {
+			sec = 1
+		}
+		args[i] = sec
+	}
+	return incrementOverloadStreak.Run(ctx, c.rdb, []string{overloadStreakRedisKey(id, scope)}, args...).Int()
+}
+
+func (c *tempUnschedCache) ClearOverloadStreak(ctx context.Context, id int64, scope string) error {
+	if c == nil || c.rdb == nil {
+		return nil
+	}
+	keys := []string{overloadStreakRedisKey(id, "")}
+	if scope != "" {
+		keys = append(keys, overloadStreakRedisKey(id, scope))
+	}
+	return c.rdb.Del(ctx, keys...).Err()
+}

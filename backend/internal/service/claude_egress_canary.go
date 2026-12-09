@@ -22,8 +22,10 @@ const (
 	defaultAnthropicEgressCanaryURL = "https://api.anthropic.com/cdn-cgi/trace"
 	egressCanaryDisableEnv          = "SUB2API_ANTHROPIC_EGRESS_CANARY_DISABLED"
 
+	egressCanaryDispatchWait     = 1200 * time.Millisecond
 	egressCanaryTimeout          = 2500 * time.Millisecond
-	egressCanaryOKTTL            = 30 * time.Second
+	egressCanaryOKSoftTTL        = 20 * time.Second
+	egressCanaryOKTTL            = 60 * time.Second
 	egressCanaryBlockedTTL       = 30 * time.Second
 	egressCanaryFailOpenTTL      = 30 * time.Second
 	egressCanaryCircuitOpenTTL   = 5 * time.Minute
@@ -76,6 +78,7 @@ type egressCanaryEntry struct {
 	verdict   egressCanaryVerdict
 	ip        string
 	loc       string
+	refreshAt time.Time
 	expiresAt time.Time
 }
 
@@ -227,21 +230,44 @@ func (c *anthropicEgressCanary) check(
 	accountConcurrency := account.Concurrency
 
 	c.mu.Lock()
-	// 1. 先读单代理 30s 缓存
-	if entry, ok := c.entries[proxyURL]; ok && now.Before(entry.expiresAt) {
-		verdict := entry.verdict
-		ip := entry.ip
-		loc := entry.loc
-		c.mu.Unlock()
-		if verdict == egressVerdictBlocked {
-			return &EgressGeoBlockedError{
-				ProxyHost: proxyHost,
-				Country:   loc,
-				IP:        ip,
-				AccountID: accountID,
-			}
+	// 1. 先读单代理缓存：
+	//   - 未到软过期 / 非 OK 条目：直接 0ms 返回；
+	//   - OK 条目落在 [SoftTTL, HardTTL) 窗口：立即 0ms 放行，并在后台单飞异步续期，
+	//     让活跃代理在稳态流量下始终保持 0ms TTFT 增量。
+	entry := c.entries[proxyURL]
+	var lastBlock error
+	if entry != nil {
+		if entry.verdict == egressVerdictBlocked {
+			lastBlock = &EgressGeoBlockedError{ProxyHost: proxyHost, Country: entry.loc, IP: entry.ip, AccountID: accountID}
 		}
-		return nil
+		if now.Before(entry.expiresAt) {
+			if entry.verdict != egressVerdictOK || entry.refreshAt.IsZero() || now.Before(entry.refreshAt) {
+				c.mu.Unlock()
+				return lastBlock
+			}
+			// 命中已验证 OK 代理的软过期窗口：检查熔断与在途状态，决定是否拉起后台续期。
+			isHalfOpen := false
+			if !c.circuitOpenUntil.IsZero() {
+				if now.Before(c.circuitOpenUntil) || c.halfOpenProbing {
+					c.mu.Unlock()
+					return nil
+				}
+				c.halfOpenProbing = true
+				isHalfOpen = true
+			}
+			if _, exists := c.inflight[proxyURL]; exists {
+				if isHalfOpen {
+					c.halfOpenProbing = false
+				}
+				c.mu.Unlock()
+				return nil
+			}
+			call := &egressCanaryCall{done: make(chan struct{})}
+			c.inflight[proxyURL] = call
+			c.mu.Unlock()
+			c.launchProbeAsync(ctx, call, upstream, proxyURL, proxyHost, accountID, accountConcurrency, profile, isHalfOpen, nil)
+			return nil
+		}
 	}
 
 	// 2. 全局熔断器：如果 cdn-cgi/trace 本身连续降级已熔断，5 分钟内 0ms 直接放行，
@@ -250,30 +276,45 @@ func (c *anthropicEgressCanary) check(
 	if !c.circuitOpenUntil.IsZero() {
 		if now.Before(c.circuitOpenUntil) {
 			c.mu.Unlock()
-			return nil
+			return lastBlock
 		}
 		if c.halfOpenProbing {
 			// 已有 1 个请求在半开探活，其余并发请求直接 0ms 放行。
 			c.mu.Unlock()
-			return nil
+			return lastBlock
 		}
 		c.halfOpenProbing = true
 		isHalfOpen = true
 	}
 
-	// 3. 单代理 singleflight 去重，避免 30s 到期瞬间并发惊群打爆 cdn-cgi/trace。
+	// 3. 单代理 singleflight 去重，避免到期瞬间并发惊群打爆 cdn-cgi/trace。
 	if inflight, ok := c.inflight[proxyURL]; ok {
 		if isHalfOpen {
 			c.halfOpenProbing = false
 		}
 		c.mu.Unlock()
-		return waitEgressCanaryCall(ctx, inflight, accountID)
+		return waitEgressCanaryCall(ctx, inflight, accountID, lastBlock)
 	}
 
 	call := &egressCanaryCall{done: make(chan struct{})}
 	c.inflight[proxyURL] = call
 	c.mu.Unlock()
 
+	c.launchProbeAsync(ctx, call, upstream, proxyURL, proxyHost, accountID, accountConcurrency, profile, isHalfOpen, lastBlock)
+	return waitEgressCanaryCall(ctx, call, accountID, lastBlock)
+}
+
+func (c *anthropicEgressCanary) launchProbeAsync(
+	ctx context.Context,
+	call *egressCanaryCall,
+	upstream HTTPUpstream,
+	proxyURL, proxyHost string,
+	accountID int64,
+	accountConcurrency int,
+	profile *tlsfingerprint.Profile,
+	isHalfOpen bool,
+	lastBlock error,
+) {
 	// 脱离单个调用方的取消信号执行共享探活，避免首个调用方提前断连污染并发等待者；
 	// 独立 goroutine + recover 确保探活异常永不导致等待者死锁或进程崩溃。
 	probeParentCtx := context.WithoutCancel(ctx)
@@ -284,10 +325,10 @@ func (c *anthropicEgressCanary) check(
 			if r := recover(); r != nil {
 				slog.Error("anthropic_egress_canary_probe_panic", "proxy", proxyHost, "panic", r)
 				c.clearHalfOpen(isHalfOpen)
-				err = nil
+				err = lastBlock
 			} else if !finished {
 				c.clearHalfOpen(isHalfOpen)
-				err = nil
+				err = lastBlock
 			}
 			c.mu.Lock()
 			call.err = err
@@ -296,24 +337,48 @@ func (c *anthropicEgressCanary) check(
 			c.mu.Unlock()
 		}()
 		err = c.probeOnce(probeParentCtx, upstream, proxyURL, proxyHost, accountID, accountConcurrency, profile, isHalfOpen)
+		if err == nil && lastBlock != nil {
+			c.mu.Lock()
+			cached := c.entries[proxyURL]
+			if cached == nil || cached.verdict != egressVerdictOK {
+				err = lastBlock
+			}
+			c.mu.Unlock()
+		}
 		finished = true
 	}()
-
-	return waitEgressCanaryCall(ctx, call, accountID)
 }
 
-func waitEgressCanaryCall(ctx context.Context, call *egressCanaryCall, accountID int64) error {
+func waitEgressCanaryCall(ctx context.Context, call *egressCanaryCall, accountID int64, lastBlock error) error {
+	// The probe has its own deadline. Reserve at least half of a short caller
+	// deadline for dispatch, and let the shared probe finish for later callers.
+	wait := egressCanaryDispatchWait
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline)/2)
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	select {
-	case <-call.done:
-		if geoErr, ok := call.err.(*EgressGeoBlockedError); ok {
-			cp := *geoErr
-			cp.AccountID = accountID
-			return &cp
+	case <-timer.C:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return call.err
+		select {
+		case <-call.done:
+		default:
+			return lastBlock
+		}
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-call.done:
 	}
+
+	if geoErr, ok := call.err.(*EgressGeoBlockedError); ok {
+		cp := *geoErr
+		cp.AccountID = accountID
+		return &cp
+	}
+	return call.err
 }
 
 func (c *anthropicEgressCanary) probeOnce(
@@ -368,7 +433,7 @@ func (c *anthropicEgressCanary) probeOnce(
 	c.consecutiveDegraded = 0
 	c.circuitOpenUntil = time.Time{}
 	c.halfOpenProbing = false
-	if len(c.entries) >= egressCanaryMaxEntries {
+	if _, exists := c.entries[proxyURL]; !exists && len(c.entries) >= egressCanaryMaxEntries {
 		c.entries = make(map[string]*egressCanaryEntry)
 	}
 	prev, hadPrev := c.lastGood[proxyURL]
@@ -410,6 +475,7 @@ func (c *anthropicEgressCanary) probeOnce(
 		verdict:   egressVerdictOK,
 		ip:        ip,
 		loc:       loc,
+		refreshAt: now.Add(egressCanaryOKSoftTTL),
 		expiresAt: now.Add(egressCanaryOKTTL),
 	}
 	c.entries[proxyURL] = &entry
@@ -433,12 +499,13 @@ func (c *anthropicEgressCanary) clearHalfOpen(isHalfOpen bool) {
 func (c *anthropicEgressCanary) recordDegraded(proxyURL, proxyHost string, isHalfOpen, endpointDegraded bool, reason, detail string) {
 	now := c.currentTime()
 	c.mu.Lock()
-	if len(c.entries) >= egressCanaryMaxEntries {
+	if _, exists := c.entries[proxyURL]; !exists && len(c.entries) >= egressCanaryMaxEntries {
 		c.entries = make(map[string]*egressCanaryEntry)
 	}
-	c.entries[proxyURL] = &egressCanaryEntry{
-		verdict:   egressVerdictFailOpen,
-		expiresAt: now.Add(egressCanaryFailOpenTTL),
+	if entry := c.entries[proxyURL]; entry != nil && entry.verdict == egressVerdictBlocked {
+		entry.expiresAt = now.Add(egressCanaryFailOpenTTL)
+	} else {
+		c.entries[proxyURL] = &egressCanaryEntry{verdict: egressVerdictFailOpen, expiresAt: now.Add(egressCanaryFailOpenTTL)}
 	}
 	tripped := false
 	if isHalfOpen {

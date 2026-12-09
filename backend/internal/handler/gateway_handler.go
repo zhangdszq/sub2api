@@ -123,6 +123,7 @@ func NewGatewayHandler(
 // Messages handles Claude API compatible messages endpoint
 // POST /v1/messages
 func (h *GatewayHandler) Messages(c *gin.Context) {
+	c.Request = c.Request.WithContext(service.WithForbiddenPenaltyTracking(c.Request.Context()))
 	// 从context获取apiKey和user（ApiKeyAuth中间件已设置）
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok {
@@ -2391,6 +2392,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, parsedReq.Model, parsedReq.Model, service.PlatformAnthropic)
 		if !cls.ModelNotFound {
 			markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+			setNoRetryHeaderIfApplicable(c, cls.Status, false, false)
 		}
 		h.errorResponse(c, cls.Status, cls.ErrType, cls.Message)
 		return
