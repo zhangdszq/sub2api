@@ -268,8 +268,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	}
 
 	usage := parseClaudeUsageFromResponseBody(body)
-	if IsForceCacheBilling(ctx) && usage.InputTokens > 0 {
-		body, err = classifyAnthropicResponseInputAsCacheRead(body, usage)
+	if IsForceCacheBilling(ctx) {
+		body, err = classifyAnthropicResponseInputAsCacheRead(body)
 		if err != nil {
 			return nil, err
 		}

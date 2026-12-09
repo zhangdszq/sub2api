@@ -698,6 +698,7 @@ type ClaudeUsage struct {
 	cacheCreationInputTokensFromDetails bool
 	promptTotalTokens                   int
 	promptTotalPresent                  bool
+	streamIterations                    *anthropicStreamIterationState
 }
 
 // ForwardResult 转发结果

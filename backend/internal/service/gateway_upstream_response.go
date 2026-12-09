@@ -1165,7 +1165,8 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		// Cache TTL Override: 重写 SSE 事件中的 cache_creation 分类。
 		// 账号级设置优先；全局 1h 请求注入开启时，默认把 usage 计费归回 5m。
-		if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
+		overrideTarget, overrideCacheTTL := s.resolveCacheTTLUsageOverrideTarget(ctx, account)
+		if overrideCacheTTL {
 			if eventType == "message_start" {
 				if msg, ok := event["message"].(map[string]any); ok {
 					if u, ok := msg["usage"].(map[string]any); ok {
@@ -1197,7 +1198,11 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
-		usagePatch := s.extractSSEUsagePatch(event)
+		usagePatch := s.extractSSEUsagePatch(event, dataLine)
+		if overrideCacheTTL && usagePatch != nil && usagePatch.iterations != nil {
+			applyCacheTTLOverride(&usagePatch.iterations.total, overrideTarget)
+			applyCacheTTLOverride(&usagePatch.iterations.compaction, overrideTarget)
+		}
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
 			sawTerminalEvent = true
 		}
@@ -1469,12 +1474,13 @@ func (s *GatewayService) parseSSEUsage(data string, usage *ClaudeUsage) {
 		return
 	}
 
-	if patch := s.extractSSEUsagePatch(event); patch != nil {
+	if patch := s.extractSSEUsagePatch(event, data); patch != nil {
 		mergeSSEUsagePatch(usage, patch)
 	}
 }
 
 type sseUsagePatch struct {
+	iterations               *anthropicStreamIterationSnapshot
 	promptTokens             int
 	promptCacheMissTokens    *int
 	inputTokens              int
@@ -1491,7 +1497,7 @@ type sseUsagePatch struct {
 	hasCacheCreation1h       bool
 }
 
-func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePatch {
+func (s *GatewayService) extractSSEUsagePatch(event map[string]any, data string) *sseUsagePatch {
 	if len(event) == 0 {
 		return nil
 	}
@@ -1505,6 +1511,11 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			return nil
 		}
 
+		if usageObj["iterations"] != nil {
+			if snapshot := readAnthropicStreamIterationSnapshot(gjson.Get(data, "message.usage")); snapshot != nil {
+				return &sseUsagePatch{iterations: snapshot}
+			}
+		}
 		patch := extractAnthropicPromptPatch(usageObj)
 		patch.hasInputTokens = true
 		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok {
@@ -1543,6 +1554,11 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			return nil
 		}
 
+		if usageObj["iterations"] != nil {
+			if snapshot := readAnthropicStreamIterationSnapshot(gjson.Get(data, "usage")); snapshot != nil {
+				return &sseUsagePatch{iterations: snapshot}
+			}
+		}
 		patch := extractAnthropicPromptPatch(usageObj)
 		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok && v > 0 {
 			patch.inputTokens = v
@@ -1602,6 +1618,14 @@ func applyAnthropicCacheReadAliases(patch *sseUsagePatch, usageObj map[string]an
 func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 	if usage == nil || patch == nil {
 		return
+	}
+	if snapshot := patch.iterations; snapshot != nil {
+		usage.applyAnthropicIterationSnapshot(snapshot.total, snapshot.compaction)
+		return
+	}
+	if usage.streamIterations != nil {
+		defer usage.refreshStreamIterationTotals()
+		usage = usage.streamTopLevelUsage()
 	}
 
 	if patch.hasInputTokens {
@@ -1744,8 +1768,10 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
 
-	mergeRawAnthropicCacheCreationUsage(gjson.GetBytes(body, "usage"), &response.Usage)
-	normalizeAnthropicCompatiblePromptUsage(gjson.GetBytes(body, "usage"), &response.Usage)
+	usageNode := gjson.GetBytes(body, "usage")
+	iterationTotal, _, hasCompaction := anthropicIterationUsage(usageNode)
+	mergeRawAnthropicCacheCreationUsage(usageNode, &response.Usage)
+	normalizeAnthropicCompatiblePromptUsage(usageNode, &response.Usage)
 
 	// 兼容 Kimi cached_tokens → cache_read_input_tokens
 	if response.Usage.CacheReadInputTokens == 0 {
@@ -1763,6 +1789,9 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	// Cache TTL Override: 重写 non-streaming 响应中的 cache_creation 分类。
 	// 账号级设置优先；全局 1h 请求注入开启时，默认把 usage 计费归回 5m。
 	if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
+		if hasCompaction {
+			applyCacheTTLOverride(&iterationTotal, overrideTarget)
+		}
 		if changed := applyCacheTTLOverride(&response.Usage, overrideTarget); changed && !preserveAnthropicClientSemantics(ctx) && gjson.GetBytes(body, "usage.cache_creation").IsObject() {
 			// 同步更新 body JSON 中的嵌套 cache_creation 对象
 			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens", response.Usage.CacheCreation5mTokens); err == nil {
@@ -1794,6 +1823,10 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	// 写入响应
 	c.Data(resp.StatusCode, contentType, body)
 
+	if hasCompaction {
+		iterationTotal.ImageOutputTokens = response.Usage.ImageOutputTokens
+		return &iterationTotal, nil
+	}
 	return &response.Usage, nil
 }
 

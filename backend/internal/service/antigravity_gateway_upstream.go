@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // ForwardUpstream 使用 base_url + /v1/messages + 双 header 认证透传上游 Claude 请求
@@ -310,16 +311,18 @@ func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp 
 // 仅读取顶层 event.usage 会漏掉 message_start 的输入侧字段，导致流式透传请求落库的
 // usage_logs 记录 input_tokens=0。
 func (s *AntigravityGatewayService) extractSSEUsage(line string, usage *ClaudeUsage) {
-	if !strings.HasPrefix(line, "data: ") {
+	dataStr, ok := extractAnthropicSSEDataLine(line)
+	if !ok {
 		return
 	}
-	dataStr := strings.TrimPrefix(line, "data: ")
 	var event map[string]any
 	if json.Unmarshal([]byte(dataStr), &event) != nil {
 		return
 	}
 	var u map[string]any
+	usagePath := "usage"
 	if eventType, _ := event["type"].(string); eventType == "message_start" {
+		usagePath = "message.usage"
 		if msg, ok := event["message"].(map[string]any); ok {
 			u, _ = msg["usage"].(map[string]any)
 		}
@@ -329,6 +332,14 @@ func (s *AntigravityGatewayService) extractSSEUsage(line string, usage *ClaudeUs
 	if u == nil {
 		return
 	}
+	if _, hasIterations := u["iterations"]; hasIterations {
+		if total, compact, ok := anthropicIterationUsage(gjson.Get(dataStr, usagePath)); ok {
+			usage.applyAnthropicIterationSnapshot(total, compact)
+			return
+		}
+	}
+	defer usage.refreshStreamIterationTotals()
+	usage = usage.streamTopLevelUsage()
 	if v, ok := u["input_tokens"].(float64); ok && int(v) > 0 {
 		usage.InputTokens = int(v)
 	}
@@ -361,6 +372,11 @@ func (s *AntigravityGatewayService) extractClaudeUsage(body []byte) *ClaudeUsage
 		return usage
 	}
 	if u, ok := resp["usage"].(map[string]any); ok {
+		if _, hasIterations := u["iterations"]; hasIterations {
+			if total, _, ok := anthropicIterationUsage(gjson.GetBytes(body, "usage")); ok {
+				return &total
+			}
+		}
 		if v, ok := u["input_tokens"].(float64); ok {
 			usage.InputTokens = int(v)
 		}
