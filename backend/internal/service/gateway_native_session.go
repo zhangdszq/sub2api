@@ -4,12 +4,59 @@ import (
 	"encoding/json"
 	"log/slog"
 	"strconv"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/cespare/xxhash/v2"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// HasAnthropicThread reports whether an Anthropic Messages request carries a
+// message-threads directive (e.g. thread: {"type":"create"} or {"type":"continue",...}).
+func HasAnthropicThread(parsed *ParsedRequest) bool {
+	if parsed == nil || parsed.Body == nil {
+		return false
+	}
+	return gjson.GetBytes(parsed.Body.Bytes(), "thread").IsObject()
+}
+
+// AnthropicThreadMessageStickyKey returns a tenant/API-key-scoped sticky cache key
+// for an Anthropic server-side thread message ID ("msg_...").
+// Server-side threads belong strictly to the upstream OAuth account/organization
+// that produced previous_message_id; routing a continue turn to another account
+// returns 404 thread_not_found.
+func AnthropicThreadMessageStickyKey(apiKeyID int64, messageID string) string {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return ""
+	}
+	digest := xxhash.New()
+	for _, field := range []string{"anthropic-thread-msg-v1", strconv.FormatInt(apiKeyID, 10), messageID} {
+		_, _ = digest.WriteString(strconv.Itoa(len(field)))
+		_, _ = digest.WriteString(":")
+		_, _ = digest.WriteString(field)
+	}
+	return "thr:" + strconv.FormatUint(digest.Sum64(), 36)
+}
+
+// AnthropicThreadContinueStickyKey returns the sticky key for a message-threads
+// continuation turn (thread.type == "continue" with non-empty previous_message_id).
+func AnthropicThreadContinueStickyKey(parsed *ParsedRequest) string {
+	if parsed == nil || parsed.Body == nil {
+		return ""
+	}
+	body := parsed.Body.Bytes()
+	prevMsgID, ok := claudeThreadContinuationPrevMessageID(body)
+	if !ok || prevMsgID == "" {
+		return ""
+	}
+	var keyID int64
+	if parsed.SessionContext != nil {
+		keyID = parsed.SessionContext.APIKeyID
+	}
+	return AnthropicThreadMessageStickyKey(keyID, prevMsgID)
+}
 
 // GenerateNativeAnthropicSessionHash is the native Messages routing policy for
 // authenticated MICRO enterprises. The legacy policy remains unchanged for all

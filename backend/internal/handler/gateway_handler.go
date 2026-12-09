@@ -299,6 +299,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		ClaudeCodeSessionID: service.ClaudeCodeSessionIDFromHeader(c),
 	}
 	sessionHash := h.generateMessagesSessionHash(c, apiKey, parsedReq)
+	hasClaudeThread := service.HasAnthropicThread(parsedReq)
+	threadContinueKey := service.AnthropicThreadContinueStickyKey(parsedReq)
 
 	// [DEBUG-STICKY] 打印会话 hash 生成结果
 	reqLog.Info("sticky.session_hash_generated",
@@ -321,24 +323,36 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 
 	// 查询粘性会话绑定的账号 ID
+	// 若为 message-threads 续写（thread.type=="continue"），优先按 previous_message_id
+	// 反查创建该消息的上游账号，避免跨号路由触发 404 thread_not_found。
 	var sessionBoundAccountID int64
-	if sessionKey != "" {
+	if platform != service.PlatformGemini && threadContinueKey != "" {
+		if threadBoundID, _ := h.gatewayService.GetCachedSessionAccountID(c.Request.Context(), apiKey.GroupID, threadContinueKey); threadBoundID > 0 {
+			sessionKey = threadContinueKey
+			sessionBoundAccountID = threadBoundID
+			reqLog.Info("sticky.thread_continue_lookup",
+				zap.String("thread_session_key", threadContinueKey),
+				zap.Int64("bound_account_id", threadBoundID),
+			)
+		}
+	}
+	if sessionBoundAccountID == 0 && sessionKey != "" {
 		sessionBoundAccountID, _ = h.gatewayService.GetCachedSessionAccountID(c.Request.Context(), apiKey.GroupID, sessionKey)
 		// [DEBUG-STICKY] 打印粘性会话查询结果
 		reqLog.Info("sticky.cache_lookup",
 			zap.String("session_key", sessionKey),
 			zap.Int64("bound_account_id", sessionBoundAccountID),
 		)
-		if sessionBoundAccountID > 0 {
-			prefetchedGroupID := int64(0)
-			if apiKey.GroupID != nil {
-				prefetchedGroupID = *apiKey.GroupID
-			}
-			ctx := service.WithPrefetchedStickySession(c.Request.Context(), sessionBoundAccountID, prefetchedGroupID, h.metadataBridgeEnabled())
-			c.Request = c.Request.WithContext(ctx)
-		}
-	} else {
+	} else if sessionBoundAccountID == 0 {
 		reqLog.Info("sticky.no_session_key", zap.String("session_hash", sessionHash))
+	}
+	if sessionBoundAccountID > 0 {
+		prefetchedGroupID := int64(0)
+		if apiKey.GroupID != nil {
+			prefetchedGroupID = *apiKey.GroupID
+		}
+		ctx := service.WithPrefetchedStickySession(c.Request.Context(), sessionBoundAccountID, prefetchedGroupID, h.metadataBridgeEnabled())
+		c.Request = c.Request.WithContext(ctx)
 	}
 	// 判断是否真的绑定了粘性会话：有 sessionKey 且已经绑定到某个账号
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
@@ -1206,6 +1220,20 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				cancelBind()
 				if bindErr != nil {
 					reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Int("failed_over_account_count", len(failedOverAccountIDs)), zap.Error(bindErr))
+				}
+			}
+			if hasClaudeThread && result != nil && result.UpstreamResponseMessageID != "" {
+				var bindKeyID int64
+				if currentAPIKey != nil {
+					bindKeyID = currentAPIKey.ID
+				}
+				if threadRespKey := service.AnthropicThreadMessageStickyKey(bindKeyID, result.UpstreamResponseMessageID); threadRespKey != "" {
+					bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+					bindErr := h.gatewayService.BindStickySessionWithTTL(bindCtx, currentAPIKey.GroupID, threadRespKey, account.ID, account.GetStickySessionTTL())
+					cancelBind()
+					if bindErr != nil {
+						reqLog.Warn("gateway.bind_thread_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+					}
 				}
 			}
 
@@ -2334,6 +2362,11 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		ClaudeCodeSessionID: service.ClaudeCodeSessionIDFromHeader(c),
 	}
 	sessionHash := h.generateMessagesSessionHash(c, apiKey, parsedReq)
+	if threadContinueKey := service.AnthropicThreadContinueStickyKey(parsedReq); threadContinueKey != "" {
+		if threadBoundID, _ := h.gatewayService.GetCachedSessionAccountID(c.Request.Context(), apiKey.GroupID, threadContinueKey); threadBoundID > 0 {
+			sessionHash = threadContinueKey
+		}
+	}
 
 	// 选择支持该模型的账号
 	account, err := h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model)

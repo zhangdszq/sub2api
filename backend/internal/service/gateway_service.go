@@ -713,6 +713,10 @@ type ForwardResult struct {
 	// UpstreamResponseServiceTier is the tier the upstream reports having used
 	// (Anthropic usage.speed: "fast" / "standard"); "" when not declared.
 	UpstreamResponseServiceTier string
+	// UpstreamResponseMessageID is the Anthropic response message id ("msg_...")
+	// observed from the upstream body or SSE message_start event, used to pin
+	// subsequent message-threads continue turns onto the owning upstream account.
+	UpstreamResponseMessageID string
 	Stream                      bool
 	Duration                    time.Duration
 	FirstTokenMs                *int // 首字时间（流式请求）

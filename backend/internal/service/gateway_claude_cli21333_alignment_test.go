@@ -355,3 +355,135 @@ func TestMessageThreadsContinuationBehavior(t *testing.T) {
 		require.False(t, gjson.GetBytes(out, "diagnostics").Exists())
 	})
 }
+
+func TestMessageThreads_ResponseMessageIDCaptureAndStickyKeys(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("observer captures message id from non-stream and stream payloads", func(t *testing.T) {
+		c1, _ := gin.CreateTestContext(httptest.NewRecorder())
+		obs1 := beginUpstreamResponseModelObservation(c1)
+		obs1.ObserveAnthropic([]byte(`{"id":"msg_nonstream_123","type":"message","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":2}}`))
+		require.Equal(t, "msg_nonstream_123", observedUpstreamResponseMessageID(c1))
+
+		c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+		obs2 := beginUpstreamResponseModelObservation(c2)
+		obs2.ObserveAnthropic([]byte(`{"type":"message_start","message":{"id":"msg_stream_456","type":"message","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1}}}`))
+		obs2.ObserveAnthropic([]byte(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`))
+		require.Equal(t, "msg_stream_456", observedUpstreamResponseMessageID(c2))
+	})
+
+	t.Run("Forward populates UpstreamResponseMessageID for OAuth and API key passthrough", func(t *testing.T) {
+		cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+		settings := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{}}, cfg)
+
+		cases := []struct {
+			name    string
+			account *Account
+			stream  bool
+			resp    *http.Response
+			wantID  string
+		}{
+			{
+				name: "oauth non-stream",
+				account: &Account{
+					ID: 601, Name: "oauth-thread", Platform: PlatformAnthropic, Type: AccountTypeOAuth,
+					Credentials: map[string]any{"access_token": "oauth-token"}, Status: StatusActive, Schedulable: true,
+				},
+				resp: &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_oauth_ns_1","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`)),
+				},
+				wantID: "msg_oauth_ns_1",
+			},
+			{
+				name: "oauth stream micro",
+				account: &Account{
+					ID: 602, Name: "oauth-thread-stream", Platform: PlatformAnthropic, Type: AccountTypeOAuth,
+					Credentials: map[string]any{"access_token": "oauth-token"}, Status: StatusActive, Schedulable: true,
+				},
+				stream: true,
+				resp: &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(
+						"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_oauth_sse_2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+							"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+					)),
+				},
+				wantID: "msg_oauth_sse_2",
+			},
+			{
+				name: "apikey passthrough non-stream",
+				account: &Account{
+					ID: 603, Name: "apikey-relay", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+					Credentials: map[string]any{"api_key": "sk-ant-relay", "base_url": "https://api.anthropic.com"},
+					Extra:       map[string]any{"anthropic_passthrough": true},
+					Status:      StatusActive, Schedulable: true,
+				},
+				resp: &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_relay_ns_3","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`)),
+				},
+				wantID: "msg_relay_ns_3",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				upstream := &anthropicHTTPUpstreamRecorder{resp: tc.resp}
+				svc := &GatewayService{
+					cfg:                  cfg,
+					responseHeaderFilter: compileResponseHeaderFilter(cfg),
+					httpUpstream:         upstream,
+					settingService:       settings,
+					rateLimitService:     &RateLimitService{},
+					deferredService:      &DeferredService{},
+				}
+				ctx := context.WithValue(context.Background(), trustedClaudeInjectionModeContextKey{}, ClaudeInjectionModeMicro)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				body := `{"model":"claude-opus-5-5","max_tokens":64,"thread":{"type":"create"},"messages":[{"role":"user","content":"hi"}]}`
+				if tc.stream {
+					body = `{"model":"claude-opus-5-5","max_tokens":64,"stream":true,"thread":{"type":"create"},"messages":[{"role":"user","content":"hi"}]}`
+				}
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
+				c.Request.Header.Set("Anthropic-Beta", claude.BetaMessageThreads)
+				parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), PlatformAnthropic)
+				require.NoError(t, err)
+
+				res, err := svc.Forward(ctx, c, tc.account, parsed)
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				require.Equal(t, tc.wantID, res.UpstreamResponseMessageID)
+			})
+		}
+	})
+
+	t.Run("thread sticky keys isolate by apiKeyID and match create response to continue request", func(t *testing.T) {
+		createReq, err := ParseGatewayRequest(NewRequestBodyRef([]byte(`{"model":"claude-opus-5-5","thread":{"type":"create"},"messages":[{"role":"user","content":"hi"}]}`)), PlatformAnthropic)
+		require.NoError(t, err)
+		createReq.SessionContext = &SessionContext{APIKeyID: 7}
+		require.True(t, HasAnthropicThread(createReq))
+		require.Empty(t, AnthropicThreadContinueStickyKey(createReq))
+
+		contReq, err := ParseGatewayRequest(NewRequestBodyRef([]byte(`{"model":"claude-opus-5-5","thread":{"type":"continue","previous_message_id":"msg_abc_1"},"messages":[{"role":"user","content":"follow up"}]}`)), PlatformAnthropic)
+		require.NoError(t, err)
+		contReq.SessionContext = &SessionContext{APIKeyID: 7}
+		require.True(t, HasAnthropicThread(contReq))
+
+		keyFromCreateResp := AnthropicThreadMessageStickyKey(7, "msg_abc_1")
+		keyFromContinueReq := AnthropicThreadContinueStickyKey(contReq)
+		require.NotEmpty(t, keyFromCreateResp)
+		require.Equal(t, keyFromCreateResp, keyFromContinueReq)
+
+		// Different API key must never collide with another tenant's message id.
+		require.NotEqual(t, keyFromCreateResp, AnthropicThreadMessageStickyKey(8, "msg_abc_1"))
+
+		// Non-thread request returns false / empty.
+		plainReq, err := ParseGatewayRequest(NewRequestBodyRef([]byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)), PlatformAnthropic)
+		require.NoError(t, err)
+		require.False(t, HasAnthropicThread(plainReq))
+		require.Empty(t, AnthropicThreadContinueStickyKey(plainReq))
+	})
+}

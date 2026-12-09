@@ -36,6 +36,7 @@ type upstreamResponseModelObserver struct {
 	firstTier         string
 	firstTierConflict bool
 	terminalTier      string
+	messageID         string
 }
 
 func (o *upstreamResponseModelObserver) Observe(model string, terminal bool) {
@@ -90,10 +91,13 @@ func (o *upstreamResponseModelObserver) ObserveOpenAI(payload []byte, eventType 
 func (o *upstreamResponseModelObserver) ObserveAnthropic(payload []byte) {
 	model := firstValidTrimmedGJSONString(payload, "message.model", "model")
 	o.Observe(model, false)
-	// usage.speed travels with the message object (message_start in streams,
-	// the top-level body otherwise), i.e. only in payloads that declare a model.
+	// usage.speed and message.id travel with the message object (message_start in
+	// streams, the top-level body otherwise), i.e. only in payloads that declare a model.
 	if model == "" {
 		return
+	}
+	if o.messageID == "" {
+		o.messageID = firstValidTrimmedGJSONString(payload, "message.id", "id")
 	}
 	tier := normalizeObservedAnthropicSpeed(firstValidTrimmedGJSONString(payload, "message.usage.speed", "usage.speed"))
 	o.ObserveServiceTier(tier, false)
@@ -185,6 +189,13 @@ func (o *upstreamResponseModelObserver) Conflict() bool {
 	return o != nil && o.conflict
 }
 
+func (o *upstreamResponseModelObserver) MessageID() string {
+	if o == nil {
+		return ""
+	}
+	return o.messageID
+}
+
 func beginUpstreamResponseModelObservation(c *gin.Context) *upstreamResponseModelObserver {
 	observer := &upstreamResponseModelObserver{}
 	if c != nil {
@@ -215,6 +226,10 @@ func observedUpstreamResponseModelConflict(c *gin.Context) bool {
 
 func observedUpstreamResponseServiceTier(c *gin.Context) string {
 	return upstreamResponseModelObserverFromContext(c).ServiceTier()
+}
+
+func observedUpstreamResponseMessageID(c *gin.Context) string {
+	return upstreamResponseModelObserverFromContext(c).MessageID()
 }
 
 // resolvedOpenAIUpstreamServiceTierFromObserver preserves the final outbound
