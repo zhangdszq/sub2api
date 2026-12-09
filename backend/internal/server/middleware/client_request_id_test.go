@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,4 +67,13 @@ func TestClientRequestIDPreservesExistingContextID(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, "existing-client-request-id", w.Body.String())
 	require.Equal(t, "existing-client-request-id", w.Header().Get(clientRequestIDHeader))
+	traceID := w.Result().Header.Get(service.AnyTokenTraceIDHeader)
+	require.NoError(t, uuid.Validate(traceID))
+
+	// A legacy correlator can be reused across requests; it cannot serve as
+	// the unique database ID for two independent rejection records.
+	second := httptest.NewRecorder()
+	router.ServeHTTP(second, req.Clone(req.Context()))
+	require.Equal(t, "existing-client-request-id", second.Header().Get(clientRequestIDHeader))
+	require.NotEqual(t, traceID, second.Result().Header.Get(service.AnyTokenTraceIDHeader))
 }

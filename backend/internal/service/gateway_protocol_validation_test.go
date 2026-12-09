@@ -274,6 +274,6 @@ func TestValidateAnthropicMessagesTopLevelFields(t *testing.T) {
 	// Guard against panic when gin.Context has nil Request.
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	require.NotPanics(t, func() {
-		EmitAnyTokenLocalValidationError(c, nil, "claude-opus-5-5")
+		EmitAnyTokenLocalValidationError(c, nil, "claude-opus-5-5", AnyTokenRequestMessages)
 	})
 }

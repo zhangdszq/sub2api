@@ -30,8 +30,9 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			headers = c.Request.Header
 		}
 		if err := validateAnthropicClientRequest(parsed.Body.Bytes(), headers, true); err != nil {
+			BeginAnyTokenRequestTrace(c)
 			s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return err
+			return &gatewayRequestValidationError{err}
 		}
 	}
 	// Antigravity 账户不支持 count_tokens，返回 404 让客户端 fallback 到本地估算。
@@ -66,8 +67,9 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	}
 	if account != nil && account.Platform == PlatformAnthropic {
 		if err := validateClaude55Request(parsed.Body.Bytes(), validationModel); err != nil {
+			BeginAnyTokenRequestTrace(c)
 			s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return err
+			return &gatewayRequestValidationError{err}
 		}
 	}
 
@@ -807,6 +809,8 @@ var countTokensAllowedTopLevelFields = map[string]struct{}{
 	"thinking":           {},
 	"mcp_servers":        {},
 	"context_management": {},
+	"compaction":         {},
+	"billing_policy":     {},
 	"cache_control":      {},
 	"output_config":      {},
 	"output_format":      {},

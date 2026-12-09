@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -8,12 +9,15 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
 const anthropicBetaThinkingDisplayUpdates = "thinking-display-updates-2026-08-18"
+
+var errAnthropicBodyMustBeObject = errors.New("request body must be a JSON object")
 
 // anthropicMessagesAllowedTopLevelFields enumerates every recognized top-level
 // field accepted by the Anthropic /v1/messages API (core + known beta + gateway
@@ -41,6 +45,8 @@ var anthropicMessagesAllowedTopLevelFields = map[string]struct{}{
 	"output_config":         {},
 	"output_format":         {},
 	"context_management":    {},
+	"compaction":            {},
+	"billing_policy":        {},
 	"mcp_servers":           {},
 	"container":             {},
 	"speed":                 {},
@@ -60,40 +66,41 @@ var anthropicMessagesAllowedTopLevelFields = map[string]struct{}{
 // on Anthropic /v1/messages (and count_tokens) ingress before touching any
 // upstream account or proxy, returning Anthropic's exact error phrasing.
 // Callers passing already-validated bodies from ParseGatewayRequest can use
-// ValidateParsedAnthropicMessagesTopLevelFields to avoid a second full-body syntax pass.
+// ValidateParsedAnthropicMessagesTopLevelFields to reuse the parser's root scan.
 func ValidateAnthropicMessagesTopLevelFields(body []byte) error {
 	if !gjson.ValidBytes(body) {
 		return fmt.Errorf("request body must be valid JSON")
 	}
-	return validateAnthropicMessagesTopLevelFieldsRaw(body)
-}
-
-// ValidateParsedAnthropicMessagesTopLevelFields validates top-level keys on a
-// request body already verified as valid JSON by ParseGatewayRequest, using a
-// zero-copy JSON view to avoid duplicating large multimodal payloads.
-func ValidateParsedAnthropicMessagesTopLevelFields(parsed *ParsedRequest) error {
-	if parsed == nil || parsed.Body == nil {
-		return fmt.Errorf("request body must be a JSON object")
-	}
-	return validateAnthropicMessagesTopLevelFieldsRaw(parsed.Body.Bytes())
-}
-
-func validateAnthropicMessagesTopLevelFieldsRaw(body []byte) error {
 	root := parseRawJSONView(body)
 	if !root.IsObject() {
-		return fmt.Errorf("request body must be a JSON object")
+		return errAnthropicBodyMustBeObject
 	}
 	var unknownErr error
 	root.ForEach(func(k, _ gjson.Result) bool {
-		if k.Type == gjson.String {
-			if _, ok := anthropicMessagesAllowedTopLevelFields[k.Str]; !ok {
-				unknownErr = fmt.Errorf("%s: Extra inputs are not permitted", strings.Clone(k.Str))
-				return false
-			}
-		}
-		return true
+		unknownErr = validateAnthropicMessageFieldName(k.Str)
+		return unknownErr == nil
 	})
 	return unknownErr
+}
+
+// ValidateParsedAnthropicMessagesTopLevelFields returns the result from the
+// immutable Anthropic body snapshot. An unparsed or replaced body is validated
+// from its current bytes.
+func ValidateParsedAnthropicMessagesTopLevelFields(parsed *ParsedRequest) error {
+	if parsed == nil || parsed.Body == nil {
+		return errAnthropicBodyMustBeObject
+	}
+	if state := parsed.Body.parsed; state != nil && state.protocol == domain.PlatformAnthropic {
+		return state.anthropicTopLevelErr
+	}
+	return ValidateAnthropicMessagesTopLevelFields(parsed.Body.Bytes())
+}
+
+func validateAnthropicMessageFieldName(name string) error {
+	if _, ok := anthropicMessagesAllowedTopLevelFields[name]; !ok {
+		return fmt.Errorf("%s: Extra inputs are not permitted", name)
+	}
+	return nil
 }
 
 // validateAnthropicClientRequest checks the original request before compatibility

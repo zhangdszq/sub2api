@@ -109,16 +109,18 @@ type gatewayRequestBodyState struct {
 	stream, hasSystem, thinkingEnabled                         bool
 	maxTokens                                                  int
 	protocol                                                   string
+	anthropicTopLevelErr                                       error
 	systemRange, messagesRange, inputRange                     jsonRange
 	fingerprint                                                uint64
 }
 
-func (p *ParsedRequest) saveBodyState() {
+func (p *ParsedRequest) saveBodyState(anthropicTopLevelErr error) {
 	p.Body.parsed = &gatewayRequestBodyState{
 		model: p.Model, metadataUserID: p.MetadataUserID, promptCacheKey: p.PromptCacheKey, outputEffort: p.OutputEffort, speed: p.Speed,
 		stream: p.Stream, hasSystem: p.HasSystem, thinkingEnabled: p.ThinkingEnabled, maxTokens: p.MaxTokens,
 		protocol: p.protocol, systemRange: p.systemRange, messagesRange: p.messagesRange, inputRange: p.inputRange,
-		fingerprint: maphash.Bytes(gatewayRequestBodySeed, p.Body.Bytes()),
+		anthropicTopLevelErr: anthropicTopLevelErr,
+		fingerprint:          maphash.Bytes(gatewayRequestBodySeed, p.Body.Bytes()),
 	}
 }
 
@@ -200,6 +202,8 @@ func clearGatewayRequestRanges(parsed *ParsedRequest) {
 // gjson.Get("metadata.user_id") 下取到 "u"，这里以 Exists() 作为「还没取到」的判据
 // 复现该重试行为。
 type gatewayRequestRootFields struct {
+	anthropicTopLevelErr error
+
 	model          gjson.Result
 	stream         gjson.Result
 	maxTokens      gjson.Result
@@ -222,9 +226,19 @@ type gatewayRequestRootFields struct {
 // 1 MiB body 上每个缺失键约 142µs，而一次完整遍历约 220µs——解析一次要做 7 次查找，
 // 其中 6 个键（metadata.user_id / thinking.type / output_config.effort / max_tokens /
 // system / messages）在典型 Responses 请求里都不存在。
-func scanGatewayRequestRoot(body []byte) gatewayRequestRootFields {
+func scanGatewayRequestRoot(body []byte, protocol string) gatewayRequestRootFields {
 	var f gatewayRequestRootFields
-	parseRawJSONView(body).ForEach(func(key, value gjson.Result) bool {
+	root := parseRawJSONView(body)
+	checkAnthropicFields := protocol == domain.PlatformAnthropic
+	if checkAnthropicFields && !root.IsObject() {
+		f.anthropicTopLevelErr = errAnthropicBodyMustBeObject
+		return f
+	}
+	root.ForEach(func(key, value gjson.Result) bool {
+		// Defer reporting until the handler has resolved the target platform.
+		if checkAnthropicFields && f.anthropicTopLevelErr == nil {
+			f.anthropicTopLevelErr = validateAnthropicMessageFieldName(key.Str)
+		}
 		switch key.Str {
 		case "model":
 			if !f.model.Exists() {
@@ -350,7 +364,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 	clearGatewayRequestDerivedState(parsed)
 	parsed.protocol = protocol
 
-	fields := scanGatewayRequestRoot(bodyBytes)
+	fields := scanGatewayRequestRoot(bodyBytes, protocol)
 
 	if fields.model.Exists() {
 		if fields.model.Type != gjson.String {
@@ -367,7 +381,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 				parsed.Body.Replace(normalizedBody)
 				bodyBytes = normalizedBody
 				// 改写后旧的值视图指向已失效的字节，重新遍历一次（仅 [1m] 规范化这条罕见路径）。
-				fields = scanGatewayRequestRoot(bodyBytes)
+				fields = scanGatewayRequestRoot(bodyBytes, protocol)
 				parsed.Model = normalizedModel
 			}
 		}
@@ -403,7 +417,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 	}
 
 	setGatewayRequestRangesFromFields(parsed, protocol, fields)
-	parsed.saveBodyState()
+	parsed.saveBodyState(fields.anthropicTopLevelErr)
 	return nil
 }
 

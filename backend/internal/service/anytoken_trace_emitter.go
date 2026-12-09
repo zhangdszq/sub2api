@@ -28,6 +28,10 @@ const (
 	anyTokenBridgeTokenEnv        = "ANYTOKEN_BRIDGE_TOKEN"
 	anyTokenBridgeHeader          = "X-AnyToken-Bridge-Token"
 	AnyTokenRelaySourceMetaHeader = "X-AnyToken-Source-Meta"
+	AnyTokenTraceIDHeader         = "X-AnyToken-Trace-Id"
+	AnyTokenRequestMessages       = "messages"
+	AnyTokenRequestCountTokens    = "count_tokens"
+	anyTokenIngressTraceKey       = "anytoken_ingress_trace"
 	anyTokenRelaySourceGinKey     = "anytoken_relay_source_meta"
 	anyTokenQueueSize             = 16384
 	anyTokenWorkerCount           = 8
@@ -300,7 +304,8 @@ type AnyTokenTracePayload struct {
 	BlockReason         string  `json:"block_reason,omitempty"`
 	CalledAt            string  `json:"called_at"`
 
-	GatewayValidationRejected bool `json:"gateway_validation_rejected,omitempty"`
+	GatewayValidationRejected bool   `json:"gateway_validation_rejected,omitempty"`
+	RequestKind               string `json:"request_kind,omitempty"`
 }
 
 type anyTokenTraceEmitter struct {
@@ -450,41 +455,66 @@ type gatewayRequestValidationError struct{ error }
 
 func (e *gatewayRequestValidationError) Unwrap() error { return e.error }
 
-// EmitAnyTokenLocalValidationError reports a request rejected locally at gateway
-// ingress (e.g., unknown top-level field) before selecting any upstream account.
-func EmitAnyTokenLocalValidationError(c *gin.Context, apiKey *APIKey, model string) {
-	emitAnyTokenLocalValidationError(c, apiKey, model, 0)
+func IsGatewayRequestValidationError(err error) bool {
+	var local *gatewayRequestValidationError
+	return errors.As(err, &local)
 }
 
-func emitAnyTokenLocalValidationError(c *gin.Context, apiKey *APIKey, model string, failoverCount int) {
+type anyTokenIngressTrace struct {
+	id        string
+	startedAt time.Time
+}
+
+// BeginAnyTokenRequestTrace assigns the public correlation ID once, before authentication,
+// body processing or any response write. Only the server's context may supply an ID.
+func BeginAnyTokenRequestTrace(c *gin.Context) (string, time.Time) {
+	if value, exists := c.Get(anyTokenIngressTraceKey); exists {
+		trace := value.(anyTokenIngressTrace)
+		return trace.id, trace.startedAt
+	}
+	startedAt := time.Now()
+	var clientID string
+	if c.Request != nil {
+		clientID, _ = c.Request.Context().Value(ctxkey.ClientRequestID).(string)
+	}
+	id, err := uuid.Parse(clientID)
+	if err != nil {
+		id = uuid.New()
+	}
+	traceID := id.String()
+	c.Set(anyTokenIngressTraceKey, anyTokenIngressTrace{id: traceID, startedAt: startedAt})
+	c.Header(AnyTokenTraceIDHeader, traceID)
+	return traceID, startedAt
+}
+
+// EmitAnyTokenLocalValidationError reports a request rejected locally at gateway
+// ingress (e.g., unknown top-level field) before selecting any upstream account.
+func EmitAnyTokenLocalValidationError(c *gin.Context, apiKey *APIKey, model, requestKind string) {
+	emitAnyTokenLocalValidationError(c, apiKey, model, requestKind, 0)
+}
+
+func emitAnyTokenLocalValidationError(c *gin.Context, apiKey *APIKey, model, requestKind string, failoverCount int) {
+	if c == nil || c.Request == nil || apiKey == nil {
+		return
+	}
+	id, startedAt := BeginAnyTokenRequestTrace(c)
+	latency := time.Since(startedAt)
 	e := getAnyTokenEmitter()
 	if e == nil {
 		return
 	}
-	// ClientRequestID middleware assigns this ID at ingress. A replay of the
-	// same event must hit the same trace row, independently of billing IDs.
-	var clientID, clientIP, sessionID string
-	if c != nil {
-		if c.Request != nil {
-			clientID, _ = c.Request.Context().Value(ctxkey.ClientRequestID).(string)
-			clientIP = c.ClientIP()
-		}
-		sessionID = sanitizeSessionID(ExtractClientSessionID(c))
-	}
-	requestID, parseErr := uuid.Parse(clientID)
-	if parseErr != nil {
-		requestID = uuid.New()
-	}
 	payload := AnyTokenTracePayload{
-		TraceID:                   "local-400-" + requestID.String(),
+		TraceID:                   id,
 		GatewayValidationRejected: true,
-		SessionID:                 sessionID,
+		RequestKind:               requestKind,
+		SessionID:                 sanitizeSessionID(ExtractClientSessionID(c)),
 		Model:                     strings.TrimSpace(model),
-		ClientIP:                  clientIP,
+		ClientIP:                  c.ClientIP(),
 		FailoverCount:             failoverCount,
 		StatusCode:                http.StatusBadRequest,
 		StatusText:                "400 LOCAL_VALIDATION",
-		CalledAt:                  time.Now().UTC().Format(time.RFC3339Nano),
+		TotalLatencyMs:            int(latency.Milliseconds()),
+		CalledAt:                  startedAt.UTC().Format(time.RFC3339Nano),
 	}
 	payload.setErrorAPIKey(apiKey)
 	e.enqueueErrorTrace(payload)
@@ -492,9 +522,8 @@ func emitAnyTokenLocalValidationError(c *gin.Context, apiKey *APIKey, model stri
 
 // EmitAnyTokenForwardError reports a terminal forwarding error with no billable result.
 func EmitAnyTokenForwardError(c *gin.Context, apiKey *APIKey, account *Account, model string, failoverCount int, err error) {
-	var local *gatewayRequestValidationError
-	if errors.As(err, &local) {
-		emitAnyTokenLocalValidationError(c, apiKey, model, failoverCount)
+	if IsGatewayRequestValidationError(err) {
+		emitAnyTokenLocalValidationError(c, apiKey, model, AnyTokenRequestMessages, failoverCount)
 		return
 	}
 

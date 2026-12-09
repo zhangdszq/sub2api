@@ -32,11 +32,11 @@ func TestGatewayRequestBodyReuse_RestoresDerivedStateAndIsolatesAttempts(t *test
 	require.Equal(t, "claude-sonnet-4-5", first.Model)
 	require.Equal(t, `[{"role":"user","content":"first"}]`, string(first.MessagesRaw()))
 	require.Equal(t, body, first.Body.Bytes())
-	first.saveBodyState()
+	first.saveBodyState(first.Body.parsed.anthropicTopLevelErr)
 	require.Equal(t, want, *first.Body.parsed)
 
 	require.NoError(t, parsed.ReplaceBody(body))
-	parsed.saveBodyState()
+	parsed.saveBodyState(parsed.Body.parsed.anthropicTopLevelErr)
 	require.Equal(t, want, *parsed.Body.parsed)
 	parsed.OnUpstreamAccepted()
 	require.True(t, callbackCalled)

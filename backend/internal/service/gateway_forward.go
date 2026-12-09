@@ -132,6 +132,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			headers = c.Request.Header
 		}
 		if err := validateAnthropicClientRequest(parsed.Body.Bytes(), headers, false); err != nil {
+			BeginAnyTokenRequestTrace(c)
 			MarkResponseCommitted(c)
 			writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return nil, &gatewayRequestValidationError{err}
@@ -150,6 +151,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 	if account != nil && account.Platform == PlatformAnthropic {
 		if err := validateClaude55Request(parsed.Body.Bytes(), validationModel); err != nil {
+			BeginAnyTokenRequestTrace(c)
 			c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
 			return nil, &gatewayRequestValidationError{err}
 		}

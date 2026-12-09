@@ -169,7 +169,9 @@ func TestAnyTokenTerminalValidationAndUpstreamErrors(t *testing.T) {
 		EmitAnyTokenForwardError(c, key, acc, model, 0, err)
 		require.Len(t, e.ch, 1)
 		trace := <-e.ch
-		require.Equal(t, "local-400-"+clientID, trace.TraceID)
+		require.Equal(t, clientID, trace.TraceID)
+		require.Equal(t, clientID, w.Result().Header.Get(AnyTokenTraceIDHeader))
+		require.Equal(t, AnyTokenRequestMessages, trace.RequestKind)
 		require.True(t, trace.GatewayValidationRejected)
 		require.Equal(t, model, trace.Model)
 		require.Equal(t, key.ID, trace.Sub2ApiAPIKeyID)
@@ -179,6 +181,25 @@ func TestAnyTokenTerminalValidationAndUpstreamErrors(t *testing.T) {
 		require.Nil(t, trace.SourceAccountID)
 		require.Zero(t, trace.TotalTokens)
 		require.Zero(t, trace.CostUSD)
+		// A second submission of the same terminal event must update the same record.
+		EmitAnyTokenForwardError(c, key, acc, model, 0, err)
+		replay := <-e.ch
+		require.Equal(t, trace.TraceID, replay.TraceID)
+		require.Equal(t, trace.CalledAt, replay.CalledAt)
+
+		countWriter := httptest.NewRecorder()
+		countContext, _ := gin.CreateTestContext(countWriter)
+		countContext.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil)
+		countErr := svc.ForwardCountTokens(ctx, countContext, acc, req)
+		require.True(t, IsGatewayRequestValidationError(countErr))
+		require.Equal(t, http.StatusBadRequest, countWriter.Code)
+		EmitAnyTokenLocalValidationError(countContext, key, model, AnyTokenRequestCountTokens)
+		countTrace := <-e.ch
+		require.Equal(t, countWriter.Result().Header.Get(AnyTokenTraceIDHeader), countTrace.TraceID)
+		require.NotEmpty(t, countTrace.TraceID)
+		require.Equal(t, AnyTokenRequestCountTokens, countTrace.RequestKind)
+		require.Zero(t, countTrace.Sub2ApiUsageID)
+		require.Zero(t, countTrace.CostUSD)
 	}
 
 	w := httptest.NewRecorder()

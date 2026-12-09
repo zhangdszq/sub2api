@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -22,6 +23,40 @@ func resolveMessagesTargetPlatform(c *gin.Context, key *service.APIKey) string {
 		return key.Group.Platform
 	}
 	return ""
+}
+
+func (h *GatewayHandler) validateMessagesTopLevelFields(c *gin.Context, key *service.APIKey, parsed *service.ParsedRequest, countOnly bool) (fieldErr, routeErr error) {
+	fieldErr = service.ValidateParsedAnthropicMessagesTopLevelFields(parsed)
+	if fieldErr == nil {
+		return nil, nil
+	}
+	platform := resolveMessagesTargetPlatform(c, key)
+	if _, forced := middleware2.GetForcePlatformFromContext(c); !forced {
+		switch {
+		case key.GroupID == nil && key.Group == nil:
+			// Both selectors default admitted ungrouped keys to Anthropic.
+			if platform == "" {
+				platform = service.PlatformAnthropic
+			}
+		case key.GroupID != nil && key.Group != nil && key.Group.ClaudeCodeOnly && !service.IsClaudeCodeClient(c.Request.Context()):
+			if key.Group.FallbackGroupID == nil {
+				// The normal route restriction handles this client.
+				return nil, nil
+			}
+			platform, routeErr = h.gatewayService.ResolveMessagesFallbackPlatform(c.Request.Context(), *key.Group.FallbackGroupID, parsed.Model, countOnly)
+			if errors.Is(routeErr, service.ErrNoAvailableAccounts) || errors.Is(routeErr, service.ErrClaudeCodeOnly) {
+				// No eligible initial target. Preserve the scheduler's routing error.
+				return nil, nil
+			}
+			if routeErr != nil {
+				return nil, routeErr
+			}
+		}
+	}
+	if platform == service.PlatformAnthropic {
+		return fieldErr, nil
+	}
+	return nil, nil
 }
 
 // Both Messages and count_tokens must use the same account affinity. Apply the

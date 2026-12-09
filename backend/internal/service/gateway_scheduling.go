@@ -1013,6 +1013,22 @@ func (s *GatewayService) ResolveGroupByID(ctx context.Context, groupID int64) (*
 	return s.resolveGroupByID(ctx, groupID)
 }
 
+// ResolveMessagesFallbackPlatform resolves the ordinary ClaudeCodeOnly fallback
+// before ingress rejects a provider-specific field. It does not select an account.
+func (s *GatewayService) ResolveMessagesFallbackPlatform(ctx context.Context, fallbackID int64, model string, countOnly bool) (string, error) {
+	group, id, err := s.resolveGatewayGroup(ctx, &fallbackID)
+	if err != nil {
+		return "", err
+	}
+	// Counting and legacy selection use a concrete fallback group's own
+	// platform even when the primary composite group set a target in context.
+	if group.Platform != PlatformComposite && (countOnly || s.concurrencyService == nil || !s.schedulingConfig().LoadBatchEnabled) {
+		return group.Platform, nil
+	}
+	platform, _, err := s.resolvePlatform(s.withGroupContext(ctx, group), id, group, model)
+	return platform, err
+}
+
 // modelRoutingAppliesToPlatform 判定模型路由规则是否适用于本次请求。
 //
 // 路由规则的存储与查表（Group.ModelRouting / GetRoutingAccountIDs）本身与平台无关，

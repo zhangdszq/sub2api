@@ -63,6 +63,67 @@ func (r *groupMapRepo) GetByIDLite(ctx context.Context, id int64) (*service.Grou
 	return r.GetByID(ctx, id)
 }
 
+func TestMessagesFieldValidationUsesOrdinaryFallbackPlatform(t *testing.T) {
+	parsed, err := service.ParseGatewayRequest(service.NewRequestBodyRef([]byte(`{"model":"claude-sonnet-4-5","shared_space_id":"test"}`)), service.PlatformAnthropic)
+	require.NoError(t, err)
+	const anthropic, antigravity = service.PlatformAnthropic, service.PlatformAntigravity
+	for _, tc := range []struct {
+		name, primary, fallback, compositeTarget string
+		rejectMessages, rejectCount              bool
+	}{
+		{"anthropic to antigravity", anthropic, antigravity, "", false, false},
+		{"antigravity to anthropic", antigravity, anthropic, "", true, true},
+		{"fallback composite detects model", antigravity, service.PlatformComposite, "", true, true},
+		{"primary composite decision used by load-aware selection", service.PlatformComposite, antigravity, anthropic, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fallback := &service.Group{ID: 2, Platform: tc.fallback}
+			primary := &service.Group{ID: 1, Platform: tc.primary, ClaudeCodeOnly: true, FallbackGroupID: &fallback.ID}
+			key := &service.APIKey{GroupID: &primary.ID, Group: primary}
+			c := httptestNewRecorderContextForTest()
+			if tc.compositeTarget != "" {
+				c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), tc.compositeTarget))
+			}
+			cfg := &config.Config{}
+			cfg.Gateway.Scheduling.LoadBatchEnabled = true
+			repo := &groupMapRepo{groups: map[int64]*service.Group{fallback.ID: fallback}}
+			gw := service.NewGatewayService(
+				nil, repo, nil, nil, nil, nil, nil, nil, cfg, nil, service.NewConcurrencyService(nil),
+				nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+			)
+			h := &GatewayHandler{gatewayService: gw}
+			fieldErr, routeErr := h.validateMessagesTopLevelFields(c, key, parsed, false)
+			require.NoError(t, routeErr)
+			require.Equal(t, tc.rejectMessages, fieldErr != nil)
+			fieldErr, routeErr = h.validateMessagesTopLevelFields(c, key, parsed, true)
+			require.NoError(t, routeErr)
+			require.Equal(t, tc.rejectCount, fieldErr != nil)
+		})
+	}
+
+	t.Run("valid request needs no fallback lookup", func(t *testing.T) {
+		fallbackID := int64(2)
+		primary := &service.Group{ID: 1, Platform: anthropic, ClaudeCodeOnly: true, FallbackGroupID: &fallbackID}
+		key := &service.APIKey{GroupID: &primary.ID, Group: primary}
+		valid, err := service.ParseGatewayRequest(service.NewRequestBodyRef([]byte(`{"model":"claude-sonnet-4-5"}`)), anthropic)
+		require.NoError(t, err)
+		fieldErr, routeErr := (&GatewayHandler{}).validateMessagesTopLevelFields(httptestNewRecorderContextForTest(), key, valid, false)
+		require.NoError(t, fieldErr)
+		require.NoError(t, routeErr)
+	})
+
+	t.Run("client admitted by primary never resolves fallback", func(t *testing.T) {
+		fallbackID := int64(2)
+		primary := &service.Group{ID: 1, Platform: anthropic, ClaudeCodeOnly: true, FallbackGroupID: &fallbackID}
+		key := &service.APIKey{GroupID: &primary.ID, Group: primary}
+		c := httptestNewRecorderContextForTest()
+		c.Request = c.Request.WithContext(service.SetClaudeCodeClient(c.Request.Context(), true))
+		fieldErr, routeErr := (&GatewayHandler{}).validateMessagesTopLevelFields(c, key, parsed, false)
+		require.ErrorContains(t, fieldErr, "shared_space_id")
+		require.NoError(t, routeErr)
+	})
+}
+
 func TestGatewayOpenAICompatibleHandlersClaudeCodeOnlyFallback(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

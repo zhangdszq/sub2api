@@ -80,7 +80,7 @@ func legacyParseGatewayRequestCurrentBody(parsed *ParsedRequest, protocol string
 	}
 
 	legacySetGatewayRequestRanges(parsed, protocol, jsonStr)
-	parsed.saveBodyState()
+	parsed.saveBodyState(nil)
 	return nil
 }
 

@@ -2,17 +2,16 @@ package middleware
 
 import (
 	"context"
-	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
 const clientRequestIDHeader = "X-Client-Request-ID"
-const anyTokenTraceIDHeader = "X-AnyToken-Trace-Id"
 
 // ClientRequestID ensures every request has a unique client_request_id in request.Context().
 //
@@ -24,27 +23,18 @@ func ClientRequestID() gin.HandlerFunc {
 			return
 		}
 
-		if v, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(v) != "" {
-			var valid bool
-			v, valid = normalizeCorrelationID(v)
-			if !valid {
-				v = uuid.New().String()
-			}
-			c.Header(clientRequestIDHeader, v)
-			c.Header(anyTokenTraceIDHeader, v)
-			ctx := context.WithValue(c.Request.Context(), ctxkey.ClientRequestID, v)
-			c.Request = c.Request.WithContext(ctx)
-			c.Next()
-			return
+		ctx := c.Request.Context()
+		existingID, _ := ctx.Value(ctxkey.ClientRequestID).(string)
+		id, valid := normalizeCorrelationID(existingID)
+		if !valid {
+			id = uuid.NewString()
 		}
-
-		id := uuid.New().String()
 		c.Header(clientRequestIDHeader, id)
-		c.Header(anyTokenTraceIDHeader, id)
-		ctx := context.WithValue(c.Request.Context(), ctxkey.ClientRequestID, id)
-		requestLogger := logger.FromContext(ctx).With(zap.String("client_request_id", strings.TrimSpace(id)))
+		ctx = context.WithValue(ctx, ctxkey.ClientRequestID, id)
+		requestLogger := logger.FromContext(ctx).With(zap.String("client_request_id", id))
 		ctx = logger.IntoContext(ctx, requestLogger)
 		c.Request = c.Request.WithContext(ctx)
+		service.BeginAnyTokenRequestTrace(c)
 		c.Next()
 	}
 }

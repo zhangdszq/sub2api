@@ -235,13 +235,15 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
-	if resolveMessagesTargetPlatform(c, apiKey) == domain.PlatformAnthropic {
-		if err := service.ValidateParsedAnthropicMessagesTopLevelFields(parsedReq); err != nil {
-			reqLog.Warn("gateway.messages_unknown_top_level_field", zap.Error(err))
-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			service.EmitAnyTokenLocalValidationError(c, apiKey, reqModel)
-			return
-		}
+	if err, routeErr := h.validateMessagesTopLevelFields(c, apiKey, parsedReq, false); routeErr != nil {
+		reqLog.Warn("gateway.messages_fallback_platform_failed", zap.Error(routeErr))
+		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Unable to resolve fallback group")
+		return
+	} else if err != nil {
+		reqLog.Warn("gateway.messages_unknown_top_level_field", zap.Error(err))
+		service.EmitAnyTokenLocalValidationError(c, apiKey, reqModel, service.AnyTokenRequestMessages)
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
 	}
 
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolAnthropicMessages, reqModel, body); decision != nil && !decision.AllowNextStage {
@@ -2365,12 +2367,15 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	setOpsRequestContext(c, parsedReq.Model, parsedReq.Stream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(parsedReq.Stream, false)))
 
-	if resolveMessagesTargetPlatform(c, apiKey) == domain.PlatformAnthropic {
-		if err := service.ValidateParsedAnthropicMessagesTopLevelFields(parsedReq); err != nil {
-			reqLog.Warn("gateway.count_tokens_unknown_top_level_field", zap.Error(err))
-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return
-		}
+	if err, routeErr := h.validateMessagesTopLevelFields(c, apiKey, parsedReq, true); routeErr != nil {
+		reqLog.Warn("gateway.count_tokens_fallback_platform_failed", zap.Error(routeErr))
+		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Unable to resolve fallback group")
+		return
+	} else if err != nil {
+		reqLog.Warn("gateway.count_tokens_unknown_top_level_field", zap.Error(err))
+		service.EmitAnyTokenLocalValidationError(c, apiKey, parsedReq.Model, service.AnyTokenRequestCountTokens)
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
 	}
 
 	// 获取订阅信息（可能为nil）
@@ -2419,6 +2424,9 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 
 	// 转发请求（不记录使用量）
 	if err := h.gatewayService.ForwardCountTokens(c.Request.Context(), c, account, parsedReq); err != nil {
+		if service.IsGatewayRequestValidationError(err) {
+			service.EmitAnyTokenLocalValidationError(c, apiKey, parsedReq.Model, service.AnyTokenRequestCountTokens)
+		}
 		reqLog.Error("gateway.count_tokens_forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		// 错误响应已在 ForwardCountTokens 中处理
 		// 上游未服务该会话，立即释放选号时注册的会话槽（客户端可能已断开，用独立 ctx）

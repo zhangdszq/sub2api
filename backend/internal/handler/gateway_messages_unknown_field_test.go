@@ -112,6 +112,40 @@ func TestResolveMessagesTargetPlatform_HonorsForcePlatformOverGroup(t *testing.T
 	require.Equal(t, "", resolveMessagesTargetPlatform(httptestNewRecorderContextForTest(), &service.APIKey{ID: 12}))
 }
 
+func TestMessagesValidationForUngroupedKeys(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := &GatewayHandler{cfg: &config.Config{}, gatewayService: &service.GatewayService{}}
+	key := &service.APIKey{ID: 12}
+	for _, tc := range []struct {
+		path   string
+		handle gin.HandlerFunc
+	}{
+		{"/v1/messages", h.Messages},
+		{"/v1/messages/count_tokens", h.CountTokens},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, bytes.NewBufferString(
+				`{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"shared_space_id":"test"}`,
+			))
+			c.Set(string(middleware2.ContextKeyAPIKey), key)
+			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 4, Concurrency: 10})
+			tc.handle(c)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Contains(t, rec.Body.String(), "shared_space_id: Extra inputs are not permitted")
+		})
+	}
+
+	c := httptestNewRecorderContextForTest()
+	c.Set(string(middleware2.ContextKeyForcePlatform), domain.PlatformAntigravity)
+	parsed, err := service.ParseGatewayRequest(service.NewRequestBodyRef([]byte(`{"model":"claude-opus-5-5","shared_space_id":"test"}`)), domain.PlatformAnthropic)
+	require.NoError(t, err)
+	fieldErr, routeErr := h.validateMessagesTopLevelFields(c, key, parsed, false)
+	require.NoError(t, fieldErr)
+	require.NoError(t, routeErr)
+}
+
 func httptestNewRecorderContextForTest() *gin.Context {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
