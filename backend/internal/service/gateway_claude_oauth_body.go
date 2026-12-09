@@ -500,6 +500,9 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 		}
 		sessionID = deriveClaudeSessionIDForBody(account.ID, fpClientID, body, clientSessionHeader)
 	}
+	if c != nil {
+		c.Set(claudeOAuthSessionIDKey, sessionID)
+	}
 	promptID := resolveClaudePromptID(body, sessionID, clientPromptHeader)
 
 	body = s.rewriteClaudeOAuthSystemForModeWithPromptID(ctx, body, systemRaw, model, minimalSystem, promptID)

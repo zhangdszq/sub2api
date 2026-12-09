@@ -487,3 +487,66 @@ func TestMessageThreads_ResponseMessageIDCaptureAndStickyKeys(t *testing.T) {
 		require.Empty(t, AnthropicThreadContinueStickyKey(plainReq))
 	})
 }
+
+func TestPostLaunchHardening_SessionUUIDNormalizationAndFullPassthroughSpendGuard(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetGatewayForwardingSettingsCacheForTest(t)
+	t.Cleanup(func() { resetGatewayForwardingSettingsCacheForTest(t) })
+
+	t.Run("deriveClaudeSessionIDForBody preserves UUID and hashes non-UUID headers to valid UUID", func(t *testing.T) {
+		body := []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
+		validUUID := "550e8400-e29b-41d4-a716-446655440000"
+		require.Equal(t, validUUID, deriveClaudeSessionIDForBody(1, "disc", body, validUUID))
+
+		derived1 := deriveClaudeSessionIDForBody(1, "disc", body, "relay-pair-abc123")
+		derived2 := deriveClaudeSessionIDForBody(1, "disc", body, "relay-pair-abc123")
+		derivedOther := deriveClaudeSessionIDForBody(1, "disc", body, "relay-pair-def456")
+		require.True(t, isValidHyphenatedUUID(derived1), "non-UUID header must normalize to valid hyphenated UUID")
+		require.Equal(t, derived1, derived2)
+		require.NotEqual(t, derived1, derivedOther)
+	})
+
+	t.Run("FULL mode APIKey passthrough enforces default BetaPolicy and strips fast speed", func(t *testing.T) {
+		cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+		settings := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{}}, cfg)
+		upstream := &anthropicHTTPUpstreamRecorder{
+			resp: &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_full_pt","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`)),
+			},
+		}
+		svc := &GatewayService{
+			cfg:                  cfg,
+			responseHeaderFilter: compileResponseHeaderFilter(cfg),
+			httpUpstream:         upstream,
+			settingService:       settings,
+			rateLimitService:     &RateLimitService{},
+			deferredService:      &DeferredService{},
+		}
+		account := &Account{
+			ID: 701, Name: "apikey-full-pt", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "sk-ant-pt", "base_url": "https://api.anthropic.com"},
+			Extra:       map[string]any{"anthropic_passthrough": true},
+			Status:      StatusActive, Schedulable: true,
+		}
+		ctx := context.WithValue(context.Background(), trustedClaudeInjectionModeContextKey{}, ClaudeInjectionModeFull)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		body := `{"model":"claude-opus-5-5","max_tokens":64,"speed":"fast","messages":[{"role":"user","content":"hi"}]}`
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
+		c.Request.Header.Add("Anthropic-Beta", "fast-mode-2026-09-01")
+		c.Request.Header.Add("Anthropic-Beta", "fallback-credit-2026-07-01,interleaved-thinking-2025-05-14")
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), PlatformAnthropic)
+		require.NoError(t, err)
+
+		res, err := svc.Forward(ctx, c, account, parsed)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Nil(t, res.ServiceTier, "downgraded passthrough request must not bill fast tier")
+		sentBeta := getHeaderRaw(upstream.lastReq.Header, "anthropic-beta")
+		require.False(t, containsBetaPattern(sentBeta, "fast-mode-*"))
+		require.False(t, containsBetaPattern(sentBeta, "fallback-credit-*"))
+		require.True(t, containsBetaToken(sentBeta, "interleaved-thinking-2025-05-14"))
+		require.False(t, gjson.GetBytes(upstream.lastBody, "speed").Exists())
+	})
+}

@@ -272,6 +272,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
+	// 每次转发尝试先清空上一轮可能残留的 mimic sessionID，避免换号 failover 跨账号串用。
+	if c != nil {
+		c.Set(claudeOAuthSessionIDKey, "")
+	}
 	if shouldMimicClaudeCode {
 		minimalSystem := s.claudeOAuthMinimalSystemEnabled(ctx)
 		normalizeOpts := claudeOAuthNormalizeOptions{

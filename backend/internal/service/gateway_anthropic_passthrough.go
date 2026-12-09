@@ -328,6 +328,7 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	}
 	clientBeta := anthropicClientBetaHeader(clientHeaders)
 	setBeta := len(anthropicProtocolHeaderValues(clientHeaders, "anthropic-beta")) > 0
+	passthroughBetaFiltered := false
 	if preserveAnthropicClientSemantics(ctx) {
 		policy := s.evaluateBetaPolicy(ctx, clientBeta, account, gjson.GetBytes(body, "model").String())
 		if policy.blockErr != nil {
@@ -342,6 +343,17 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 			body = sanitized
 		}
 	} else {
+		policy := s.evaluateBetaPolicy(ctx, clientBeta, account, gjson.GetBytes(body, "model").String())
+		if policy.blockErr != nil {
+			return nil, nil, policy.blockErr
+		}
+		if len(policy.filterSet) > 0 && clientBeta != "" {
+			filtered := stripBetaTokensWithSet(clientBeta, policy.filterSet)
+			if filtered != clientBeta {
+				clientBeta = filtered
+				passthroughBetaFiltered = true
+			}
+		}
 		if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
 			clientBeta = beta
 		}
@@ -388,6 +400,13 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	}
 	if getHeaderRaw(req.Header, "anthropic-version") == "" {
 		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
+	}
+
+	if passthroughBetaFiltered {
+		deleteHeaderAllForms(req.Header, "anthropic-beta")
+		if clientBeta != "" {
+			setHeaderRaw(req.Header, "anthropic-beta", clientBeta)
+		}
 	}
 
 	// 账号级请求头覆写（最终生效，覆盖上面所有来源的同名头）

@@ -113,6 +113,9 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	}
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT
 
+	if c != nil {
+		c.Set(claudeOAuthSessionIDKey, "")
+	}
 	if shouldMimicClaudeCode {
 		minimalSystem := s.claudeOAuthMinimalSystemEnabled(ctx)
 		var clientSessionHeader, clientPromptHeader string

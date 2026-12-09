@@ -266,14 +266,19 @@ func resolveClaudePromptID(body []byte, sessionID, clientPromptHeader string) st
 	return generateSessionUUID(seed)
 }
 
-// deriveClaudeSessionIDForBody 为伪装路径派生稳定的 session_id：
-//   - 优先使用客户端透传的 x-claude-code-session-id；
+// deriveClaudeSessionIDForBody 为伪装路径派生稳定的合法 UUID session_id：
+//   - 客户端透传合法 36 位带连字符 UUID 的 x-claude-code-session-id 时原样保留；
+//   - 客户端透传非 UUID 的 x-claude-code-session-id（如 relay-pair-xxx）时按账号+客户区分因子+头值
+//     确定性派生合法 UUID，避免向 Anthropic OAuth 泄漏非 UUID 会话标识；
 //   - 若为 message-threads continue 续写请求：按 previous_message_id 派生（缺失则生成新 UUID），
 //     避免工具调用续写轮因无首条 user 文本而全部碰撞到同一 session_id；
 //   - 普通请求：按 accountID + clientDiscriminator + 首条 user 文本派生。
 func deriveClaudeSessionIDForBody(accountID int64, clientDiscriminator string, body []byte, clientSessionHeader string) string {
 	if trimmed := strings.TrimSpace(clientSessionHeader); trimmed != "" {
-		return trimmed
+		if isValidHyphenatedUUID(trimmed) {
+			return trimmed
+		}
+		return generateSessionUUID(fmt.Sprintf("%d::%s::hdr::%s", accountID, clientDiscriminator, trimmed))
 	}
 	if prev, isCont := claudeThreadContinuationPrevMessageID(body); isCont {
 		if prev != "" {
