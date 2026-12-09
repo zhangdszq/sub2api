@@ -216,3 +216,64 @@ func TestAnthropicProtocolBillingSyncDoesNotRewriteCustomerBlocks(t *testing.T) 
 		})
 	}
 }
+
+func TestValidateAnthropicMessagesTopLevelFields(t *testing.T) {
+	validBody := []byte(`{
+		"model":"claude-opus-5-5",
+		"messages":[{"role":"user","content":"hi"}],
+		"max_tokens":1024,
+		"system":"sys",
+		"stream":false,
+		"temperature":0.5,
+		"top_p":0.9,
+		"top_k":40,
+		"stop_sequences":["END"],
+		"metadata":{"user_id":"u1"},
+		"tools":[],
+		"tool_choice":{"type":"auto"},
+		"thinking":{"type":"adaptive"},
+		"service_tier":"auto",
+		"cache_control":{"type":"ephemeral"},
+		"inference_geo":"us",
+		"interface_geo":"us",
+		"output_config":{"effort":"low"},
+		"output_format":{"type":"json_schema"},
+		"context_management":{"edits":[]},
+		"mcp_servers":[],
+		"container":"cnt_1",
+		"speed":"standard",
+		"betas":["interleaved-thinking-2025-05-14"],
+		"fallbacks":"default",
+		"fallback_credit_token":"tok",
+		"thread":"thr_1",
+		"diagnostics":{},
+		"user_profile_id":"prof_1",
+		"task_budget":{},
+		"anthropic_version":"2023-06-01",
+		"anthropic_beta":["a"],
+		"provider":"anthropic"
+	}`)
+	require.NoError(t, ValidateAnthropicMessagesTopLevelFields(validBody))
+
+	err := ValidateAnthropicMessagesTopLevelFields([]byte(`{"model":"claude-opus-5-5","max_tokens":64,"shared_space_id":"sp-123","messages":[{"role":"user","content":"hi"}]}`))
+	require.EqualError(t, err, "shared_space_id: Extra inputs are not permitted")
+
+	err = ValidateAnthropicMessagesTopLevelFields([]byte(`{"model":"claude-opus-5-5","max_tokens":64,"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`))
+	require.EqualError(t, err, "reasoning_effort: Extra inputs are not permitted")
+
+	// Empty top-level key must never bypass validation or short-circuit subsequent unknown keys.
+	err = ValidateAnthropicMessagesTopLevelFields([]byte(`{"":"x","shared_space_id":"bad","model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`))
+	require.EqualError(t, err, ": Extra inputs are not permitted")
+
+	err = ValidateAnthropicMessagesTopLevelFields([]byte(`{"model":"claude-opus-5-5" garbage`))
+	require.ErrorContains(t, err, "valid JSON")
+
+	err = ValidateAnthropicMessagesTopLevelFields([]byte(`[]`))
+	require.ErrorContains(t, err, "JSON object")
+
+	// Guard against panic when gin.Context has nil Request.
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	require.NotPanics(t, func() {
+		EmitAnyTokenLocalValidationError(c, nil, "claude-opus-5-5")
+	})
+}

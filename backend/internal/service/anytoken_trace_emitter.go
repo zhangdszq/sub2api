@@ -450,34 +450,51 @@ type gatewayRequestValidationError struct{ error }
 
 func (e *gatewayRequestValidationError) Unwrap() error { return e.error }
 
+// EmitAnyTokenLocalValidationError reports a request rejected locally at gateway
+// ingress (e.g., unknown top-level field) before selecting any upstream account.
+func EmitAnyTokenLocalValidationError(c *gin.Context, apiKey *APIKey, model string) {
+	emitAnyTokenLocalValidationError(c, apiKey, model, 0)
+}
+
+func emitAnyTokenLocalValidationError(c *gin.Context, apiKey *APIKey, model string, failoverCount int) {
+	e := getAnyTokenEmitter()
+	if e == nil {
+		return
+	}
+	// ClientRequestID middleware assigns this ID at ingress. A replay of the
+	// same event must hit the same trace row, independently of billing IDs.
+	var clientID, clientIP, sessionID string
+	if c != nil {
+		if c.Request != nil {
+			clientID, _ = c.Request.Context().Value(ctxkey.ClientRequestID).(string)
+			clientIP = c.ClientIP()
+		}
+		sessionID = sanitizeSessionID(ExtractClientSessionID(c))
+	}
+	requestID, parseErr := uuid.Parse(clientID)
+	if parseErr != nil {
+		requestID = uuid.New()
+	}
+	payload := AnyTokenTracePayload{
+		TraceID:                   "local-400-" + requestID.String(),
+		GatewayValidationRejected: true,
+		SessionID:                 sessionID,
+		Model:                     strings.TrimSpace(model),
+		ClientIP:                  clientIP,
+		FailoverCount:             failoverCount,
+		StatusCode:                http.StatusBadRequest,
+		StatusText:                "400 LOCAL_VALIDATION",
+		CalledAt:                  time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	payload.setErrorAPIKey(apiKey)
+	e.enqueueErrorTrace(payload)
+}
+
 // EmitAnyTokenForwardError reports a terminal forwarding error with no billable result.
 func EmitAnyTokenForwardError(c *gin.Context, apiKey *APIKey, account *Account, model string, failoverCount int, err error) {
 	var local *gatewayRequestValidationError
 	if errors.As(err, &local) {
-		e := getAnyTokenEmitter()
-		if e == nil {
-			return
-		}
-		// ClientRequestID middleware assigns this ID at ingress. A replay of the
-		// same event must hit the same trace row, independently of billing IDs.
-		clientID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
-		requestID, parseErr := uuid.Parse(clientID)
-		if parseErr != nil {
-			requestID = uuid.New()
-		}
-		payload := AnyTokenTracePayload{
-			TraceID:                   "local-400-" + requestID.String(),
-			GatewayValidationRejected: true,
-			SessionID:                 sanitizeSessionID(ExtractClientSessionID(c)),
-			Model:                     model,
-			ClientIP:                  c.ClientIP(),
-			FailoverCount:             failoverCount,
-			StatusCode:                http.StatusBadRequest,
-			StatusText:                "400 LOCAL_VALIDATION",
-			CalledAt:                  time.Now().UTC().Format(time.RFC3339Nano),
-		}
-		payload.setErrorAPIKey(apiKey)
-		e.enqueueErrorTrace(payload)
+		emitAnyTokenLocalValidationError(c, apiKey, model, failoverCount)
 		return
 	}
 

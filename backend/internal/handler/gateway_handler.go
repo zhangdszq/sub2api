@@ -235,6 +235,15 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
+	if resolveMessagesTargetPlatform(c, apiKey) == domain.PlatformAnthropic {
+		if err := service.ValidateParsedAnthropicMessagesTopLevelFields(parsedReq); err != nil {
+			reqLog.Warn("gateway.messages_unknown_top_level_field", zap.Error(err))
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			service.EmitAnyTokenLocalValidationError(c, apiKey, reqModel)
+			return
+		}
+	}
+
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolAnthropicMessages, reqModel, body); decision != nil && !decision.AllowNextStage {
 		h.anthropicSecurityAuditError(c, decision)
 		return
@@ -2355,6 +2364,14 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 
 	setOpsRequestContext(c, parsedReq.Model, parsedReq.Stream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(parsedReq.Stream, false)))
+
+	if resolveMessagesTargetPlatform(c, apiKey) == domain.PlatformAnthropic {
+		if err := service.ValidateParsedAnthropicMessagesTopLevelFields(parsedReq); err != nil {
+			reqLog.Warn("gateway.count_tokens_unknown_top_level_field", zap.Error(err))
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+	}
 
 	// 获取订阅信息（可能为nil）
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)

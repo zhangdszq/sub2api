@@ -15,6 +15,87 @@ import (
 
 const anthropicBetaThinkingDisplayUpdates = "thinking-display-updates-2026-08-18"
 
+// anthropicMessagesAllowedTopLevelFields enumerates every recognized top-level
+// field accepted by the Anthropic /v1/messages API (core + known beta + gateway
+// passthrough/Bedrock compat fields). Any other top-level key (such as client
+// internal tags like "shared_space_id") is rejected at gateway ingress before
+// acquiring account slots or forwarding upstream.
+var anthropicMessagesAllowedTopLevelFields = map[string]struct{}{
+	"model":                 {},
+	"messages":              {},
+	"max_tokens":            {},
+	"system":                {},
+	"stream":                {},
+	"temperature":           {},
+	"top_p":                 {},
+	"top_k":                 {},
+	"stop_sequences":        {},
+	"metadata":              {},
+	"tools":                 {},
+	"tool_choice":           {},
+	"thinking":              {},
+	"service_tier":          {},
+	"cache_control":         {},
+	"inference_geo":         {},
+	"interface_geo":         {},
+	"output_config":         {},
+	"output_format":         {},
+	"context_management":    {},
+	"mcp_servers":           {},
+	"container":             {},
+	"speed":                 {},
+	"betas":                 {},
+	"fallbacks":             {},
+	"fallback_credit_token": {},
+	"thread":                {},
+	"diagnostics":           {},
+	"user_profile_id":       {},
+	"task_budget":           {},
+	"anthropic_version":     {},
+	"anthropic_beta":        {},
+	"provider":              {},
+}
+
+// ValidateAnthropicMessagesTopLevelFields rejects unknown top-level JSON keys
+// on Anthropic /v1/messages (and count_tokens) ingress before touching any
+// upstream account or proxy, returning Anthropic's exact error phrasing.
+// Callers passing already-validated bodies from ParseGatewayRequest can use
+// ValidateParsedAnthropicMessagesTopLevelFields to avoid a second full-body syntax pass.
+func ValidateAnthropicMessagesTopLevelFields(body []byte) error {
+	if !gjson.ValidBytes(body) {
+		return fmt.Errorf("request body must be valid JSON")
+	}
+	return validateAnthropicMessagesTopLevelFieldsRaw(body)
+}
+
+// ValidateParsedAnthropicMessagesTopLevelFields validates top-level keys on a
+// request body already verified as valid JSON by ParseGatewayRequest, using a
+// zero-copy JSON view to avoid duplicating large multimodal payloads.
+func ValidateParsedAnthropicMessagesTopLevelFields(parsed *ParsedRequest) error {
+	if parsed == nil || parsed.Body == nil {
+		return fmt.Errorf("request body must be a JSON object")
+	}
+	return validateAnthropicMessagesTopLevelFieldsRaw(parsed.Body.Bytes())
+}
+
+func validateAnthropicMessagesTopLevelFieldsRaw(body []byte) error {
+	root := parseRawJSONView(body)
+	if !root.IsObject() {
+		return fmt.Errorf("request body must be a JSON object")
+	}
+	var unknownErr error
+	root.ForEach(func(k, _ gjson.Result) bool {
+		if k.Type == gjson.String {
+			if _, ok := anthropicMessagesAllowedTopLevelFields[k.Str]; !ok {
+				unknownErr = fmt.Errorf("%s: Extra inputs are not permitted", strings.Clone(k.Str))
+				return false
+			}
+		}
+		return true
+	})
+	return unknownErr
+}
+
 // validateAnthropicClientRequest checks the original request before compatibility
 // defaults can hide an invalid parameter. Counting accepts input fields without
 // a generation budget. Model-specific and unknown feature validation stays with
