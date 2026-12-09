@@ -1860,6 +1860,42 @@ func TestExtractSSEUsage_StreamingSequence(t *testing.T) {
 	require.Equal(t, 816, usage.OutputTokens, "message_delta 的最终 output_tokens 必须被记录")
 }
 
+func TestAntigravityNativeMessagesCompactionUsage(t *testing.T) {
+	const usage = `{"input_tokens":5,"output_tokens":2,"iterations":[` +
+		`{"type":"compaction","input_tokens":54,"output_tokens":64,"cache_creation_input_tokens":0,"cache_read_input_tokens":3},` +
+		`{"type":"message","input_tokens":5,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}]}`
+	start := "data:" + `{"type":"message_start","message":{"usage":` + usage + "}}\n\n"
+	repeat := "data: " + `{"type":"message_delta","usage":` + usage + "}\n\n"
+	final := "data: " + `{"type":"message_delta","usage":{"output_tokens":7}}` + "\n\n"
+	for _, tc := range []struct {
+		name, contentType, response string
+		stream                      bool
+		wantOutput                  int
+	}{
+		{"JSON", "application/json", `{"type":"message","usage":` + usage + "}", false, 66},
+		{"SSE", "text/event-stream", start + repeat + final, true, 71},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			svc := newAntigravityTestService(&config.Config{})
+			svc.httpUpstream = &httpUpstreamStub{resp: &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {tc.contentType}},
+				Body: io.NopCloser(strings.NewReader(tc.response)),
+			}}
+			account := &Account{Credentials: map[string]any{"base_url": "https://upstream.example", "api_key": "test-key"}}
+			result, err := svc.ForwardUpstream(context.Background(), c, account,
+				[]byte(fmt.Sprintf(`{"model":"claude-sonnet-4","messages":[],"stream":%t}`, tc.stream)))
+			require.NoError(t, err)
+			require.Equal(t, tc.response, recorder.Body.String())
+			require.Equal(t, 59, result.Usage.InputTokens)
+			require.Equal(t, tc.wantOutput, result.Usage.OutputTokens)
+			require.Equal(t, 3, result.Usage.CacheReadInputTokens)
+		})
+	}
+}
+
 // TestAntigravityClientWriter 验证 antigravityClientWriter 的断开检测
 func TestAntigravityClientWriter(t *testing.T) {
 	t.Run("normal write succeeds", func(t *testing.T) {

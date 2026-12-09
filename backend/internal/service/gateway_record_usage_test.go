@@ -767,6 +767,29 @@ func newGatewayRecordUsageServiceWithResolverForTest(usageRepo UsageLogRepositor
 	return svc, &APIKey{ID: 1, GroupID: &groupID, Group: &Group{ID: groupID, RateMultiplier: 1.0}}
 }
 
+func TestGatewayServiceRecordUsage_CompactionBilledOnceFromIterations(t *testing.T) {
+	const model = "claude-sonnet-4"
+	body := []byte(`{"usage":{"input_tokens":0,"output_tokens":0,"iterations":[
+		{"type":"compaction","input_tokens":54,"output_tokens":64,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}
+	]}}`)
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc, key := newGatewayRecordUsageServiceWithResolverForTest(repo)
+	err := svc.RecordUsage(context.Background(), &RecordUsageInput{
+		Result:  &ForwardResult{RequestID: "compaction-billing", Model: model, Usage: *parseClaudeUsageFromResponseBody(body)},
+		APIKey:  key,
+		User:    &User{ID: 601},
+		Account: &Account{ID: 701, Platform: PlatformAnthropic},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, repo.lastLog)
+	require.Equal(t, 54, repo.lastLog.InputTokens)
+	require.Equal(t, 64, repo.lastLog.OutputTokens)
+	want, err := svc.billingService.CalculateCost(model, UsageTokens{InputTokens: 54, OutputTokens: 64}, 1)
+	require.NoError(t, err)
+	require.Positive(t, want.TotalCost)
+	require.InDelta(t, want.TotalCost, repo.lastLog.ActualCost, 1e-12)
+}
+
 func TestGatewayServiceRecordUsage_FastSpeedDowngradedByUpstreamResponse(t *testing.T) {
 	usageRepo := &openAIRecordUsageBestEffortLogRepoStub{}
 	svc, apiKey := newGatewayRecordUsageServiceWithResolverForTest(usageRepo)
