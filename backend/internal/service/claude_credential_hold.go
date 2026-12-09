@@ -68,6 +68,11 @@ func observeClaudeCredentialResponse(ctx context.Context, repo AccountRepository
 }
 
 func (s *GatewayService) sendAnthropicRequest(req *http.Request, proxyURL string, account *Account, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	if shouldRunAnthropicEgressCanary(req, proxyURL, account) {
+		if canaryErr := s.anthropicEgressCanary().check(req.Context(), s.httpUpstream, proxyURL, account, profile); canaryErr != nil {
+			return nil, canaryErr
+		}
+	}
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, profile)
 	if err == nil && resp != nil {
 		if writeErr := observeClaudeCredentialResponse(req.Context(), s.accountRepo, account, req, resp.StatusCode, false); writeErr != nil {

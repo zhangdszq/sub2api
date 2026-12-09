@@ -1592,7 +1592,8 @@ func TestOpenAIGatewayService_OpenAIPassthrough_RetryableStatusesTriggerFailover
 			assertRepo: func(t *testing.T, repo *openAIPassthroughFailoverRepo, start time.Time) {
 				require.Empty(t, repo.rateLimitCalls)
 				require.Len(t, repo.overloadCalls, 1)
-				require.WithinDuration(t, start.Add(10*time.Minute), repo.overloadCalls[0], 5*time.Second)
+				// 首次 529 采用 30s 指数退避 + ±20% 随机抖动（24s..36s）
+				require.WithinDuration(t, start.Add(30*time.Second), repo.overloadCalls[0], 10*time.Second)
 			},
 		},
 		{
@@ -1652,7 +1653,8 @@ func TestOpenAIGatewayService_OpenAIPassthrough_RetryableStatusesTriggerFailover
 			assertRepo: func(t *testing.T, repo *openAIPassthroughFailoverRepo, start time.Time) {
 				require.Empty(t, repo.rateLimitCalls)
 				require.Len(t, repo.overloadCalls, 1)
-				require.WithinDuration(t, start.Add(10*time.Minute), repo.overloadCalls[0], 5*time.Second)
+				// 首次 529 采用 30s 指数退避 + ±20% 随机抖动（24s..36s）
+				require.WithinDuration(t, start.Add(30*time.Second), repo.overloadCalls[0], 10*time.Second)
 			},
 		},
 	}

@@ -178,26 +178,27 @@ func TestComputeFinalAnthropicBeta_OAuthMimic_Haiku_IncludesFullClaudeCodeBetas(
 	}
 }
 
-func TestComputeFinalAnthropicBeta_OAuthMimic_IgnoresClientBeta(t *testing.T) {
-	// mimic 路径下原代码白名单透传被跳过，client beta 应被忽略
+func TestComputeFinalAnthropicBeta_OAuthMimic_MergesClientBetaAndRespectsDropSet(t *testing.T) {
+	// 对齐 CLI 2.1.333+ / claude-proxy v1.6.3：OAuth mimic 合并基线与客户端 beta，
+	// 同时严格服从 dropSet（含默认计费类前缀拦截与管理员过滤规则）。
 	s := newTestGatewayServiceForBeta(false)
 	hdr := http.Header{}
 	hdr.Set("anthropic-beta", "custom-experimental-beta")
 	final, ok := s.computeFinalAnthropicBeta("oauth", true, "claude-sonnet-4-6", hdr, []byte(`{}`), nil)
 	require.True(t, ok)
-	require.False(t, strings.Contains(final, "custom-experimental-beta"),
-		"mimic 路径必须忽略客户端 anthropic-beta header")
+	require.True(t, anthropicBetaTokensContains(final, "custom-experimental-beta"),
+		"mimic 路径应透传合并未被策略拦截的客户端 anthropic-beta")
 	require.True(t, anthropicBetaTokensContains(final, claude.BetaMidConversationOutputConfig),
 		"mimic 必须注入 mid-conversation output_config 控制所需的 beta")
 
-	// 显式 dropSet 仍能移除 mimic 注入的该 beta，且不会因此放行客户端未知 beta。
+	// 显式 dropSet 能移除 mimic 基线与客户端 beta。
 	dropped, ok := s.computeFinalAnthropicBeta("oauth", true, "claude-sonnet-4-6", hdr, []byte(`{}`),
-		map[string]struct{}{claude.BetaMidConversationOutputConfig: {}})
+		map[string]struct{}{claude.BetaMidConversationOutputConfig: {}, "custom-experimental-beta": {}})
 	require.True(t, ok)
 	require.False(t, anthropicBetaTokensContains(dropped, claude.BetaMidConversationOutputConfig),
-		"显式 dropSet 必须能移除新增的 mimic beta")
-	require.False(t, strings.Contains(dropped, "custom-experimental-beta"),
-		"dropSet 存在时 mimic 路径仍必须忽略客户端 anthropic-beta header")
+		"显式 dropSet 必须能移除 mimic 基线 beta")
+	require.False(t, anthropicBetaTokensContains(dropped, "custom-experimental-beta"),
+		"显式 dropSet 必须能移除客户端 beta")
 }
 
 func TestComputeFinalAnthropicBeta_OAuthTransparent_NonHaiku_PreservesClientContextManagement(t *testing.T) {
@@ -284,18 +285,17 @@ func TestComputeFinalCountTokensAnthropicBeta_OAuthMimic_PreservesClientBeta(t *
 		"同时补齐 token-counting beta")
 }
 
-// messages mimic 路径反向验证：原代码会跳过白名单透传，
-// 客户端 beta 不会进入 mimic 计算。重构后 messages computeFinalAnthropicBeta
-// mimic 分支依然不该使用 clientBeta。
-func TestComputeFinalAnthropicBeta_OAuthMimic_IgnoresClientBetaExplicit(t *testing.T) {
+// messages mimic 路径对齐 count_tokens 与 MICRO：合并基线与非拦截客户端 beta，
+// 避免静默丢弃 Auto Mode safeguards 对应的客户端特性 beta 引发 400。
+func TestComputeFinalAnthropicBeta_OAuthMimic_MergesClientBetaExplicit(t *testing.T) {
 	s := newTestGatewayServiceForBeta(false)
 	hdr := http.Header{}
 	hdr.Set("anthropic-beta", "custom-experimental-beta")
 	final, ok := s.computeFinalAnthropicBeta("oauth", true, "claude-sonnet-4-6", hdr, []byte(`{}`), nil)
 	require.True(t, ok)
-	require.False(t, anthropicBetaTokensContains(final, "custom-experimental-beta"),
-		"messages mimic 原代码跳过白名单透传 → 客户端 beta 不进入计算。"+
-			"与 count_tokens mimic 是不同的设计，不能合并为同一函数。")
+	require.True(t, anthropicBetaTokensContains(final, "custom-experimental-beta"))
+	require.False(t, anthropicBetaTokensContains(final, claude.BetaTokenCounting),
+		"messages 路径不应携带 token-counting beta")
 }
 
 func TestComputeFinalCountTokensAnthropicBeta_OAuthTransparent_NoClientBetaInjectsDefault(t *testing.T) {
@@ -412,8 +412,8 @@ func TestApplyClaudeCodeOAuthMimicryToBody_HaikuRewritesSystem(t *testing.T) {
 				require.Equal(t, "Pi project instructions", system[3].Get("text").String())
 			} else {
 				require.Len(t, system, 3)
-				require.Equal(t, "Pi project instructions", system[1].Get("text").String())
-				require.Equal(t, claudeCodeSystemPrompt, system[2].Get("text").String())
+				require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
+				require.Equal(t, "Pi project instructions", system[2].Get("text").String())
 				require.NotContains(t, string(out), claudeCodeSystemPromptExpansion)
 			}
 			require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
@@ -439,13 +439,8 @@ func TestApplyClaudeCodeOAuthMimicryToBody_FableOmitsRefusedExpansion(t *testing
 			system := gjson.GetBytes(out, "system").Array()
 			require.Len(t, system, 3)
 			require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
-			if mode == ClaudeInjectionModeFull {
-				require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
-				require.Equal(t, "Project instructions", system[2].Get("text").String())
-			} else {
-				require.Equal(t, "Project instructions", system[1].Get("text").String())
-				require.Equal(t, claudeCodeSystemPrompt, system[2].Get("text").String())
-			}
+			require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
+			require.Equal(t, "Project instructions", system[2].Get("text").String())
 			require.NotContains(t, string(out), claudeCodeSystemPromptExpansion)
 			require.Equal(t, "hello", gjson.GetBytes(out, "messages.0.content").String())
 		})

@@ -579,6 +579,15 @@ type GatewayStickySessionCompareCache interface {
 	CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error)
 }
 
+// GatewayClaudePrevRequestCache is an optional GatewayCache capability that tracks
+// the last upstream Anthropic `request-id` per (accountID, sessionID) across nodes
+// so OAuth mimic billing blocks can chain `cc_prev_req=<request-id>;` like real CLI.
+type GatewayClaudePrevRequestCache interface {
+	GetClaudePrevRequestID(ctx context.Context, accountID int64, sessionID string) (string, error)
+	SetClaudePrevRequestID(ctx context.Context, accountID int64, sessionID, requestID string, ttl time.Duration) error
+	DeleteClaudePrevRequestID(ctx context.Context, accountID int64, sessionID string) error
+}
+
 // derefGroupID safely dereferences *int64 to int64, returning 0 if nil
 func derefGroupID(groupID *int64) int64 {
 	if groupID == nil {
@@ -918,6 +927,14 @@ type GatewayService struct {
 	primaryPoolCandidatesCache map[string]primaryPoolCandidatesEntry
 	primaryPoolCandidatesSF    singleflight.Group
 	primaryPoolCandidatesTTL   time.Duration
+	egressCanary               *anthropicEgressCanary
+}
+
+func (s *GatewayService) anthropicEgressCanary() *anthropicEgressCanary {
+	if s != nil && s.egressCanary != nil {
+		return s.egressCanary
+	}
+	return defaultAnthropicEgressCanary
 }
 
 type primaryPoolCandidatesEntry struct {

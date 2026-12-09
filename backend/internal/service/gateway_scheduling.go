@@ -1389,7 +1389,7 @@ func (s *GatewayService) hasTemporarilyUnavailablePrimaryPool(
 		if len(routingAccountIDs) > 0 && !containsInt64(routingAccountIDs, acc.ID) {
 			continue
 		}
-		if !acc.isTemporarilyUnavailableForCapacity() {
+		if !acc.isTemporarilyUnavailableForCapacity() && !acc.isModelRateLimitedWithContext(ctx, requestedModel) {
 			continue
 		}
 		if s.isEligibleForDualPoolCapacityFallback(ctx, &acc, platform, useMixed, requestedModel, isChannelRestricted) {

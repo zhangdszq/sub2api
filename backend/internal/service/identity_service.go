@@ -117,6 +117,68 @@ func floorClaudeCLIUserAgentVersion(ua string) (string, bool) {
 	return floored, true
 }
 
+const (
+	defaultStainlessPackageVersionFloor = "0.128.0"
+	defaultStainlessRuntimeVersionFloor = "v26.12.1"
+)
+
+func parseSemverTriple(raw string) (major, minor, patch int, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, 0, 0, false
+	}
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	patch, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil || major < 0 || minor < 0 || patch < 0 {
+		return 0, 0, 0, false
+	}
+	return major, minor, patch, true
+}
+
+func isSemverOlder(cur, floor string) bool {
+	cMaj, cMin, cPat, cOK := parseSemverTriple(cur)
+	fMaj, fMin, fPat, fOK := parseSemverTriple(floor)
+	if !cOK || !fOK {
+		return false
+	}
+	if cMaj != fMaj {
+		return cMaj < fMaj
+	}
+	if cMin != fMin {
+		return cMin < fMin
+	}
+	return cPat < fPat
+}
+
+// floorClaudeCLIStainlessVersions 把 claude-cli 指纹中的 X-Stainless-Package-Version
+// 与 X-Stainless-Runtime-Version 同步抬升到与 CLI 基线匹配的最低版本（只升不降），
+// 防止存量账号在 UA 抬升到 2.1.333+ 后仍带着旧版 0.94.0 / v24.3.0 造成头版本自相矛盾。
+func floorClaudeCLIStainlessVersions(fp *Fingerprint) bool {
+	if fp == nil || extractProduct(fp.UserAgent) != claudeCLIUserAgentProduct {
+		return false
+	}
+	changed := false
+	if isSemverOlder(fp.StainlessPackageVersion, defaultStainlessPackageVersionFloor) {
+		fp.StainlessPackageVersion = defaultStainlessPackageVersionFloor
+		changed = true
+	}
+	if strings.EqualFold(strings.TrimSpace(fp.StainlessRuntime), "node") || strings.TrimSpace(fp.StainlessRuntime) == "" {
+		rawRuntime := strings.TrimSpace(fp.StainlessRuntimeVersion)
+		if len(rawRuntime) > 1 && (rawRuntime[0] == 'v' || rawRuntime[0] == 'V') {
+			if isSemverOlder(rawRuntime[1:], strings.TrimPrefix(defaultStainlessRuntimeVersionFloor, "v")) {
+				fp.StainlessRuntimeVersion = defaultStainlessRuntimeVersionFloor
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
 // defaultFingerprint 返回默认指纹值（当客户端未提供时使用）。
 // UserAgent 不能在包 init 时固化：必须在每次使用时经 EffectiveCLIVersion 现取，
 // 否则运行期同步到新版本后，新建账号会写入过期版本作为持久身份。
@@ -124,11 +186,11 @@ func defaultFingerprint() Fingerprint {
 	return Fingerprint{
 		UserAgent:               claude.DefaultUserAgent(),
 		StainlessLang:           "js",
-		StainlessPackageVersion: "0.128.0",
+		StainlessPackageVersion: defaultStainlessPackageVersionFloor,
 		StainlessOS:             "Linux",
 		StainlessArch:           "arm64",
 		StainlessRuntime:        "node",
-		StainlessRuntimeVersion: "v26.12.1",
+		StainlessRuntimeVersion: defaultStainlessRuntimeVersionFloor,
 	}
 }
 
@@ -227,6 +289,12 @@ func (s *IdentityService) GetOrCreateFingerprint(ctx context.Context, accountID 
 			logger.LegacyPrintf("service.identity",
 				"Floored cached fingerprint claude-cli version for account %d: %s", accountID, flooredUA)
 		}
+		if floorClaudeCLIStainlessVersions(cached) {
+			needWrite = true
+			logger.LegacyPrintf("service.identity",
+				"Floored cached fingerprint stainless versions for account %d: pkg=%s runtime=%s",
+				accountID, cached.StainlessPackageVersion, cached.StainlessRuntimeVersion)
+		}
 
 		if !needWrite && time.Since(time.Unix(cached.UpdatedAt, 0)) > 24*time.Hour {
 			// 距上次写入超过24小时，续期TTL
@@ -286,6 +354,7 @@ func (s *IdentityService) createFingerprintFromHeaders(headers http.Header) *Fin
 	fp.StainlessArch = getHeaderOrDefault(headers, "X-Stainless-Arch", df.StainlessArch)
 	fp.StainlessRuntime = getHeaderOrDefault(headers, "X-Stainless-Runtime", df.StainlessRuntime)
 	fp.StainlessRuntimeVersion = getHeaderOrDefault(headers, "X-Stainless-Runtime-Version", df.StainlessRuntimeVersion)
+	floorClaudeCLIStainlessVersions(fp)
 
 	return fp
 }

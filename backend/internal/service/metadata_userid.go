@@ -26,7 +26,7 @@ var legacyUserIDRegex = regexp.MustCompile(`^user_([a-fA-F0-9]{64})_account_([a-
 // jsonUserID is the JSON structure for the new metadata.user_id format.
 type jsonUserID struct {
 	DeviceID    string `json:"device_id"`
-	AccountUUID string `json:"account_uuid"`
+	AccountUUID string `json:"account_uuid,omitempty"`
 	SessionID   string `json:"session_id"`
 }
 

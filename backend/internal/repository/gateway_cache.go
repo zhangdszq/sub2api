@@ -17,6 +17,7 @@ import (
 const stickySessionPrefix = "sticky_session:"
 const openAIResponsesSessionWindowPrefix = "openai_responses_session_window:"
 const liveCallPrefix = "live:call:"
+const claudePrevRequestPrefix = "claude_prev_req:"
 
 type gatewayCache struct {
 	rdb *redis.Client
@@ -575,4 +576,33 @@ func (c *gatewayCache) ReleaseLiveController(ctx context.Context, callHash, owne
 func (c *gatewayCache) MarkLiveCallClosed(ctx context.Context, callHash string, ttl time.Duration) (bool, error) {
 	result, err := markLiveCallClosedScript.Run(ctx, c.rdb, []string{liveCallKey(callHash)}, int64(ttl.Seconds())).Int()
 	return result == 1, err
+}
+
+func buildClaudePrevRequestKey(accountID int64, sessionID string) string {
+	return fmt.Sprintf("%s%d:%s", claudePrevRequestPrefix, accountID, sessionID)
+}
+
+func (c *gatewayCache) GetClaudePrevRequestID(ctx context.Context, accountID int64, sessionID string) (string, error) {
+	if c == nil || c.rdb == nil || accountID <= 0 || sessionID == "" {
+		return "", nil
+	}
+	val, err := c.rdb.Get(ctx, buildClaudePrevRequestKey(accountID, sessionID)).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	return val, err
+}
+
+func (c *gatewayCache) SetClaudePrevRequestID(ctx context.Context, accountID int64, sessionID, requestID string, ttl time.Duration) error {
+	if c == nil || c.rdb == nil || accountID <= 0 || sessionID == "" || requestID == "" || ttl <= 0 {
+		return nil
+	}
+	return c.rdb.Set(ctx, buildClaudePrevRequestKey(accountID, sessionID), requestID, ttl).Err()
+}
+
+func (c *gatewayCache) DeleteClaudePrevRequestID(ctx context.Context, accountID int64, sessionID string) error {
+	if c == nil || c.rdb == nil || accountID <= 0 || sessionID == "" {
+		return nil
+	}
+	return c.rdb.Del(ctx, buildClaudePrevRequestKey(accountID, sessionID)).Err()
 }

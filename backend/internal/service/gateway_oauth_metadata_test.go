@@ -22,14 +22,18 @@ func TestBuildOAuthMetadataUserID_FallbackWithoutAccountUUID(t *testing.T) {
 		Extra: map[string]any{}, // intentionally missing account_uuid / claude_user_id
 	}
 
-	fp := &Fingerprint{ClientID: "deadbeef"} // should be used as user id in legacy format
+	fp := &Fingerprint{ClientID: "deadbeef"} // UA absent falls back to current CLI version (JSON format)
 
 	got := svc.buildOAuthMetadataUserID(parsed, account, fp)
 	require.NotEmpty(t, got)
 
-	// Legacy format: user_{client}_account__session_{uuid}
-	re := regexp.MustCompile(`^user_[a-zA-Z0-9]+_account__session_[a-f0-9-]{36}$`)
-	require.True(t, re.MatchString(got), "unexpected user_id format: %s", got)
+	parsedUID := ParseMetadataUserID(got)
+	require.NotNil(t, parsedUID, "unexpected user_id format: %s", got)
+	require.True(t, parsedUID.IsNewFormat)
+	require.Equal(t, "deadbeef", parsedUID.DeviceID)
+	require.Empty(t, parsedUID.AccountUUID)
+	require.NotContains(t, got, `"account_uuid"`)
+	require.True(t, isValidHyphenatedUUID(parsedUID.SessionID))
 }
 
 func TestBuildOAuthMetadataUserID_UsesAccountUUIDWhenPresent(t *testing.T) {
@@ -54,9 +58,13 @@ func TestBuildOAuthMetadataUserID_UsesAccountUUIDWhenPresent(t *testing.T) {
 	got := svc.buildOAuthMetadataUserID(parsed, account, nil)
 	require.NotEmpty(t, got)
 
-	// New format: user_{client}_account_{account_uuid}_session_{uuid}
-	re := regexp.MustCompile(`^user_clientid123_account_acc-uuid_session_[a-f0-9-]{36}$`)
-	require.True(t, re.MatchString(got), "unexpected user_id format: %s", got)
+	parsedUID := ParseMetadataUserID(got)
+	require.NotNil(t, parsedUID, "unexpected user_id format: %s", got)
+	require.True(t, parsedUID.IsNewFormat)
+	require.Equal(t, "clientid123", parsedUID.DeviceID)
+	require.Equal(t, "acc-uuid", parsedUID.AccountUUID)
+	require.True(t, isValidHyphenatedUUID(parsedUID.SessionID))
+	_ = regexp.MustCompile
 }
 
 // TestBuildOAuthMetadataUserID_SessionIDStableAcrossTurns 验证伪装路径合成的

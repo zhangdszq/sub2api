@@ -203,14 +203,25 @@ func TestHandle529_EnabledFromDB_PausesAccount(t *testing.T) {
 	settingSvc := NewSettingService(settingRepo, &config.Config{})
 	svc := NewRateLimitService(accountRepo, nil, &config.Config{}, nil, nil)
 	svc.SetSettingService(settingSvc)
+	svc.overloadJitterFn = func() float64 { return 0.5 } // exact 1.0x for deterministic assertion
 
 	account := &Account{ID: 42, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
-	before := time.Now()
-	svc.handle529(context.Background(), account)
-
-	require.Equal(t, 1, accountRepo.overloadCalls)
-	require.Equal(t, int64(42), accountRepo.lastOverloadID)
-	require.WithinDuration(t, before.Add(15*time.Minute), accountRepo.lastOverloadEnd, 2*time.Second)
+	// Escalates 30s -> 1m -> 2m -> 5m -> 10m -> 15m (capped by DB setting)
+	wantSteps := []time.Duration{
+		30 * time.Second,
+		1 * time.Minute,
+		2 * time.Minute,
+		5 * time.Minute,
+		10 * time.Minute,
+		15 * time.Minute,
+	}
+	for i, want := range wantSteps {
+		before := time.Now()
+		svc.handle529(context.Background(), account)
+		require.Equal(t, i+1, accountRepo.overloadCalls)
+		require.Equal(t, int64(42), accountRepo.lastOverloadID)
+		require.WithinDuration(t, before.Add(want), accountRepo.lastOverloadEnd, 2*time.Second, "step %d", i+1)
+	}
 }
 
 func TestHandle529_DisabledFromDB_SkipsAccount(t *testing.T) {
@@ -234,26 +245,39 @@ func TestHandle529_NilSettingService_FallsBackToConfig(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.RateLimit.OverloadCooldownMinutes = 20
 	svc := NewRateLimitService(accountRepo, nil, cfg, nil, nil)
+	svc.overloadJitterFn = func() float64 { return 0.5 }
 	// NOT calling SetSettingService — remains nil
 
 	account := &Account{ID: 77, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
-	before := time.Now()
-	svc.handle529(context.Background(), account)
-
-	require.Equal(t, 1, accountRepo.overloadCalls)
-	require.WithinDuration(t, before.Add(20*time.Minute), accountRepo.lastOverloadEnd, 2*time.Second)
+	for i := 0; i < 6; i++ {
+		before := time.Now()
+		svc.handle529(context.Background(), account)
+		if i == 5 {
+			require.WithinDuration(t, before.Add(20*time.Minute), accountRepo.lastOverloadEnd, 2*time.Second)
+		}
+	}
+	require.Equal(t, 6, accountRepo.overloadCalls)
 }
 
 func TestHandle529_NilSettingService_ZeroConfig_DefaultsTen(t *testing.T) {
 	accountRepo := &overloadAccountRepoStub{}
 	svc := NewRateLimitService(accountRepo, nil, &config.Config{}, nil, nil)
+	svc.overloadJitterFn = func() float64 { return 0.5 }
 
 	account := &Account{ID: 88, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
-	before := time.Now()
+	// 1st hit starts at 30s; 5th/6th hits cap at default 10m
+	beforeFirst := time.Now()
 	svc.handle529(context.Background(), account)
+	require.WithinDuration(t, beforeFirst.Add(30*time.Second), accountRepo.lastOverloadEnd, 2*time.Second)
 
-	require.Equal(t, 1, accountRepo.overloadCalls)
-	require.WithinDuration(t, before.Add(10*time.Minute), accountRepo.lastOverloadEnd, 2*time.Second)
+	for i := 0; i < 5; i++ {
+		before := time.Now()
+		svc.handle529(context.Background(), account)
+		if i == 4 {
+			require.WithinDuration(t, before.Add(10*time.Minute), accountRepo.lastOverloadEnd, 2*time.Second)
+		}
+	}
+	require.Equal(t, 6, accountRepo.overloadCalls)
 }
 
 func TestHandle529_DBReadError_FallsBackToConfig(t *testing.T) {
@@ -266,13 +290,18 @@ func TestHandle529_DBReadError_FallsBackToConfig(t *testing.T) {
 	settingSvc := NewSettingService(errRepo, cfg)
 	svc := NewRateLimitService(accountRepo, nil, cfg, nil, nil)
 	svc.SetSettingService(settingSvc)
+	svc.overloadJitterFn = func() float64 { return 0.5 }
 
 	account := &Account{ID: 99, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
-	before := time.Now()
-	svc.handle529(context.Background(), account)
-
-	require.Equal(t, 1, accountRepo.overloadCalls)
-	require.WithinDuration(t, before.Add(7*time.Minute), accountRepo.lastOverloadEnd, 2*time.Second)
+	// Escalates 30s -> 1m -> 2m -> 5m -> capped at 7m from config fallback
+	for i := 0; i < 5; i++ {
+		before := time.Now()
+		svc.handle529(context.Background(), account)
+		if i == 4 {
+			require.WithinDuration(t, before.Add(7*time.Minute), accountRepo.lastOverloadEnd, 2*time.Second)
+		}
+	}
+	require.Equal(t, 5, accountRepo.overloadCalls)
 }
 
 func TestHandleUpstreamError_529RespectsAccountPolicies(t *testing.T) {

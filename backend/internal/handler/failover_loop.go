@@ -18,6 +18,12 @@ type TempUnscheduler interface {
 	TempUnscheduleRetryableError(ctx context.Context, accountID int64, failoverErr *service.UpstreamFailoverError)
 }
 
+// Poison403Recoverer 用于在检测到跨账号同签名 403 毒请求后，撤销此前被误杀的健康账号惩罚。
+// GatewayService 隐式实现此接口。
+type Poison403Recoverer interface {
+	RecoverPoison403Accounts(ctx context.Context, accountIDs ...int64)
+}
+
 // FailoverAction 表示 failover 错误处理后的下一步动作
 type FailoverAction int
 
@@ -49,6 +55,10 @@ const (
 	// 取值与 maxAccountSwitches 默认值一致：混合定价的大分组仍有充分重选机会，
 	// 同时把整池越线时的无谓选号开销限制在常数级。
 	maxProfitVetoAttempts = 10
+	// maxGenericForbiddenAccountAttempts 单次请求内允许跨账号试探非账号封禁类 403 的上限。
+	// 最多试探 2 个不同账号：若两个账号报出同一 403 指纹则立即判为毒请求并 unforbid 恢复两号；
+	// 即使签名略有差异也在第 2 个账号处熔断，彻底杜绝单条毒请求在 Pro 池连杀多号。
+	maxGenericForbiddenAccountAttempts = 2
 )
 
 // profitVetoExhaustedMessage 是利润否决次数耗尽时返回给客户端的文案。
@@ -146,6 +156,12 @@ type FailoverState struct {
 	RiskGateTriggered    bool
 	failedPrimaryAttempt bool
 	BlockReason          string
+
+	// 毒请求 403 跨账号同签名检测（forbiddenAlike / unforbid）：
+	// 跟踪本次请求在哪些不同账号上触发了非封禁类 403 及其归一化错误签名。
+	forbiddenAccountIDs   []int64
+	firstForbiddenSig     string
+	Poison403Detected     bool
 }
 
 // NewFailoverState 创建 failover 状态
@@ -289,6 +305,65 @@ func (s *FailoverState) ApplyDualPoolRiskGate(account *service.Account, failover
 		s.RiskGateConstraint = &merged
 	} else {
 		s.RiskGateConstraint = &next
+	}
+	return false
+}
+
+// RecordForbiddenAttempt 检测跨账号同签名 403 毒请求并在确认时终止 failover + 恢复无辜账号：
+//   - 明确属于“账号自身封禁/停用”的 403（NormalizeForbiddenSignature 返回 ""）不纳入毒请求恢复，
+//     允许继续换号寻找到健康账号；
+//   - 第 1 个账号报普通 403：记录账号 ID 与归一化签名，允许试探第 2 个健康账号；
+//   - 第 2 个不同账号报出完全一致的 403 签名：立即判为毒请求（poison_request_403），
+//     终止 failover 并回调 recoverer 恢复两个无辜账号；
+//   - 若第 2 个不同账号也报普通 403（即使签名略有差异）：同样在第 2 个账号处熔断停止，
+//     杜绝单条请求在 Pro 池连杀 3..11 个健康账号。
+func (s *FailoverState) RecordForbiddenAttempt(
+	ctx context.Context,
+	recoverer Poison403Recoverer,
+	account *service.Account,
+	failoverErr *service.UpstreamFailoverError,
+) (stopImmediately bool) {
+	if s == nil || account == nil || failoverErr == nil || failoverErr.StatusCode != http.StatusForbidden {
+		return false
+	}
+	sig := service.NormalizeForbiddenSignature(failoverErr.StatusCode, failoverErr.ResponseBody)
+	if sig == "" {
+		return false
+	}
+	for _, seenID := range s.forbiddenAccountIDs {
+		if seenID == account.ID {
+			return false
+		}
+	}
+	s.forbiddenAccountIDs = append(s.forbiddenAccountIDs, account.ID)
+	if len(s.forbiddenAccountIDs) == 1 {
+		s.firstForbiddenSig = sig
+		return false
+	}
+	if sig == s.firstForbiddenSig {
+		s.Poison403Detected = true
+		s.RiskGateTriggered = true
+		s.BlockReason = "poison_request_403"
+		if recoverer != nil {
+			recoverer.RecoverPoison403Accounts(ctx, s.forbiddenAccountIDs...)
+		}
+		logger.FromContext(ctx).Warn("gateway.poison_403_detected_and_recovered",
+			zap.Int64s("recovered_account_ids", s.forbiddenAccountIDs),
+			zap.String("forbidden_signature", sig),
+		)
+		return true
+	}
+	if len(s.forbiddenAccountIDs) >= maxGenericForbiddenAccountAttempts {
+		s.RiskGateTriggered = true
+		if s.BlockReason == "" {
+			s.BlockReason = "upstream_403_risk"
+		}
+		logger.FromContext(ctx).Warn("gateway.generic_403_failover_capped",
+			zap.Int64s("account_ids", s.forbiddenAccountIDs),
+			zap.String("first_signature", s.firstForbiddenSig),
+			zap.String("current_signature", sig),
+		)
+		return true
 	}
 	return false
 }
@@ -463,5 +538,17 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 		return false
 	case <-time.After(d):
 		return true
+	}
+}
+
+// setNoRetryHeaderIfApplicable 在整池耗尽 / 529 过载耗尽 / 毒请求 403 终止等场景下
+// 写入 X-Should-Retry: false，指示 Anthropic 官方 SDK / Claude Code 停止自动重试，
+// 防止下游自动重试放大过载惊群冲击波。
+func setNoRetryHeaderIfApplicable(c *gin.Context, statusCode int, streamStarted bool, force bool) {
+	if streamStarted || c == nil || c.Writer == nil || c.Writer.Written() {
+		return
+	}
+	if force || statusCode == 529 || statusCode == http.StatusServiceUnavailable || statusCode == http.StatusTooManyRequests {
+		c.Header("X-Should-Retry", "false")
 	}
 }

@@ -5,8 +5,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -549,4 +551,249 @@ func TestPostLaunchHardening_SessionUUIDNormalizationAndFullPassthroughSpendGuar
 		require.True(t, containsBetaToken(sentBeta, "interleaved-thinking-2025-05-14"))
 		require.False(t, gjson.GetBytes(upstream.lastBody, "speed").Exists())
 	})
+}
+
+type stubClaudePrevReqCache struct {
+	GatewayCache
+	store map[string]string
+}
+
+func (c *stubClaudePrevReqCache) key(accountID int64, sessionID string) string {
+	return strconv.FormatInt(accountID, 10) + ":" + sessionID
+}
+
+func (c *stubClaudePrevReqCache) GetClaudePrevRequestID(_ context.Context, accountID int64, sessionID string) (string, error) {
+	return c.store[c.key(accountID, sessionID)], nil
+}
+
+func (c *stubClaudePrevReqCache) SetClaudePrevRequestID(_ context.Context, accountID int64, sessionID, requestID string, _ time.Duration) error {
+	if c.store == nil {
+		c.store = map[string]string{}
+	}
+	c.store[c.key(accountID, sessionID)] = requestID
+	return nil
+}
+
+func (c *stubClaudePrevReqCache) DeleteClaudePrevRequestID(_ context.Context, accountID int64, sessionID string) error {
+	delete(c.store, c.key(accountID, sessionID))
+	return nil
+}
+
+func TestFloorClaudeCLIStainlessVersions(t *testing.T) {
+	t.Run("stale cached package and runtime versions are floored even when UA already at floor", func(t *testing.T) {
+		cache := &stubIdentityCache{fingerprint: &Fingerprint{
+			UserAgent:               claude.DefaultUserAgent(),
+			ClientID:                "cid-1",
+			StainlessPackageVersion: "0.94.0",
+			StainlessRuntime:        "node",
+			StainlessRuntimeVersion: "v24.3.0",
+			UpdatedAt:               time.Now().Unix(),
+		}}
+		svc := NewIdentityService(cache)
+		fp, err := svc.GetOrCreateFingerprint(context.Background(), 101, http.Header{})
+		require.NoError(t, err)
+		require.Equal(t, defaultStainlessPackageVersionFloor, fp.StainlessPackageVersion)
+		require.Equal(t, defaultStainlessRuntimeVersionFloor, fp.StainlessRuntimeVersion)
+		require.Equal(t, 1, cache.setCalls)
+	})
+
+	t.Run("newer stainless versions and non-claude-cli products are preserved", func(t *testing.T) {
+		newer := &Fingerprint{
+			UserAgent:               claude.DefaultUserAgent(),
+			StainlessPackageVersion: "0.140.2",
+			StainlessRuntime:        "node",
+			StainlessRuntimeVersion: "v27.1.0",
+		}
+		require.False(t, floorClaudeCLIStainlessVersions(newer))
+		require.Equal(t, "0.140.2", newer.StainlessPackageVersion)
+		require.Equal(t, "v27.1.0", newer.StainlessRuntimeVersion)
+
+		other := &Fingerprint{
+			UserAgent:               "opencode/1.0.0 (external, cli)",
+			StainlessPackageVersion: "0.50.0",
+			StainlessRuntime:        "node",
+			StainlessRuntimeVersion: "v20.0.0",
+		}
+		require.False(t, floorClaudeCLIStainlessVersions(other))
+		require.Equal(t, "0.50.0", other.StainlessPackageVersion)
+		require.Equal(t, "v20.0.0", other.StainlessRuntimeVersion)
+	})
+
+	t.Run("first create floors old incoming stainless headers", func(t *testing.T) {
+		cache := &stubIdentityCache{}
+		svc := NewIdentityService(cache)
+		h := http.Header{}
+		h.Set("User-Agent", "claude-cli/2.1.100 (external, cli)")
+		h.Set("X-Stainless-Package-Version", "0.70.0")
+		h.Set("X-Stainless-Runtime", "node")
+		h.Set("X-Stainless-Runtime-Version", "v22.11.0")
+		fp, err := svc.GetOrCreateFingerprint(context.Background(), 102, h)
+		require.NoError(t, err)
+		require.Equal(t, defaultStainlessPackageVersionFloor, fp.StainlessPackageVersion)
+		require.Equal(t, defaultStainlessRuntimeVersionFloor, fp.StainlessRuntimeVersion)
+	})
+}
+
+func TestCountTokensMimicHeaderIsolationAndAllowlist(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("count_tokens OAuth mimic skips third-party client headers", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil)
+		c.Request.Header.Set("x-stainless-helper-method", "stream")
+		c.Request.Header.Set("x-stainless-lang", "python")
+		c.Request.Header.Set("user-agent", "anthropic-python/0.40.0")
+
+		account := &Account{ID: 801, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
+		svc := &GatewayService{cfg: &config.Config{}}
+		body := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
+		req, _, err := svc.buildCountTokensRequest(context.Background(), c, account, body, "tok", "oauth", "claude-opus-5-5", true)
+		require.NoError(t, err)
+		require.Empty(t, getHeaderRaw(req.Header, "x-stainless-helper-method"))
+		require.Equal(t, "js", getHeaderRaw(req.Header, "x-stainless-lang"))
+		require.Contains(t, getHeaderRaw(req.Header, "user-agent"), "claude-cli/2.1.333")
+	})
+
+	t.Run("sanitizeCountTokensRequestBody applies strict allowlist including dotted unknown keys", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}],"system":"sys","tools":[],"tool_choice":{"type":"auto"},"thinking":{"type":"adaptive"},"mcp_servers":[],"context_management":{"edits":[]},"cache_control":{"type":"ephemeral"},"output_config":{"effort":"low"},"max_tokens":1024,"stream":true,"temperature":0.5,"metadata":{"user_id":"u"},"diagnostics":{"previous_message_id":null},"fallbacks":"default","thread":{"type":"create"},"service_tier":"standard","bad.dotted":123}`)
+		out := sanitizeCountTokensRequestBody(raw)
+		for _, kept := range []string{"model", "messages", "system", "tools", "tool_choice", "thinking", "mcp_servers", "context_management", "cache_control", "output_config"} {
+			require.True(t, gjson.GetBytes(out, kept).Exists(), "expected allowed field %s to be kept", kept)
+		}
+		for _, dropped := range []string{"max_tokens", "stream", "temperature", "metadata", "diagnostics", "fallbacks", "thread", "service_tier"} {
+			require.False(t, gjson.GetBytes(out, dropped).Exists(), "expected disallowed field %s to be stripped", dropped)
+		}
+		require.NotContains(t, string(out), "bad.dotted")
+	})
+}
+
+func TestMetadataUserIDEdgeCases(t *testing.T) {
+	t.Run("MICRO injects user_id into empty metadata object but preserves explicit metadata fields", func(t *testing.T) {
+		opts := claudeOAuthNormalizeOptions{
+			preserveSystem:       true,
+			preserveClientFields: true,
+			injectMetadata:       true,
+			metadataUserID:       `{"device_id":"abc","session_id":"11111111-1111-4111-8111-111111111111"}`,
+		}
+		outEmpty, _ := normalizeClaudeOAuthRequestBody(
+			[]byte(`{"model":"claude-opus-5-5","max_tokens":64,"metadata":{},"messages":[{"role":"user","content":"hi"}]}`),
+			"claude-opus-5-5", opts,
+		)
+		require.Equal(t, opts.metadataUserID, gjson.GetBytes(outEmpty, "metadata.user_id").String())
+
+		outExplicit, _ := normalizeClaudeOAuthRequestBody(
+			[]byte(`{"model":"claude-opus-5-5","max_tokens":64,"metadata":{"user_id":null,"custom":"retain"},"messages":[{"role":"user","content":"hi"}]}`),
+			"claude-opus-5-5", opts,
+		)
+		require.Equal(t, gjson.Null, gjson.GetBytes(outExplicit, "metadata.user_id").Type)
+		require.Equal(t, "retain", gjson.GetBytes(outExplicit, "metadata.custom").String())
+	})
+
+	t.Run("nil fingerprint fallback still formats modern JSON metadata.user_id without empty account_uuid", func(t *testing.T) {
+		svc := &GatewayService{}
+		account := &Account{ID: 802, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hello"}]}`)), PlatformAnthropic)
+		require.NoError(t, err)
+
+		uid := svc.buildOAuthMetadataUserIDWithSessionHeader(parsed, account, nil, "")
+		require.True(t, strings.HasPrefix(uid, "{"))
+		require.NotContains(t, uid, `"account_uuid"`)
+		parsedUID := ParseMetadataUserID(uid)
+		require.NotNil(t, parsedUID)
+		require.True(t, parsedUID.IsNewFormat)
+		require.NotEmpty(t, parsedUID.DeviceID)
+		require.True(t, isValidHyphenatedUUID(parsedUID.SessionID))
+	})
+}
+
+func TestClaudePrevReqChainingEndToEnd(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetGatewayForwardingSettingsCacheForTest(t)
+	t.Cleanup(func() { resetGatewayForwardingSettingsCacheForTest(t) })
+
+	prevCache := &stubClaudePrevReqCache{store: map[string]string{}}
+	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+	settings := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{}}, cfg)
+	account := &Account{
+		ID: 803, Platform: PlatformAnthropic, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "tok"},
+		Status:      StatusActive, Schedulable: true,
+	}
+	ctx := context.WithValue(context.Background(), trustedClaudeInjectionModeContextKey{}, ClaudeInjectionModeMicro)
+	const sessUUID = "44444444-4444-4444-8444-444444444444"
+	const okResp = `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}`
+
+	callTurn := func(respReqID string) string {
+		hdr := http.Header{"Content-Type": []string{"application/json"}}
+		if respReqID != "" {
+			hdr.Set("request-id", respReqID)
+		}
+		upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     hdr,
+			Body:       io.NopCloser(strings.NewReader(okResp)),
+		}}
+		svc := &GatewayService{
+			cfg:              cfg,
+			cache:            prevCache,
+			httpUpstream:     upstream,
+			settingService:   settings,
+			rateLimitService: &RateLimitService{},
+			deferredService:  &DeferredService{},
+		}
+		body := `{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"hello world"}]}`
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
+		c.Request.Header.Set("X-Claude-Code-Session-Id", sessUUID)
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), PlatformAnthropic)
+		require.NoError(t, err)
+		_, err = svc.Forward(ctx, c, account, parsed)
+		require.NoError(t, err)
+		return gjson.GetBytes(upstream.lastBody, "system.0.text").String()
+	}
+
+	// Turn 1: fresh session has no cc_prev_req; response records req_turn1.
+	b1 := callTurn("req_turn1")
+	require.NotContains(t, b1, "cc_prev_req=")
+
+	// count_tokens with different request-id must NOT overwrite req_turn1.
+	ctUpstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}, "request-id": []string{"req_count_should_not_chain"}},
+		Body:       io.NopCloser(strings.NewReader(`{"input_tokens":10}`)),
+	}}
+	ctSvc := &GatewayService{cfg: cfg, cache: prevCache, httpUpstream: ctUpstream, settingService: settings, rateLimitService: &RateLimitService{}}
+	ctC, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctBody := `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hello world"}]}`
+	ctC.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(ctBody)).WithContext(ctx)
+	ctC.Request.Header.Set("X-Claude-Code-Session-Id", sessUUID)
+	ctParsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(ctBody)), PlatformAnthropic)
+	require.NoError(t, err)
+	require.NoError(t, ctSvc.ForwardCountTokens(ctx, ctC, account, ctParsed))
+
+	// Turn 2: chains cc_prev_req=req_turn1; between cc_entrypoint and cc_prompt_id; response without request-id clears cache.
+	b2 := callTurn("")
+	require.Contains(t, b2, "cc_entrypoint=cli; cc_prev_req=req_turn1; cc_prompt_id=")
+
+	// Turn 3: cache was cleared when Turn 2 had no request-id, so cc_prev_req is omitted rather than faked.
+	b3 := callTurn("req_turn3; cc_entrypoint=evil")
+	require.NotContains(t, b3, "cc_prev_req=")
+
+	// Turn 4: Turn 3's malformed semicolon request-id must have been rejected/cleared and never injected.
+	b4 := callTurn("req_turn4")
+	require.NotContains(t, b4, "cc_prev_req=")
+	require.NotContains(t, b4, "evil")
+}
+
+func TestFullModeThreadContinuationOmitsExpansionAndIdentity(t *testing.T) {
+	body := []byte(`{"model":"claude-opus-5-5","thread":{"type":"continue","previous_message_id":"msg_prev_999"},"messages":[{"role":"user","content":"next step"}]}`)
+	out := rewriteSystemForNonClaudeCodeWithPromptBlocksAndOptions(body, nil, "claude-opus-5-5", "", "", "55555555-5555-4555-8555-555555555555", "req_prev_999")
+	sys := gjson.GetBytes(out, "system").Array()
+	require.Len(t, sys, 1, "FULL mode thread continuation must emit billing block only")
+	billing := sys[0].Get("text").String()
+	require.Contains(t, billing, "cc_prev_req=req_prev_999;")
+	require.Contains(t, billing, "cc_prompt_id=55555555-5555-4555-8555-555555555555;")
+	require.NotContains(t, billing, "cc_prompt_index=")
+	require.NotContains(t, string(out), claudeCodeSystemPrompt)
+	require.NotContains(t, string(out), claudeCodeSystemPromptExpansion)
 }

@@ -273,6 +273,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
 	// 每次转发尝试先清空上一轮可能残留的 mimic sessionID，避免换号 failover 跨账号串用。
+	mimicSessionID := ""
+	recordPrevReq := false
 	if c != nil {
 		c.Set(claudeOAuthSessionIDKey, "")
 	}
@@ -323,10 +325,18 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if c != nil && sessionID != "" {
 			c.Set(claudeOAuthSessionIDKey, sessionID)
 		}
+		mimicSessionID = sessionID
+		// 无客户端 session 头的 thread continue 续写轮使用一次性的 previous_message_id 派生 UUID，
+		// 后续不会再命中该键，跳过无意义的 Redis 写入；带客户端 session 头或普通会话正常串链。
+		recordPrevReq = sessionID != "" && (strings.TrimSpace(clientSessionHeader) != "" || !isClaudeThreadContinuation(body))
 		promptID := resolveClaudePromptID(body, sessionID, clientPromptHeader)
+		prevReqID := ""
+		if recordPrevReq {
+			prevReqID = s.getClaudePrevRequestID(ctx, account.ID, sessionID)
+		}
 
 		systemRaw, _ := parsed.SystemValue()
-		if err := replaceBody(s.rewriteClaudeOAuthSystemForModeWithPromptID(ctx, body, systemRaw, reqModel, minimalSystem, promptID)); err != nil {
+		if err := replaceBody(s.rewriteClaudeOAuthSystemForModeWithOptions(ctx, body, systemRaw, reqModel, minimalSystem, promptID, prevReqID)); err != nil {
 			return nil, err
 		}
 
@@ -785,6 +795,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		return nil, errors.New("upstream request failed: empty response")
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if shouldMimicClaudeCode && account.IsOAuth() && recordPrevReq {
+		s.recordClaudePrevRequestID(ctx, account.ID, mimicSessionID, resp.Header)
+	}
 
 	// 处理重试耗尽的情况
 	if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
@@ -922,6 +935,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// 触发上游接受回调（提前释放串行锁，不等流完成）
 	if parsed.OnUpstreamAccepted != nil {
 		parsed.OnUpstreamAccepted()
+	}
+	if s.rateLimitService != nil {
+		s.rateLimitService.ResetOverloadStreak(account.ID, reqModel)
 	}
 
 	var usage *ClaudeUsage

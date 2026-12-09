@@ -39,6 +39,30 @@ var gatewayTransportFailoverBody = []byte(`{"type":"error","error":{"type":"upst
 // It deliberately does NOT write to the response: the handler owns the
 // response (failover, or a protocol-correct error once failover is exhausted).
 func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gin.Context, account *Account, err error, event OpsUpstreamErrorEvent) error {
+	// 零凭据出口金丝雀检测到代理漂移至 Anthropic 受限区：本地拦截未发 Token，
+	// 仅对当前账号做短时临时不可调度（60s）并立即切号，绝不永久 SetError。
+	var geoErr *EgressGeoBlockedError
+	if errors.As(err, &geoErr) {
+		safeErr := sanitizeUpstreamErrorMessage(geoErr.Error())
+		setOpsUpstreamError(c, 0, safeErr, "")
+		event.ProxyID, event.ProxyName = opsUpstreamProxyAttribution(account)
+		event.Platform = account.Platform
+		event.AccountID = account.ID
+		event.AccountName = account.Name
+		event.UpstreamStatusCode = 0
+		event.Kind = string(egressGeoBlockedReason)
+		event.Message = safeErr
+		appendOpsUpstreamError(c, event)
+
+		s.tempUnscheduleEgressGeoBlocked(ctx, account, geoErr)
+		return &UpstreamFailoverError{
+			StatusCode:   http.StatusServiceUnavailable,
+			Scope:        GatewayFailureScopeAccount,
+			Reason:       egressGeoBlockedReason,
+			ResponseBody: gatewayTransportFailoverBody,
+		}
+	}
+
 	if isClientCanceledTransportError(ctx, err) {
 		return err
 	}
@@ -83,6 +107,32 @@ func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gi
 //   - "gateway.account_temp_unscheduled_transport" — DB write succeeded.
 //   - "gateway.account_temp_unschedule_transport_failed" — DB write attempted
 //     but returned an error (the account remains schedulable).
+func (s *GatewayService) tempUnscheduleEgressGeoBlocked(ctx context.Context, account *Account, geoErr *EgressGeoBlockedError) {
+	if s == nil || account == nil || s.accountRepo == nil || geoErr == nil {
+		return
+	}
+	until := time.Now().Add(egressCanaryAccountHoldTTL)
+	reason := sanitizeUpstreamErrorMessage(geoErr.Error())
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIAccountStateUpdateTimeout)
+	defer cancel()
+	if err := s.accountRepo.SetTempUnschedulable(bgCtx, account.ID, until, reason); err != nil {
+		logger.L().With(zap.String("component", "service.gateway")).Warn(
+			"gateway.account_temp_unschedule_egress_geo_failed",
+			zap.Int64("account_id", account.ID),
+			zap.Error(err),
+		)
+		return
+	}
+	logger.L().With(zap.String("component", "service.gateway")).Warn(
+		"gateway.account_temp_unscheduled_egress_geo",
+		zap.Int64("account_id", account.ID),
+		zap.String("account_name", account.Name),
+		zap.String("country", geoErr.Country),
+		zap.String("ip", geoErr.IP),
+		zap.Time("until", until),
+	)
+}
+
 func (s *GatewayService) tempUnscheduleTransportError(ctx context.Context, account *Account, safeErr string) {
 	if s == nil {
 		return

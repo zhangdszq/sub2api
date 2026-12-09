@@ -221,6 +221,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				message := cls.Message
 				if !cls.ModelNotFound {
 					message = "No available accounts: " + err.Error()
+					setNoRetryHeaderIfApplicable(c, cls.Status, streamStarted, false)
 				}
 				h.responsesErrorResponse(c, cls.Status, cls.ErrType, message)
 				return
@@ -256,6 +257,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
 				markOpsRoutingCapacityLimited(c)
+				setNoRetryHeaderIfApplicable(c, http.StatusServiceUnavailable, streamStarted, true)
 				h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
 				return
 			}
@@ -374,8 +376,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 					h.handleResponsesFailoverExhausted(c, failoverErr, true)
 					return
 				}
-				if fs.ApplyDualPoolRiskGate(account, failoverErr) {
+				if fs.ApplyDualPoolRiskGate(account, failoverErr) || fs.RecordForbiddenAttempt(requestCtx, h.gatewayService, account, failoverErr) {
 					service.EmitAnyTokenBlockedTrace(apiKey, account, reqModel, c.ClientIP(), failoverErr.StatusCode, fs.SwitchCount, fs.BlockReason)
+					setNoRetryHeaderIfApplicable(c, failoverErr.StatusCode, streamStarted, fs.Poison403Detected || fs.RiskGateTriggered)
 					h.handleResponsesFailoverExhausted(c, failoverErr, streamStarted)
 					return
 				}
@@ -434,6 +437,7 @@ func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code
 func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
 	if lastErr != nil {
 		copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
+		setNoRetryHeaderIfApplicable(c, lastErr.StatusCode, streamStarted, false)
 	}
 	statusCode := http.StatusBadGateway
 	if lastErr != nil && lastErr.StatusCode > 0 {

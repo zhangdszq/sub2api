@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -42,6 +43,18 @@ type RateLimitService struct {
 	// OpenAI Team 联动熔断的进程内去重：teamID → 去重窗口截止时间
 	openaiTeamLinkedMu     sync.Mutex
 	openaiTeamLinkedRecent map[string]time.Time
+
+	// 529 指数退避连击跟踪：key=(accountID, scope) → 连击次数与静默重置窗口。
+	// 配合 ±20% 随机抖动防止全池账号同秒解冻引发惊群雪崩。
+	overloadStreakMu sync.Mutex
+	overloadStreaks  map[string]overloadStreakEntry
+	overloadJitterFn func() float64 // 测试可注入，返回 [0, 1)；nil 时走 math/rand/v2.Float64
+}
+
+type overloadStreakEntry struct {
+	streak       int
+	lastCooldown time.Duration
+	updatedAt    time.Time
 }
 
 type AccountRuntimeBlocker interface {
@@ -360,7 +373,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			s.handleCustomErrorCode(ctx, account, statusCode, extractUpstreamErrorMessage(responseBody))
 			return true
 		}
-		s.handle529(ctx, account)
+		s.handle529ForModel(ctx, account, firstRequestedModel(requestedModel))
 		return false
 	}
 
@@ -1021,6 +1034,18 @@ func (s *RateLimitService) handle403(ctx context.Context, account *Account, upst
 		)
 		return false
 	}
+	// 确定性的内容安全 / 使用政策 403 属于请求内容违规，不是账号封禁或失效；
+	// 跳过账号级 SetError 处罚，交由上层风险闸立即终止重试并原样返回给客户端。
+	if _, isDeterministic, reason := ClassifyFailoverRiskGate(http.StatusForbidden, responseBody); isDeterministic {
+		slog.Warn(
+			"403_deterministic_content_refusal_skips_account_penalty",
+			"account_id", account.ID,
+			"platform", account.Platform,
+			"reason", reason,
+			"upstream_message", upstreamMsg,
+		)
+		return false
+	}
 
 	if account.Platform == PlatformAntigravity {
 		return s.handleAntigravity403(ctx, account, upstreamMsg, responseBody)
@@ -1045,6 +1070,16 @@ func (s *RateLimitService) handle403(ctx context.Context, account *Account, upst
 	// 一层坏代理连环永久禁用整组账号。走 HTML 豁免 + N 次累计 + 临时冷却。
 	if account.Platform == PlatformOpenAI || account.IsMultiProtocolAPIKey() {
 		return s.handleOpenAI403(ctx, account, upstreamMsg, responseBody)
+	}
+	// Anthropic HTML 403（代理/CDN 边缘拦截页，非 JSON 结构化错误）不构成账号封禁证据，
+	// 跳过永久 SetError 处罚，交由上层 failover 切换其他代理/账号。
+	if account.Platform == PlatformAnthropic && isHTMLResponse(responseBody) {
+		slog.Warn(
+			"anthropic_403_html_body_skips_account_penalty",
+			"account_id", account.ID,
+			"upstream_message", upstreamMsg,
+		)
+		return false
 	}
 	// 非 Antigravity 平台：保持原有行为
 	msg := buildForbiddenErrorMessage(
@@ -2058,9 +2093,116 @@ func persistOpenAI429PlanType(ctx context.Context, repo AccountRepository, accou
 	slog.Info("openai_429_plan_type_synced", "account_id", account.ID, "previous_plan_type", current, "plan_type", planType)
 }
 
-// handle529 处理529过载错误
-// 根据配置决定是否暂停账号调度及冷却时长
+var overload529BackoffSteps = []time.Duration{
+	30 * time.Second,
+	1 * time.Minute,
+	2 * time.Minute,
+	5 * time.Minute,
+	10 * time.Minute,
+}
+
+const (
+	overload529MinQuietReset = 15 * time.Minute
+	overload529MinCooldown   = 5 * time.Second
+	overload529MaxStreaks    = 8192
+)
+
+func overloadStreakKey(accountID int64, scope string) string {
+	if scope == "" {
+		scope = "global"
+	}
+	return strconv.FormatInt(accountID, 10) + ":" + scope
+}
+
+// nextOverload529Cooldown 计算某 (accountID, scope) 本次 529 的阶梯退避 + ±20% 随机抖动时长：
+//   - 阶梯：30s -> 1m -> 2m -> 5m -> 10m（不超过配置上限 maxCooldown；若配置 >10m，最终一档延伸到 maxCooldown）；
+//   - 抖动：乘以 [0.8, 1.2) 均匀随机数，使同期受灾的几十个账号错峰解冻，避免惊群雪崩；
+//   - 静默重置：超过 max(2*lastCooldown, 15m) 无新 529 或成功响应后自动归零。
+func (s *RateLimitService) nextOverload529Cooldown(accountID int64, scope string, maxCooldown time.Duration, now time.Time) (time.Duration, int) {
+	if maxCooldown < overload529MinCooldown {
+		maxCooldown = overload529MinCooldown
+	}
+	key := overloadStreakKey(accountID, scope)
+
+	s.overloadStreakMu.Lock()
+	if s.overloadStreaks == nil {
+		s.overloadStreaks = make(map[string]overloadStreakEntry)
+	} else if len(s.overloadStreaks) >= overload529MaxStreaks {
+		s.overloadStreaks = make(map[string]overloadStreakEntry)
+	}
+	entry := s.overloadStreaks[key]
+	quietWindow := overload529MinQuietReset
+	if doubled := 2 * entry.lastCooldown; doubled > quietWindow {
+		quietWindow = doubled
+	}
+	if entry.streak > 0 && now.Sub(entry.updatedAt) > quietWindow {
+		entry.streak = 0
+	}
+	entry.streak++
+	streak := entry.streak
+
+	var base time.Duration
+	if streak <= len(overload529BackoffSteps) {
+		base = overload529BackoffSteps[streak-1]
+	} else {
+		base = maxCooldown
+	}
+	if base > maxCooldown {
+		base = maxCooldown
+	}
+	entry.lastCooldown = base
+	entry.updatedAt = now
+	s.overloadStreaks[key] = entry
+	jitterFn := s.overloadJitterFn
+	s.overloadStreakMu.Unlock()
+
+	r := 0.5
+	if jitterFn != nil {
+		r = jitterFn()
+	} else {
+		r = rand.Float64()
+	}
+	if r < 0 {
+		r = 0
+	} else if r > 1 {
+		r = 1
+	}
+	factor := 0.8 + r*0.4
+	cooldown := time.Duration(float64(base) * factor)
+	if cooldown < overload529MinCooldown {
+		cooldown = overload529MinCooldown
+	}
+	return cooldown, streak
+}
+
+// ResetOverloadStreak 在请求 2xx 成功后重置该账号对应模型家族（及全局）的 529 退避连击，
+// 使短时抖动恢复后下次偶发 529 仍从 30s 起步。
+func (s *RateLimitService) ResetOverloadStreak(accountID int64, model string) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	s.overloadStreakMu.Lock()
+	defer s.overloadStreakMu.Unlock()
+	if len(s.overloadStreaks) == 0 {
+		return
+	}
+	delete(s.overloadStreaks, overloadStreakKey(accountID, "global"))
+	if scope := anthropicOverloadScopeForModel(model); scope != "" {
+		delete(s.overloadStreaks, overloadStreakKey(accountID, scope))
+	}
+}
+
+// handle529 处理无模型上下文的 529 过载错误（回退为账号级退避+抖动冷却）。
 func (s *RateLimitService) handle529(ctx context.Context, account *Account) {
+	s.handle529ForModel(ctx, account, "")
+}
+
+// handle529ForModel 处理 529 过载错误：
+//   - Anthropic 携带模型名时按模型家族（opus / sonnet / haiku / fable / mythos）隔离冷却，
+//     避免 Opus 过载连坐同账号的 Sonnet / Haiku；
+//   - 采用 30s -> 1m -> 2m -> 5m -> maxCooldown 指数退避 + ±20% 随机抖动，
+//     消除固定 10 分钟同步解冻引发的惊群二次雪崩。
+func (s *RateLimitService) handle529ForModel(ctx context.Context, account *Account, requestedModel string) {
 	var settings *OverloadCooldownSettings
 	if s.settingService != nil {
 		var err error
@@ -2072,9 +2214,9 @@ func (s *RateLimitService) handle529(ctx context.Context, account *Account) {
 	}
 	// 回退到配置文件
 	if settings == nil {
-		cooldown := s.cfg.RateLimit.OverloadCooldownMinutes
-		if cooldown <= 0 {
-			cooldown = 10
+		cooldown := 10
+		if s.cfg != nil && s.cfg.RateLimit.OverloadCooldownMinutes > 0 {
+			cooldown = s.cfg.RateLimit.OverloadCooldownMinutes
 		}
 		settings = &OverloadCooldownSettings{Enabled: true, CooldownMinutes: cooldown}
 	}
@@ -2088,15 +2230,49 @@ func (s *RateLimitService) handle529(ctx context.Context, account *Account) {
 	if cooldownMinutes <= 0 {
 		cooldownMinutes = 10
 	}
+	maxCooldown := time.Duration(cooldownMinutes) * time.Minute
+	now := time.Now()
 
-	until := time.Now().Add(time.Duration(cooldownMinutes) * time.Minute)
+	// Anthropic 明确知道请求模型时，优先按模型家族隔离冷却，不连坐其他模型家族。
+	if account.Platform == PlatformAnthropic {
+		modelForScope := strings.TrimSpace(account.GetMappedModel(requestedModel))
+		if modelForScope == "" {
+			modelForScope = strings.TrimSpace(requestedModel)
+		}
+		if scope := anthropicOverloadScopeForModel(modelForScope); scope != "" {
+			cooldown, streak := s.nextOverload529Cooldown(account.ID, scope, maxCooldown, now)
+			until := now.Add(cooldown)
+			if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, scope, until, anthropicOverloadReason); err != nil {
+				slog.Warn("overload_model_set_failed", "account_id", account.ID, "scope", scope, "error", err)
+				return
+			}
+			setAccountModelRateLimitSnapshot(account, scope, until, anthropicOverloadReason, now)
+			slog.Info("account_model_overloaded",
+				"account_id", account.ID,
+				"scope", scope,
+				"model", modelForScope,
+				"streak", streak,
+				"cooldown_sec", int(cooldown.Seconds()),
+				"until", until,
+			)
+			return
+		}
+	}
+
+	cooldown, streak := s.nextOverload529Cooldown(account.ID, "global", maxCooldown, now)
+	until := now.Add(cooldown)
 	s.notifyAccountSchedulingBlocked(account, until, "529")
 	if err := s.accountRepo.SetOverloaded(ctx, account.ID, until); err != nil {
 		slog.Warn("overload_set_failed", "account_id", account.ID, "error", err)
 		return
 	}
 
-	slog.Info("account_overloaded", "account_id", account.ID, "until", until)
+	slog.Info("account_overloaded",
+		"account_id", account.ID,
+		"streak", streak,
+		"cooldown_sec", int(cooldown.Seconds()),
+		"until", until,
+	)
 }
 
 // UpdateSessionWindow 从成功响应更新5h窗口状态并采样可用的额度窗口。

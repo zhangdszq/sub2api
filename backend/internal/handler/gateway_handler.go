@@ -386,6 +386,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					message := cls.Message
 					if !cls.ModelNotFound {
 						message = "No available accounts: " + err.Error()
+						setNoRetryHeaderIfApplicable(c, cls.Status, streamStarted, false)
 					}
 					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, message, streamStarted)
 					return
@@ -437,6 +438,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.String("model", reqModel),
 						zap.String("platform", platform),
 					)
+					setNoRetryHeaderIfApplicable(c, http.StatusServiceUnavailable, streamStarted, true)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
 					return
 				}
@@ -722,6 +724,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					message := cls.Message
 					if !cls.ModelNotFound {
 						message = "No available accounts: " + err.Error()
+						setNoRetryHeaderIfApplicable(c, cls.Status, streamStarted, false)
 					}
 					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, message, streamStarted)
 					return
@@ -797,6 +800,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.String("model", reqModel),
 						zap.String("platform", platform),
 					)
+					setNoRetryHeaderIfApplicable(c, http.StatusServiceUnavailable, streamStarted, true)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
 					return
 				}
@@ -1116,15 +1120,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
-					if fs.ApplyDualPoolRiskGate(account, failoverErr) {
+					if fs.ApplyDualPoolRiskGate(account, failoverErr) || fs.RecordForbiddenAttempt(c.Request.Context(), h.gatewayService, account, failoverErr) {
 						reqLog.Warn("gateway.dual_pool_risk_gate_stopped",
 							zap.Int64("account_id", account.ID),
 							zap.Int("upstream_status", failoverErr.StatusCode),
 							zap.String("block_reason", fs.BlockReason),
+							zap.Bool("poison_403_detected", fs.Poison403Detected),
 						)
 						h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
 						delete(sessionSlotAccounts, account.ID)
 						service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, relaySource, reqModel, c.ClientIP(), failoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, fs.BlockReason, true)
+						setNoRetryHeaderIfApplicable(c, failoverErr.StatusCode, streamStarted, fs.Poison403Detected || fs.RiskGateTriggered)
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted)
 						return
 					}
@@ -2043,11 +2049,21 @@ func (h *GatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotT
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
+	setNoRetryHeaderIfApplicable(c, statusCode, streamStarted, false)
 	// Keep normal account failover, but return the final upstream error without
 	// changing its status or fields for authenticated MICRO native requests.
 	if platform == service.PlatformAnthropic && service.IsAnthropicProtocolPreserved(c.Request.Context()) && len(responseBody) > 0 {
 		service.SetOpsUpstreamError(c, statusCode, service.ExtractUpstreamErrorMessage(responseBody), "")
-		h.gatewayService.WritePreservedAnthropicErrorResponse(c, &http.Response{StatusCode: statusCode, Header: failoverErr.ResponseHeaders}, responseBody)
+		respHeaders := failoverErr.ResponseHeaders
+		if !streamStarted && (statusCode == 529 || statusCode == http.StatusServiceUnavailable || statusCode == http.StatusTooManyRequests || c.Writer.Header().Get("X-Should-Retry") == "false") {
+			cloned := http.Header{}
+			if respHeaders != nil {
+				cloned = respHeaders.Clone()
+			}
+			cloned.Set("X-Should-Retry", "false")
+			respHeaders = cloned
+		}
+		h.gatewayService.WritePreservedAnthropicErrorResponse(c, &http.Response{StatusCode: statusCode, Header: respHeaders}, responseBody)
 		return
 	}
 	if platform == service.PlatformAnthropic && h.gatewayService != nil && len(failoverErr.ResponseHeaders) > 0 {

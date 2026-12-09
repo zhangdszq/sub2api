@@ -136,9 +136,10 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			c.Set(claudeOAuthSessionIDKey, sessionID)
 		}
 		promptID := resolveClaudePromptID(body, sessionID, clientPromptHeader)
+		prevReqID := s.getClaudePrevRequestID(ctx, account.ID, sessionID)
 
 		systemRaw, _ := parsed.SystemValue()
-		if err := replaceBody(s.rewriteClaudeOAuthSystemForCountModeWithPromptID(ctx, body, systemRaw, reqModel, minimalSystem, promptID)); err != nil {
+		if err := replaceBody(s.rewriteClaudeOAuthSystemForCountModeWithOptions(ctx, body, systemRaw, reqModel, minimalSystem, promptID, prevReqID)); err != nil {
 			return err
 		}
 		var normalizedBody []byte
@@ -244,6 +245,16 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	// 发送请求
 	resp, err := s.sendAnthropicRequest(upstreamReq, proxyURL, account, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
+		var geoErr *EgressGeoBlockedError
+		if errors.As(err, &geoErr) {
+			s.tempUnscheduleEgressGeoBlocked(ctx, account, geoErr)
+			return &UpstreamFailoverError{
+				StatusCode:   http.StatusServiceUnavailable,
+				Scope:        GatewayFailureScopeAccount,
+				Reason:       egressGeoBlockedReason,
+				ResponseBody: gatewayTransportFailoverBody,
+			}
+		}
 		setOpsUpstreamError(c, 0, sanitizeUpstreamErrorMessage(err.Error()), "")
 		s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Request failed")
 		return fmt.Errorf("upstream request failed: %w", err)
@@ -692,13 +703,16 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		setAnthropicAPIKeyAuthHeader(req.Header, account, token, baseURL)
 	}
 
-	// 白名单透传 headers（恢复真实 wire casing）
-	for key, values := range clientHeaders {
-		lowerKey := strings.ToLower(key)
-		if allowedHeaders[lowerKey] {
-			wireKey := resolveWireCasing(key)
-			for _, v := range values {
-				addHeaderRaw(req.Header, wireKey, v)
+	// 白名单透传 headers（恢复真实 wire casing）。
+	// OAuth mimic 路径与 buildUpstreamRequest 保持一致：跳过客户端头透传，避免泄漏第三方 SDK 头。
+	if tokenType != "oauth" || !mimicClaudeCode {
+		for key, values := range clientHeaders {
+			lowerKey := strings.ToLower(key)
+			if allowedHeaders[lowerKey] {
+				wireKey := resolveWireCasing(key)
+				for _, v := range values {
+					addHeaderRaw(req.Header, wireKey, v)
+				}
 			}
 		}
 	}
@@ -782,24 +796,58 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	return req, body, nil
 }
 
+var countTokensAllowedTopLevelFields = map[string]struct{}{
+	"model":              {},
+	"messages":           {},
+	"system":             {},
+	"tools":              {},
+	"tool_choice":        {},
+	"thinking":           {},
+	"mcp_servers":        {},
+	"context_management": {},
+	"cache_control":      {},
+	"output_config":      {},
+	"output_format":      {},
+	"speed":              {},
+}
+
+func escapeSJSONTopLevelKey(key string) string {
+	var b strings.Builder
+	b.Grow(len(key))
+	for i := 0; i < len(key); i++ {
+		switch key[i] {
+		case '\\', '.', '*', '?', ':':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(key[i])
+	}
+	return b.String()
+}
+
+// sanitizeCountTokensRequestBody 按 Anthropic /v1/messages/count_tokens 严格字段白名单清理顶层键：
+// 剔除 max_tokens / stream / temperature / metadata / diagnostics / fallbacks / thread / service_tier 等
+// 生成期或传输层专属字段（避免上游报 Extra inputs are not permitted），同时保留原样合法字段字节。
 func sanitizeCountTokensRequestBody(body []byte) []byte {
-	out := body
-	for _, path := range []string{
-		"temperature",
-		"top_p",
-		"top_k",
-		"stream",
-		"stop_sequences",
-		"stop",
-		// Anthropic's /v1/messages/count_tokens accepts request-input fields only.
-		// max_tokens is a generation parameter; OAuth mimicry may inject it to
-		// resemble Claude Code messages requests, so it must never reach this endpoint.
-		"max_tokens",
-	} {
-		if gjson.GetBytes(out, path).Exists() {
-			if next, ok := deleteJSONPathBytes(out, path); ok {
-				out = next
+	parsed := gjson.ParseBytes(body)
+	if !parsed.IsObject() {
+		return body
+	}
+	var toDelete []string
+	parsed.ForEach(func(k, _ gjson.Result) bool {
+		if k.Type == gjson.String {
+			if _, ok := countTokensAllowedTopLevelFields[k.Str]; !ok {
+				toDelete = append(toDelete, k.Str)
 			}
+		}
+		return true
+	})
+	if len(toDelete) == 0 {
+		return body
+	}
+	out := body
+	for _, key := range toDelete {
+		if next, ok := deleteJSONPathBytes(out, escapeSJSONTopLevelKey(key)); ok {
+			out = next
 		}
 	}
 	return out

@@ -200,6 +200,19 @@ func isValidHTTPHeaderValue(s string) bool {
 	return true
 }
 
+func isValidBillingFieldValue(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b <= ' ' || b > '~' || b == ';' {
+			return false
+		}
+	}
+	return true
+}
+
 func isValidHyphenatedUUID(s string) bool {
 	if len(s) != 36 {
 		return false
@@ -293,27 +306,36 @@ func deriveClaudeSessionIDForBody(accountID int64, clientDiscriminator string, b
 //
 // 形态对齐真实 Claude Code CLI 2.1.333+：
 //
-//	x-anthropic-billing-header: cc_version=2.1.333.{fp}; cc_entrypoint=cli; cc_prompt_id={uuid}; cc_turn_origin=human; cc_prompt_index={p}; cc_turn_index={t};
+//	x-anthropic-billing-header: cc_version=2.1.333.{fp}; cc_entrypoint=cli; cc_prev_req={req_id}; cc_prompt_id={uuid}; cc_turn_origin=human; cc_prompt_index={p}; cc_turn_index={t};
 //
+// 其中 cc_prev_req 仅在同会话存在真实上一轮上游 request-id 时输出（绝不伪造）；
 // 在 message-threads continue 续写请求中省略 cc_prompt_index 与 cc_turn_index（与真实 CLI 一致）。
 // 此 block 不带 cache_control（与真实 CLI 一致；cache breakpoint 由后续的 system block 承担）。
 func buildBillingAttributionText(body []byte, cliVersion string) (string, error) {
-	return buildBillingAttributionTextWithPromptID(body, cliVersion, "")
+	return buildBillingAttributionTextWithOptions(body, cliVersion, "", "")
 }
 
 func buildBillingAttributionTextWithPromptID(body []byte, cliVersion, promptID string) (string, error) {
+	return buildBillingAttributionTextWithOptions(body, cliVersion, promptID, "")
+}
+
+func buildBillingAttributionTextWithOptions(body []byte, cliVersion, promptID, prevReqID string) (string, error) {
 	if cliVersion == "" {
 		return "", fmt.Errorf("cliVersion required")
 	}
 	fp := computeClaudeCodeFingerprint(body, cliVersion)
-	if !isValidHTTPHeaderValue(promptID) {
+	if !isValidBillingFieldValue(promptID) {
 		promptID = resolveClaudePromptID(body, "", "")
 	}
 	var b strings.Builder
 	_, _ = fmt.Fprintf(&b,
-		"x-anthropic-billing-header: cc_version=%s.%s; cc_entrypoint=cli; cc_prompt_id=%s; cc_turn_origin=human;",
-		cliVersion, fp, promptID,
+		"x-anthropic-billing-header: cc_version=%s.%s; cc_entrypoint=cli;",
+		cliVersion, fp,
 	)
+	if trimmedPrev := strings.TrimSpace(prevReqID); isValidBillingFieldValue(trimmedPrev) {
+		_, _ = fmt.Fprintf(&b, " cc_prev_req=%s;", trimmedPrev)
+	}
+	_, _ = fmt.Fprintf(&b, " cc_prompt_id=%s; cc_turn_origin=human;", promptID)
 	if !isClaudeThreadContinuation(body) {
 		promptIdx, turnIdx := claudeTurnPosition(body)
 		_, _ = fmt.Fprintf(&b, " cc_prompt_index=%d; cc_turn_index=%d;", promptIdx, turnIdx)

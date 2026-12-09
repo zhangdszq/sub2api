@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/anthropicfp"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -285,12 +287,16 @@ func normalizeClaudeOAuthRequestBody(body []byte, modelID string, opts claudeOAu
 
 	// MICRO native requests preserve supplied fields, including missing required
 	// fields and explicit zero/null values. Authentication metadata may still be
-	// added only when the caller supplied no metadata at all; cosmetic diagnostics
-	// is added on /v1/messages when absent to align with CLI 2.1.333+.
+	// added when the caller omitted metadata or sent an empty `{}` object without
+	// any fields; cosmetic diagnostics is added on /v1/messages when absent to align
+	// with CLI 2.1.333+.
 	if opts.preserveClientFields {
-		if opts.injectMetadata && !gjson.GetBytes(out, "metadata").Exists() {
-			if next, changed := ensureClaudeOAuthMetadataUserID(out, opts.metadataUserID); changed {
-				out = next
+		if opts.injectMetadata {
+			meta := gjson.GetBytes(out, "metadata")
+			if !meta.Exists() || (meta.IsObject() && len(meta.Map()) == 0) {
+				if next, changed := ensureClaudeOAuthMetadataUserID(out, opts.metadataUserID); changed {
+					out = next
+				}
 			}
 		}
 		if opts.injectDiagnostics && !gjson.GetBytes(out, "diagnostics").Exists() {
@@ -417,10 +423,14 @@ func (s *GatewayService) buildOAuthMetadataUserIDWithSessionHeader(parsed *Parse
 	}
 	sessionID := deriveClaudeSessionIDForBody(account.ID, sessionContextDiscriminator(parsed.SessionContext), bodyBytes, clientSessionHeader)
 
-	// 根据指纹 UA 版本选择输出格式
+	// 根据指纹 UA 版本选择输出格式；fp 缺失（如 Redis 故障兜底）时回落当前生效 CLI 版本，
+	// 避免退化为旧版 user_..._account_..._session_... 拼接格式。
 	var uaVersion string
 	if fp != nil {
 		uaVersion = ExtractCLIVersion(fp.UserAgent)
+	}
+	if uaVersion == "" {
+		uaVersion = claude.EffectiveCLIVersion()
 	}
 	accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
 	return FormatMetadataUserID(userID, accountUUID, sessionID, uaVersion)
@@ -504,8 +514,9 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 		c.Set(claudeOAuthSessionIDKey, sessionID)
 	}
 	promptID := resolveClaudePromptID(body, sessionID, clientPromptHeader)
+	prevReqID := s.getClaudePrevRequestID(ctx, account.ID, sessionID)
 
-	body = s.rewriteClaudeOAuthSystemForModeWithPromptID(ctx, body, systemRaw, model, minimalSystem, promptID)
+	body = s.rewriteClaudeOAuthSystemForModeWithOptions(ctx, body, systemRaw, model, minimalSystem, promptID, prevReqID)
 	body, _ = normalizeClaudeOAuthRequestBody(body, model, normalizeOpts)
 
 	// Phase D+E+F: messages cache 策略 + 工具名混淆 + tools[-1] 断点
@@ -575,6 +586,9 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBodyWithSessionHeader(
 	var uaVersion string
 	if fp != nil {
 		uaVersion = ExtractCLIVersion(fp.UserAgent)
+	}
+	if uaVersion == "" {
+		uaVersion = claude.EffectiveCLIVersion()
 	}
 	accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
 	return FormatMetadataUserID(userID, accountUUID, sessionID, uaVersion)
@@ -844,10 +858,14 @@ func decodeClaudeOAuthSystemPromptCacheControl(raw json.RawMessage) (any, error)
 }
 
 func expandClaudeOAuthSystemPromptTextTemplate(body []byte, text string, expansionPrompt string) (string, error) {
-	return expandClaudeOAuthSystemPromptTextTemplateWithPromptID(body, text, expansionPrompt, "")
+	return expandClaudeOAuthSystemPromptTextTemplateWithOptions(body, text, expansionPrompt, "", "")
 }
 
 func expandClaudeOAuthSystemPromptTextTemplateWithPromptID(body []byte, text string, expansionPrompt string, promptID string) (string, error) {
+	return expandClaudeOAuthSystemPromptTextTemplateWithOptions(body, text, expansionPrompt, promptID, "")
+}
+
+func expandClaudeOAuthSystemPromptTextTemplateWithOptions(body []byte, text string, expansionPrompt string, promptID string, prevReqID string) (string, error) {
 	if text == "" {
 		return "", nil
 	}
@@ -855,7 +873,7 @@ func expandClaudeOAuthSystemPromptTextTemplateWithPromptID(body []byte, text str
 	// 同一次展开内只取一次版本号，billing attribution / 指纹 / 占位符三处共用，
 	// 避免运行期版本翻转瞬间取到不同值。
 	cliVersion := claude.EffectiveCLIVersion()
-	billingText, err := buildBillingAttributionTextWithPromptID(body, cliVersion, promptID)
+	billingText, err := buildBillingAttributionTextWithOptions(body, cliVersion, promptID, prevReqID)
 	if err != nil {
 		return "", err
 	}
@@ -895,10 +913,14 @@ func defaultClaudeOAuthSystemPromptBlockConfig() []claudeOAuthSystemPromptBlockC
 }
 
 func buildClaudeOAuthSystemPromptBlocksJSON(body []byte, model, expansionPrompt, blocksConfig string) ([][]byte, error) {
-	return buildClaudeOAuthSystemPromptBlocksJSONWithPromptID(body, model, expansionPrompt, blocksConfig, "")
+	return buildClaudeOAuthSystemPromptBlocksJSONWithOptions(body, model, expansionPrompt, blocksConfig, "", "")
 }
 
 func buildClaudeOAuthSystemPromptBlocksJSONWithPromptID(body []byte, model, expansionPrompt, blocksConfig, promptID string) ([][]byte, error) {
+	return buildClaudeOAuthSystemPromptBlocksJSONWithOptions(body, model, expansionPrompt, blocksConfig, promptID, "")
+}
+
+func buildClaudeOAuthSystemPromptBlocksJSONWithOptions(body []byte, model, expansionPrompt, blocksConfig, promptID, prevReqID string) ([][]byte, error) {
 	blocks, err := parseClaudeOAuthSystemPromptBlocksConfig(blocksConfig)
 	if err != nil {
 		return nil, err
@@ -920,10 +942,11 @@ func buildClaudeOAuthSystemPromptBlocksJSONWithPromptID(body []byte, model, expa
 		if blockType != "text" {
 			return nil, fmt.Errorf("system block %d type %q is not supported", i, block.Type)
 		}
-		if isContinuation && strings.TrimSpace(block.Text) == "{claude_code_system_prompt}" {
+		trimmedText := strings.TrimSpace(block.Text)
+		if isContinuation && (trimmedText == "{claude_code_system_prompt}" || trimmedText == "{claude_code_expansion_prompt}") {
 			continue
 		}
-		text, err := expandClaudeOAuthSystemPromptTextTemplateWithPromptID(body, block.Text, expansionPrompt, promptID)
+		text, err := expandClaudeOAuthSystemPromptTextTemplateWithOptions(body, block.Text, expansionPrompt, promptID, prevReqID)
 		if err != nil {
 			return nil, err
 		}
@@ -1060,10 +1083,14 @@ func shouldKeepClientSystemInSystemArray(body []byte, blocks []migratedSystemBlo
 }
 
 func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, model, expansionPrompt, blocksConfig string) []byte {
-	return rewriteSystemForNonClaudeCodeWithPromptBlocksAndPromptID(body, system, model, expansionPrompt, blocksConfig, "")
+	return rewriteSystemForNonClaudeCodeWithPromptBlocksAndOptions(body, system, model, expansionPrompt, blocksConfig, "", "")
 }
 
 func rewriteSystemForNonClaudeCodeWithPromptBlocksAndPromptID(body []byte, system any, model, expansionPrompt, blocksConfig, promptID string) []byte {
+	return rewriteSystemForNonClaudeCodeWithPromptBlocksAndOptions(body, system, model, expansionPrompt, blocksConfig, promptID, "")
+}
+
+func rewriteSystemForNonClaudeCodeWithPromptBlocksAndOptions(body []byte, system any, model, expansionPrompt, blocksConfig, promptID, prevReqID string) []byte {
 	system = normalizeSystemParam(system)
 	expansionPrompt = defaultClaudeOAuthExpansionPrompt(expansionPrompt)
 
@@ -1073,11 +1100,11 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocksAndPromptID(body []byte, syste
 	// 2. 构造 system 数组，对齐真实 Claude Code CLI 的 3-block 形态：
 	//    [0] billing attribution block（cc_version={cliVer}.{fp}; cc_entrypoint=cli; ...）
 	//    [1] "You are Claude Code..." 身份前缀 block（默认不带 cache_control；thread continue 续写轮省略）
-	//    [2] 工具无关的通用提示词扩充 block（带 cache_control 作为稳定缓存断点）
-	systemBlocks, blockErr := buildClaudeOAuthSystemPromptBlocksJSONWithPromptID(body, model, expansionPrompt, blocksConfig, promptID)
+	//    [2] 工具无关的通用提示词扩充 block（带 cache_control 作为稳定缓存断点；thread continue 续写轮省略）
+	systemBlocks, blockErr := buildClaudeOAuthSystemPromptBlocksJSONWithOptions(body, model, expansionPrompt, blocksConfig, promptID, prevReqID)
 	if blockErr != nil {
 		logger.LegacyPrintf("service.gateway", "Warning: failed to build configured Claude OAuth system blocks: %v", blockErr)
-		systemBlocks, blockErr = buildClaudeOAuthSystemPromptBlocksJSONWithPromptID(body, model, expansionPrompt, "", promptID)
+		systemBlocks, blockErr = buildClaudeOAuthSystemPromptBlocksJSONWithOptions(body, model, expansionPrompt, "", promptID, prevReqID)
 	}
 	if blockErr != nil {
 		logger.LegacyPrintf("service.gateway", "Warning: failed to build default Claude OAuth system blocks: %v", blockErr)
@@ -1174,18 +1201,22 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocksAndPromptID(body []byte, syste
 }
 
 func rewriteMinimalClaudeOAuthSystem(body []byte, system any, model string) []byte {
-	return rewriteMinimalClaudeOAuthSystemWithPromptID(body, system, model, "")
+	return rewriteMinimalClaudeOAuthSystemWithOptions(body, system, model, "", "")
 }
 
 func rewriteMinimalClaudeOAuthSystemWithPromptID(body []byte, system any, model, promptID string) []byte {
-	return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, promptID, true)
+	return rewriteMinimalClaudeOAuthSystemWithOptions(body, system, model, promptID, "")
+}
+
+func rewriteMinimalClaudeOAuthSystemWithOptions(body []byte, system any, model, promptID, prevReqID string) []byte {
+	return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, promptID, prevReqID, true)
 }
 
 func rewriteMinimalClaudeOAuthSystemForCountTokens(body []byte, system any, model string) []byte {
 	// The count endpoint includes the proxy's billing-attribution text even though
 	// generation usage excludes it. Omit our own billing block at construction time;
 	// never scan or remove caller-provided system blocks with similar text.
-	return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, "", false)
+	return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, "", "", false)
 }
 
 // rewriteMinimalClaudeOAuthSystemInternal 按真实 Claude CLI 2.1.333+ 规范构造 MICRO system 数组：
@@ -1195,7 +1226,7 @@ func rewriteMinimalClaudeOAuthSystemForCountTokens(body []byte, system any, mode
 //     若前 3 块内已含 CLI/Agent SDK 身份前缀则不重复注入 identity；
 //   - 空白防御：纯空白字符串 system（如 " "）不包装成空 text block，避免上游 400；
 //   - message-threads 续写（thread.type == "continue"）：不注入 identity 块，且 billing 块省略 turn indices。
-func rewriteMinimalClaudeOAuthSystemInternal(body []byte, system any, model, promptID string, includeBilling bool) []byte {
+func rewriteMinimalClaudeOAuthSystemInternal(body []byte, system any, model, promptID, prevReqID string, includeBilling bool) []byte {
 	_ = model
 	original := gjson.GetBytes(body, "system")
 	bodyHasSystem := original.Exists()
@@ -1252,7 +1283,7 @@ func rewriteMinimalClaudeOAuthSystemInternal(body []byte, system any, model, pro
 
 	var billingBlock []byte
 	if needBilling {
-		billingText, err := buildBillingAttributionTextWithPromptID(body, claude.EffectiveCLIVersion(), promptID)
+		billingText, err := buildBillingAttributionTextWithOptions(body, claude.EffectiveCLIVersion(), promptID, prevReqID)
 		if err != nil {
 			return body
 		}
@@ -1704,28 +1735,95 @@ func (s *GatewayService) claudeOAuthMinimalSystemEnabled(ctx context.Context) bo
 	return s.settingService.ClaudeOAuthMinimalSystemForUser(ctx, userID)
 }
 
+const (
+	claudePrevRequestTTL          = 30 * time.Minute
+	claudePrevRequestOpTimeout    = 500 * time.Millisecond
+	claudePrevRequestMaxSessionID = 128
+)
+
+func (s *GatewayService) getClaudePrevRequestID(ctx context.Context, accountID int64, sessionID string) string {
+	if s == nil || s.cache == nil || accountID <= 0 {
+		return ""
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || len(sessionID) > claudePrevRequestMaxSessionID {
+		return ""
+	}
+	prevCache, ok := s.cache.(GatewayClaudePrevRequestCache)
+	if !ok {
+		return ""
+	}
+	opCtx, cancel := context.WithTimeout(ctx, claudePrevRequestOpTimeout)
+	defer cancel()
+	reqID, err := prevCache.GetClaudePrevRequestID(opCtx, accountID, sessionID)
+	if err != nil {
+		return ""
+	}
+	reqID = strings.TrimSpace(reqID)
+	if !isValidBillingFieldValue(reqID) {
+		return ""
+	}
+	return reqID
+}
+
+// recordClaudePrevRequestID 记录同一账号+会话最近一次 /v1/messages 上游响应的 request-id，
+// 供下一轮在 billing block 中串链 cc_prev_req；若上游未返回 request-id（如 CDN 错误页），
+// 主动删除旧记录，避免拿已过时的 request-id 伪造 cc_prev_req。
+func (s *GatewayService) recordClaudePrevRequestID(ctx context.Context, accountID int64, sessionID string, respHeaders http.Header) {
+	if s == nil || s.cache == nil || accountID <= 0 {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || len(sessionID) > claudePrevRequestMaxSessionID {
+		return
+	}
+	prevCache, ok := s.cache.(GatewayClaudePrevRequestCache)
+	if !ok {
+		return
+	}
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claudePrevRequestOpTimeout)
+	defer cancel()
+	var reqID string
+	if respHeaders != nil {
+		reqID = strings.TrimSpace(respHeaders.Get("request-id"))
+	}
+	if reqID == "" || !isValidBillingFieldValue(reqID) {
+		_ = prevCache.DeleteClaudePrevRequestID(opCtx, accountID, sessionID)
+		return
+	}
+	_ = prevCache.SetClaudePrevRequestID(opCtx, accountID, sessionID, reqID, claudePrevRequestTTL)
+}
+
 func (s *GatewayService) rewriteClaudeOAuthSystemForMode(ctx context.Context, body []byte, system any, model string, minimal bool) []byte {
-	return s.rewriteClaudeOAuthSystemForModeWithPromptID(ctx, body, system, model, minimal, "")
+	return s.rewriteClaudeOAuthSystemForModeWithOptions(ctx, body, system, model, minimal, "", "")
 }
 
 func (s *GatewayService) rewriteClaudeOAuthSystemForModeWithPromptID(ctx context.Context, body []byte, system any, model string, minimal bool, promptID string) []byte {
+	return s.rewriteClaudeOAuthSystemForModeWithOptions(ctx, body, system, model, minimal, promptID, "")
+}
+
+func (s *GatewayService) rewriteClaudeOAuthSystemForModeWithOptions(ctx context.Context, body []byte, system any, model string, minimal bool, promptID, prevReqID string) []byte {
 	enabled, prompt, blocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
 	if !enabled {
 		return body
 	}
 	if minimal {
-		return rewriteMinimalClaudeOAuthSystemWithPromptID(body, system, model, promptID)
+		return rewriteMinimalClaudeOAuthSystemWithOptions(body, system, model, promptID, prevReqID)
 	}
-	return rewriteSystemForNonClaudeCodeWithPromptBlocksAndPromptID(body, normalizeSystemParam(system), model, prompt, blocks, promptID)
+	return rewriteSystemForNonClaudeCodeWithPromptBlocksAndOptions(body, normalizeSystemParam(system), model, prompt, blocks, promptID, prevReqID)
 }
 
 func (s *GatewayService) rewriteClaudeOAuthSystemForCountMode(ctx context.Context, body []byte, system any, model string, minimal bool) []byte {
-	return s.rewriteClaudeOAuthSystemForCountModeWithPromptID(ctx, body, system, model, minimal, "")
+	return s.rewriteClaudeOAuthSystemForCountModeWithOptions(ctx, body, system, model, minimal, "", "")
 }
 
 func (s *GatewayService) rewriteClaudeOAuthSystemForCountModeWithPromptID(ctx context.Context, body []byte, system any, model string, minimal bool, promptID string) []byte {
+	return s.rewriteClaudeOAuthSystemForCountModeWithOptions(ctx, body, system, model, minimal, promptID, "")
+}
+
+func (s *GatewayService) rewriteClaudeOAuthSystemForCountModeWithOptions(ctx context.Context, body []byte, system any, model string, minimal bool, promptID, prevReqID string) []byte {
 	if !minimal {
-		return s.rewriteClaudeOAuthSystemForModeWithPromptID(ctx, body, system, model, false, promptID)
+		return s.rewriteClaudeOAuthSystemForModeWithOptions(ctx, body, system, model, false, promptID, prevReqID)
 	}
 	enabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx)
 	if !enabled {

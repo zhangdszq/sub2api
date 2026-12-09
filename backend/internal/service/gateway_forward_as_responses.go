@@ -117,6 +117,9 @@ func (s *GatewayService) ForwardAsResponses(
 	isClaudeCode := false
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
+	if c != nil {
+		c.Set(claudeOAuthSessionIDKey, "")
+	}
 	if shouldMimicClaudeCode {
 		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel)
 	}
@@ -175,6 +178,11 @@ func (s *GatewayService) ForwardAsResponses(
 		break
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if shouldMimicClaudeCode && account.IsOAuth() && c != nil {
+		if sessionID := strings.TrimSpace(c.GetString(claudeOAuthSessionIDKey)); sessionID != "" {
+			s.recordClaudePrevRequestID(ctx, account.ID, sessionID, resp.Header)
+		}
+	}
 
 	// Bill the final Anthropic effort after conversion and account normalization.
 	// For example, OpenAI xhigh is forwarded as output_config.effort=max.
@@ -219,8 +227,11 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil && account.IsAnthropicOAuthOrSetupToken() {
-		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil {
+		s.rateLimitService.ResetOverloadStreak(account.ID, mappedModel)
+		if account.IsAnthropicOAuthOrSetupToken() {
+			s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
+		}
 	}
 
 	// 13. Handle normal response (convert Anthropic → Responses)

@@ -37,7 +37,7 @@ func TestStructuredOutputsBetaOAuthMimic(t *testing.T) {
 			got, set := s.computeFinalAnthropicBeta("oauth", true, "claude-sonnet-5", header, body, tc.drop)
 			require.True(t, set)
 			require.Equal(t, tc.want, containsBetaToken(got, beta))
-			require.False(t, containsBetaToken(got, "custom-beta"))
+			require.Equal(t, strings.Contains(tc.header, "custom-beta"), containsBetaToken(got, "custom-beta"))
 			require.True(t, containsBetaToken(got, "oauth-2025-04-20"))
 			if tc.want {
 				require.Equal(t, 1, strings.Count(got, beta))
@@ -68,7 +68,7 @@ func TestBuildUpstreamRequestStructuredOutputsBeta(t *testing.T) {
 			require.JSONEq(t, gjson.GetBytes(body, "output_format").Raw, gjson.GetBytes(out, "output_format").Raw)
 			header := getHeaderRaw(req.Header, "anthropic-beta")
 			require.Equal(t, !filtered, containsBetaToken(header, beta))
-			require.False(t, containsBetaToken(header, "custom-beta"))
+			require.True(t, containsBetaToken(header, "custom-beta"))
 		})
 	}
 }

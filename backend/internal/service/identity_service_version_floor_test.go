@@ -69,8 +69,8 @@ func TestGetOrCreateFingerprintFloorsStaleCachedUserAgent(t *testing.T) {
 	require.Equal(t, "claude-cli/"+claude.CLICurrentVersion+" (external, cli)", fp.UserAgent)
 	require.Equal(t, 1, cache.setCalls, "下限抬升必须持久化写回缓存")
 	require.Equal(t, "claude-cli/"+claude.CLICurrentVersion+" (external, cli)", cache.lastSet.UserAgent)
-	// X-Stainless-* 维持既有 merge 语义：客户端未携带时保留缓存中的真实值，不被下限逻辑覆盖。
-	require.Equal(t, "0.91.1", fp.StainlessPackageVersion)
+	// X-Stainless-Package-Version 低于 CLI 2.1.333+ 基线时需同步抬升，避免 UA 与 SDK 版本自相矛盾。
+	require.Equal(t, defaultStainlessPackageVersionFloor, fp.StainlessPackageVersion)
 }
 
 // 缓存版本高于下限：不得被降级，也不得触发多余写入。
@@ -79,7 +79,9 @@ func TestGetOrCreateFingerprintDoesNotTouchCacheAboveFloor(t *testing.T) {
 	cache := &stubIdentityCache{fingerprint: &Fingerprint{
 		UserAgent:               ua,
 		ClientID:                "cid-1",
-		StainlessPackageVersion: "0.91.1",
+		StainlessPackageVersion: "0.130.0",
+		StainlessRuntime:        "node",
+		StainlessRuntimeVersion: "v27.0.0",
 		UpdatedAt:               time.Now().Unix(),
 	}}
 	svc := NewIdentityService(cache)
@@ -91,6 +93,8 @@ func TestGetOrCreateFingerprintDoesNotTouchCacheAboveFloor(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, ua, fp.UserAgent, "高于下限的缓存版本不得被降级")
+	require.Equal(t, "0.130.0", fp.StainlessPackageVersion, "高于下限的 SDK 版本不得被降级")
+	require.Equal(t, "v27.0.0", fp.StainlessRuntimeVersion, "高于下限的 Node 版本不得被降级")
 	require.Zero(t, cache.setCalls)
 }
 

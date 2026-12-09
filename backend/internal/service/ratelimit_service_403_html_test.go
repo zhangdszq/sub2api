@@ -222,22 +222,33 @@ func TestHandleUpstreamError_OpenAIStructured403StillPenalizes(t *testing.T) {
 	})
 }
 
-// 作用域守卫：放行只针对 OpenAI 平台。其他平台的 403 处理不受影响。
+// 作用域守卫：HTML 403 豁免适用于 OpenAI / 国产多协议 / Anthropic，Gemini 等其他平台保持原有 SetError 行为。
 func TestHandleUpstreamError_HTML403OnOtherPlatformsUnchanged(t *testing.T) {
-	for _, platform := range []string{PlatformAnthropic, PlatformGemini} {
-		t.Run(platform, func(t *testing.T) {
-			repo := &rateLimitAccountRepoStub{}
-			svc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
-			account := &Account{ID: 506, Platform: platform, Type: AccountTypeAPIKey}
+	t.Run("anthropic_exempts_html_403", func(t *testing.T) {
+		repo := &rateLimitAccountRepoStub{}
+		svc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		account := &Account{ID: 506, Platform: PlatformAnthropic, Type: AccountTypeAPIKey}
 
-			shouldDisable := svc.HandleUpstreamError(
-				context.Background(), account, http.StatusForbidden, http.Header{}, []byte(openAI403HTMLBody),
-			)
+		shouldDisable := svc.HandleUpstreamError(
+			context.Background(), account, http.StatusForbidden, http.Header{}, []byte(openAI403HTMLBody),
+		)
 
-			require.True(t, shouldDisable)
-			require.Equal(t, 1, repo.setErrorCalls, "其他平台保持原有 SetError 行为")
-		})
-	}
+		require.False(t, shouldDisable)
+		require.Equal(t, 0, repo.setErrorCalls, "Anthropic HTML 403 应跳过永久 SetError")
+	})
+
+	t.Run(PlatformGemini, func(t *testing.T) {
+		repo := &rateLimitAccountRepoStub{}
+		svc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		account := &Account{ID: 506, Platform: PlatformGemini, Type: AccountTypeAPIKey}
+
+		shouldDisable := svc.HandleUpstreamError(
+			context.Background(), account, http.StatusForbidden, http.Header{}, []byte(openAI403HTMLBody),
+		)
+
+		require.True(t, shouldDisable)
+		require.Equal(t, 1, repo.setErrorCalls, "其他平台保持原有 SetError 行为")
+	})
 }
 
 func TestIsHTMLResponse(t *testing.T) {

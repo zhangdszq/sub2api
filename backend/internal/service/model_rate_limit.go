@@ -18,7 +18,9 @@ const (
 	openAICodexSparkRateLimitReason    = "openai_codex_spark_rate_limit"
 	// anthropicFableRateLimitKey 是 Anthropic 7d_oi（Fable 专属 7d 窗口）限流的
 	// 家族级 scope：命中后所有 Fable 变体（含 [1m] 等后缀）都不再调度到该账号。
-	anthropicFableRateLimitKey = "claude-fable-5"
+	anthropicFableRateLimitKey   = "claude-fable-5"
+	anthropicOverloadScopePrefix = "anthropic:overload:"
+	anthropicOverloadReason      = "anthropic_529_overload"
 )
 
 // isRateLimitActiveForKey 检查指定 key 的限流是否生效
@@ -91,6 +93,9 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 		if isAnthropicFableModel(modelKey) && modelKey != anthropicFableRateLimitKey {
 			keys = append(keys, anthropicFableRateLimitKey)
 		}
+		if overloadScope := anthropicOverloadScopeForModel(modelKey); overloadScope != "" && overloadScope != modelKey {
+			keys = append(keys, overloadScope)
+		}
 	case PlatformCline:
 		if walletKey := clineWalletRateLimitKey(modelKey); walletKey != "" {
 			keys = append(keys, walletKey)
@@ -102,6 +107,29 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 // isAnthropicFableModel 判断是否为 Fable 模型家族（claude-fable-5、claude-fable-5[1m] 等变体）
 func isAnthropicFableModel(model string) bool {
 	return strings.Contains(strings.ToLower(model), "fable")
+}
+
+// anthropicOverloadScopeForModel 将 Anthropic 模型名映射到家族级 529 过载冷却 scope。
+// Opus 报 529 只冷却该账号的 Opus 家族，同账号的 Sonnet / Haiku / Fable 保持正常调度。
+func anthropicOverloadScopeForModel(model string) string {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if lower == "" {
+		return ""
+	}
+	switch {
+	case strings.Contains(lower, "opus"):
+		return anthropicOverloadScopePrefix + "opus"
+	case strings.Contains(lower, "sonnet"):
+		return anthropicOverloadScopePrefix + "sonnet"
+	case strings.Contains(lower, "haiku"):
+		return anthropicOverloadScopePrefix + "haiku"
+	case strings.Contains(lower, "fable"):
+		return anthropicOverloadScopePrefix + "fable"
+	case strings.Contains(lower, "mythos"):
+		return anthropicOverloadScopePrefix + "mythos"
+	default:
+		return anthropicOverloadScopePrefix + lower
+	}
 }
 
 func openAIImageGenerationRateLimitApplies(ctx context.Context, requestedModel, modelKey string) bool {

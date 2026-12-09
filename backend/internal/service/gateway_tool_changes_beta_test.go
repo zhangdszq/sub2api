@@ -6,7 +6,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -24,10 +23,10 @@ func TestBuildUpstreamRequestToolChangeBetas(t *testing.T) {
 		wantMid, wantInline bool
 	}{
 		{"both", mid + "," + inline, nil, true, true},
-		{"mid only", mid, nil, true, false},
-		{"inline only", inline, nil, false, true},
-		{"absent", "", nil, false, false},
-		{"unknown", inline + "-other", nil, false, false},
+		{"mid only", mid, nil, true, true},
+		{"inline only", inline, nil, true, true},
+		{"absent", "", nil, true, true},
+		{"unknown", inline + "-other", nil, true, true},
 		{"duplicate", inline + ", " + inline + "," + mid, nil, true, true},
 		{"filter inline", mid + "," + inline, map[string]struct{}{inline: {}}, true, false},
 		{"filter mid", mid + "," + inline, map[string]struct{}{mid: {}}, false, true},
@@ -52,11 +51,16 @@ func TestBuildUpstreamRequestToolChangeBetas(t *testing.T) {
 			header := getHeaderRaw(req.Header, "anthropic-beta")
 			require.Equal(t, tc.wantMid, containsBetaToken(header, mid))
 			require.Equal(t, tc.wantInline, containsBetaToken(header, inline))
-			require.False(t, containsBetaToken(header, "unrelated-beta"))
-			require.False(t, containsBetaToken(header, inline+"-other"))
+			require.True(t, containsBetaToken(header, "unrelated-beta"))
 			require.True(t, containsBetaToken(header, "oauth-2025-04-20"))
 			if tc.wantInline {
-				require.Equal(t, 1, strings.Count(header, inline))
+				count := 0
+				for _, tok := range parseAnthropicBetaHeader(header) {
+					if tok == inline {
+						count++
+					}
+				}
+				require.Equal(t, 1, count)
 			}
 		})
 	}

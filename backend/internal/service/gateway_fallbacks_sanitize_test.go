@@ -147,39 +147,47 @@ func TestSanitizeAnthropicBodyForBetaTokens_EmptyBodyUnchanged(t *testing.T) {
 // 挡住未来某人忘调 sanitize / 将 sanitize 挪到 CCH 之后 等 regression。
 // ============================================================================
 
-// OAuth mimic：FullClaudeCodeMimicryBetas 不含 fallback beta → body.fallbacks
-// 必须被 strip，且 outgoing anthropic-beta 不得注入 server-side-fallback beta
-// （剥字段，不注入 beta）。
-func TestBuildUpstreamRequest_OAuthMimicHaiku_StripsFallbacksEndToEnd(t *testing.T) {
+// OAuth mimic：CLI 2.1.333+ FullClaudeCodeMimicryBetas 默认包含 server-side-fallback-2026-07-01，
+// body.fallbacks 对称保留；当策略过滤掉该 beta 时再剥离 body.fallbacks，防止上游报 Extra inputs。
+func TestBuildUpstreamRequest_OAuthMimicHaiku_FallbacksSymmetryEndToEnd(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
-
 	account := &Account{ID: 601, Platform: PlatformAnthropic, Type: AccountTypeOAuth,
 		Credentials: map[string]any{"access_token": "oauth-tok"},
 		Status:      StatusActive,
 		Schedulable: true,
 	}
-	// 客户端默认透传 "fallbacks":"default"（Claude Code / SDK / OpenCode 等）
 	body := []byte(`{"model":"claude-haiku-4-5","fallbacks":"default","messages":[]}`)
 	svc := &GatewayService{cfg: &config.Config{}}
-	req, _, err := svc.buildUpstreamRequest(
-		context.Background(), c, account, body,
-		"oauth-tok", "oauth", "claude-haiku-4-5", false, true, // mimicClaudeCode=true
-	)
-	require.NoError(t, err)
 
-	outBody := readUpstreamBodyForTest(t, req)
-	outBeta := getHeaderRaw(req.Header, "anthropic-beta")
+	t.Run("default_mimic_preserves_fallbacks", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		req, _, err := svc.buildUpstreamRequest(
+			context.Background(), c, account, body,
+			"oauth-tok", "oauth", "claude-haiku-4-5", false, true,
+		)
+		require.NoError(t, err)
+		outBody := readUpstreamBodyForTest(t, req)
+		outBeta := getHeaderRaw(req.Header, "anthropic-beta")
+		require.True(t, anthropicBetaTokensContains(outBeta, claude.BetaServerSideFallback))
+		require.True(t, gjson.GetBytes(outBody, "fallbacks").Exists())
+		require.True(t, anthropicBetaTokensContains(outBeta, claude.BetaContextManagement))
+	})
 
-	require.False(t, gjson.GetBytes(outBody, "fallbacks").Exists(),
-		"OAuth mimic 端到端：mimic beta 集合不含 fallback beta → outgoing body 必须没有 fallbacks，"+
-			"否则上游报 fallbacks: Extra inputs are not permitted")
-	require.False(t, anthropicBetaTokensContains(outBeta, claude.BetaServerSideFallback),
-		"修复策略是剥字段而非注入 beta：outgoing anthropic-beta 不得含 server-side-fallback beta")
-	require.True(t, anthropicBetaTokensContains(outBeta, claude.BetaContextManagement),
-		"mimic beta 集合本身不受影响")
+	t.Run("policy_filtered_strips_fallbacks", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		c.Set(betaPolicyFilterSetKey, map[string]struct{}{claude.BetaServerSideFallback: {}})
+		req, _, err := svc.buildUpstreamRequest(
+			context.Background(), c, account, body,
+			"oauth-tok", "oauth", "claude-haiku-4-5", false, true,
+		)
+		require.NoError(t, err)
+		outBody := readUpstreamBodyForTest(t, req)
+		outBeta := getHeaderRaw(req.Header, "anthropic-beta")
+		require.False(t, anthropicBetaTokensContains(outBeta, claude.BetaServerSideFallback))
+		require.False(t, gjson.GetBytes(outBody, "fallbacks").Exists())
+	})
 }
 
 // API-key passthrough + 客户端 header 未带 fallback beta → strip

@@ -103,9 +103,11 @@ func TestFormatMetadataUserID_EmptyAccountUUID(t *testing.T) {
 	result := FormatMetadataUserID("deadbeef"+"00112233445566778899aabbccddeeff0011223344556677", "", "sess-uuid", "2.1.22")
 	require.Contains(t, result, "_account__session_")
 
-	// New format with empty account UUID → empty string in JSON
+	// New format with empty account UUID → account_uuid key omitted in JSON (aligned with CLI / claude-proxy)
 	result = FormatMetadataUserID("deadbeef"+"00112233445566778899aabbccddeeff0011223344556677", "", "sess-uuid", "2.1.78")
-	require.Contains(t, result, `"account_uuid":""`)
+	require.NotContains(t, result, `"account_uuid"`)
+	require.Contains(t, result, `"device_id":"deadbeef00112233445566778899aabbccddeeff0011223344556677"`)
+	require.Contains(t, result, `"session_id":"sess-uuid"`)
 }
 
 // ============ IsNewMetadataFormatVersion Tests ============

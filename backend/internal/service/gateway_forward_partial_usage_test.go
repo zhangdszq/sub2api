@@ -256,8 +256,11 @@ func TestGatewayService_Forward_PreOutputSSEOverloadedErrorUsesSemantic529(t *te
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, 529, failoverErr.StatusCode)
 	require.JSONEq(t, errorJSON, string(failoverErr.ResponseBody))
-	require.Equal(t, 1, repo.overloadCalls, "synthetic 529 must apply global overload cooldown")
-	require.Empty(t, repo.modelRateLimitCalls, "global 529 cooldown must take precedence over custom model rules")
+	require.Equal(t, 0, repo.tempCalls, "529 overload handling must take precedence over custom temp_unschedulable rules")
+	require.Equal(t, 0, repo.overloadCalls, "Anthropic 529 with model must cool down by model family instead of freezing whole account")
+	require.Equal(t, []gatewayForwardModelRateLimitCall{
+		{accountID: account.ID, scope: "anthropic:overload:sonnet"},
+	}, repo.modelRateLimitCalls, "synthetic 529 must apply Anthropic model-family overload cooldown")
 	require.Empty(t, rec.Body.String(), "pre-output overload must remain eligible for account failover")
 }
 

@@ -221,6 +221,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				message := cls.Message
 				if !cls.ModelNotFound {
 					message = "No available accounts: " + err.Error()
+					setNoRetryHeaderIfApplicable(c, cls.Status, streamStarted, false)
 				}
 				h.chatCompletionsErrorResponse(c, cls.Status, cls.ErrType, message)
 				return
@@ -256,6 +257,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
 				markOpsRoutingCapacityLimited(c)
+				setNoRetryHeaderIfApplicable(c, http.StatusServiceUnavailable, streamStarted, true)
 				h.chatCompletionsErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
 				return
 			}
@@ -388,8 +390,9 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 					h.handleCCFailoverExhausted(c, failoverErr, true)
 					return
 				}
-				if fs.ApplyDualPoolRiskGate(account, failoverErr) {
+				if fs.ApplyDualPoolRiskGate(account, failoverErr) || fs.RecordForbiddenAttempt(c.Request.Context(), h.gatewayService, account, failoverErr) {
 					service.EmitAnyTokenBlockedTrace(apiKey, account, reqModel, c.ClientIP(), failoverErr.StatusCode, fs.SwitchCount, fs.BlockReason)
+					setNoRetryHeaderIfApplicable(c, failoverErr.StatusCode, streamStarted, fs.Poison403Detected || fs.RiskGateTriggered)
 					h.handleCCFailoverExhausted(c, failoverErr, streamStarted)
 					return
 				}
@@ -449,6 +452,7 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
 	}
 	if lastErr != nil {
 		copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
+		setNoRetryHeaderIfApplicable(c, lastErr.StatusCode, streamStarted, false)
 	}
 	if lastErr != nil && lastErr.IsCredentialFailure() {
 		status, message := credentialFailoverClientResponse(lastErr)
