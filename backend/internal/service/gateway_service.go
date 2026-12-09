@@ -928,6 +928,7 @@ type GatewayService struct {
 	primaryPoolCandidatesSF    singleflight.Group
 	primaryPoolCandidatesTTL   time.Duration
 	egressCanary               *anthropicEgressCanary
+	selectionFreshness         localSelectionFreshness
 }
 
 func (s *GatewayService) anthropicEgressCanary() *anthropicEgressCanary {

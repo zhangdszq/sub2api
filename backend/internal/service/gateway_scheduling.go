@@ -43,6 +43,9 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
+	if choice != nil && choice.Account != nil {
+		s.recordLocalSelection(choice.Account.ID)
+	}
 	return choice.Account, nil
 }
 
@@ -358,7 +361,12 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		var routingCandidates []*Account
 		var filteredExcluded, filteredMissing, filteredUnsched, filteredPlatform, filteredModelScope, filteredModelMapping, filteredChannelRestricted, filteredWindowCost int
 		var modelScopeSkippedIDs []int64 // 记录因模型限流被跳过的账号 ID
+		seenRoutingIDs := make(map[int64]struct{}, len(routingAccountIDs))
 		for _, routingAccountID := range routingAccountIDs {
+			if _, dup := seenRoutingIDs[routingAccountID]; dup {
+				continue
+			}
+			seenRoutingIDs[routingAccountID] = struct{}{}
 			if isExcluded(routingAccountID) {
 				filteredExcluded++
 				continue
@@ -565,66 +573,61 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			}
 
 			if len(routingAvailable) > 0 {
-				// 排序：有效优先级 > 负载率 > 最后使用时间
-				sort.SliceStable(routingAvailable, func(i, j int) bool {
-					a, b := routingAvailable[i], routingAvailable[j]
-					pa, pb := a.account.GetEffectivePriorityForModel(requestedModel), b.account.GetEffectivePriorityForModel(requestedModel)
-					if pa != pb {
-						return pa < pb
+				// 4. 分层过滤并尝试获取槽位：有效优先级 → 负载率 → 容量加权/LRU+本地新鲜度
+				remaining := append([]accountWithLoad(nil), routingAvailable...)
+				for len(remaining) > 0 {
+					tierCandidates := filterByMinPriorityForModel(remaining, requestedModel)
+					tierCandidates = filterByMinLoadRate(tierCandidates)
+					selected := s.selectByCapacityOrLRU(tierCandidates, false)
+					if selected == nil {
+						break
 					}
-					if a.loadInfo.LoadRate != b.loadInfo.LoadRate {
-						return a.loadInfo.LoadRate < b.loadInfo.LoadRate
-					}
-					switch {
-					case a.account.LastUsedAt == nil && b.account.LastUsedAt != nil:
-						return true
-					case a.account.LastUsedAt != nil && b.account.LastUsedAt == nil:
-						return false
-					case a.account.LastUsedAt == nil && b.account.LastUsedAt == nil:
-						return false
-					default:
-						return a.account.LastUsedAt.Before(*b.account.LastUsedAt)
-					}
-				})
-				shuffleWithinSortGroupsForModel(routingAvailable, requestedModel)
 
-				// 4. 尝试获取槽位（严格按模型有效并发上限）
-				for _, item := range routingAvailable {
-					effConc := item.account.GetEffectiveConcurrencyForModel(requestedModel)
-					result, err := s.tryAcquireAccountSlot(ctx, item.account.ID, effConc)
+					effConc := selected.account.GetEffectiveConcurrencyForModel(requestedModel)
+					result, err := s.tryAcquireAccountSlot(ctx, selected.account.ID, effConc)
 					if err == nil && result.Acquired {
 						// 会话数量限制检查
-						if !s.checkAndRegisterSession(ctx, item.account, sessionHash) {
-							capacityFallback.unavailable(item.account, requestedModel)
+						if !s.checkAndRegisterSession(ctx, selected.account, sessionHash) {
+							capacityFallback.unavailable(selected.account, requestedModel)
 							result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
-							continue
+						} else {
+							if sessionHash != "" && s.cache != nil {
+								_ = s.bindGatewayStickySessionForAccountDuringSelection(ctx, groupID, sessionHash, selected.account)
+							}
+							if s.debugModelRoutingEnabled() {
+								logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), selected.account.ID)
+							}
+							return s.newSelectionResult(ctx, selected.account, true, result.ReleaseFunc, nil)
 						}
-						if sessionHash != "" && s.cache != nil {
-							_ = s.bindGatewayStickySessionForAccountDuringSelection(ctx, groupID, sessionHash, item.account)
-						}
-						if s.debugModelRoutingEnabled() {
-							logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), item.account.ID)
-						}
-						return s.newSelectionResult(ctx, item.account, true, result.ReleaseFunc, nil)
 					} else if err == nil {
-						capacityFallback.unavailable(item.account, requestedModel)
+						capacityFallback.unavailable(selected.account, requestedModel)
 					}
+
+					remaining = removeAccountWithLoad(remaining, selected.account.ID)
 				}
 
-				// 5. 所有路由账号槽位满，尝试返回等待计划（严格使用模型有效并发上限）
-				for _, item := range routingAvailable {
-					if !s.checkAndRegisterSession(ctx, item.account, sessionHash) {
-						continue // 会话限制已满，尝试下一个
+				// 5. 所有路由账号槽位满，按相同的分层策略（有效优先级 → 负载率 → 容量加权/LRU+本地新鲜度）
+				// 选择等待计划目标，避免等待队列全部扎堆打满单个直连小号的 MaxWaiting 限额。
+				waitRemaining := append([]accountWithLoad(nil), routingAvailable...)
+				for len(waitRemaining) > 0 {
+					tierCandidates := filterByMinPriorityForModel(waitRemaining, requestedModel)
+					tierCandidates = filterByMinLoadRate(tierCandidates)
+					selected := s.selectByCapacityOrLRU(tierCandidates, false)
+					if selected == nil {
+						break
 					}
-					if s.debugModelRoutingEnabled() {
-						logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed wait: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), item.account.ID)
+					if s.checkAndRegisterSession(ctx, selected.account, sessionHash) {
+						if s.debugModelRoutingEnabled() {
+							logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed wait: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), selected.account.ID)
+						}
+						return s.newSelectionResult(ctx, selected.account, false, nil, &AccountWaitPlan{
+							AccountID:      selected.account.ID,
+							MaxConcurrency: selected.account.GetEffectiveConcurrencyForModel(requestedModel),
+							Timeout:        cfg.StickySessionWaitTimeout,
+							MaxWaiting:     cfg.StickySessionMaxWaiting,
+						})
 					}
-					return s.newSelectionResult(ctx, item.account, false, nil, &AccountWaitPlan{
-						AccountID:      item.account.ID,
-						MaxConcurrency: item.account.GetEffectiveConcurrencyForModel(requestedModel),
-						Timeout:        cfg.StickySessionWaitTimeout,
-						MaxWaiting:     cfg.StickySessionMaxWaiting,
-					})
+					waitRemaining = removeAccountWithLoad(waitRemaining, selected.account.ID)
 				}
 				// 所有路由账号会话限制都已满，继续到 Layer 2 回退
 			}
@@ -875,18 +878,19 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			}
 		}
 
-		// 分层过滤选择：有效优先级（含模型专线）→（可选）最早重置 → 负载率 → LRU
+		// 分层过滤选择：有效优先级（含模型专线）→（可选）最早重置 → 负载率 → 容量加权/LRU+本地新鲜度
 		for len(available) > 0 {
 			// 1. 取有效优先级最小的集合
 			candidates := filterByMinPriorityForModel(available, requestedModel)
 			// 2. （可选）use-it-or-lose-it：优先选用会话窗口最早重置的账号
-			if cfg.PreferSoonestReset {
+			// 注意：含异权中继或 APIKey 中继的混合分层跳过此过滤，避免无 SessionWindowEnd 的中继被饿死。
+			if cfg.PreferSoonestReset && shouldApplySoonestReset(candidates) {
 				candidates = filterBySoonestReset(candidates)
 			}
 			// 3. 取负载率最低的集合
 			candidates = filterByMinLoadRate(candidates)
-			// 4. LRU 选择最久未用的账号
-			selected := selectByLRU(candidates, preferOAuth)
+			// 4. 异权按基础容量加权，等权按 LRU+本地新鲜度 选择
+			selected := s.selectByCapacityOrLRU(candidates, preferOAuth)
 			if selected == nil {
 				break
 			}
@@ -910,58 +914,81 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			}
 
 			// 移除已尝试的账号，重新进行分层过滤
-			selectedID := selected.account.ID
-			newAvailable := make([]accountWithLoad, 0, len(available)-1)
-			for _, acc := range available {
-				if acc.account.ID != selectedID {
-					newAvailable = append(newAvailable, acc)
-				}
-			}
-			available = newAvailable
+			available = removeAccountWithLoad(available, selected.account.ID)
 		}
 	}
 
 	// ============ Layer 3: 兜底排队 ============
-	s.sortCandidatesForFallback(candidates, preferOAuth, cfg.FallbackSelectionMode, requestedModel)
+	waitRemaining := make([]accountWithLoad, 0, len(candidates))
 	for _, acc := range candidates {
-		// 会话数量限制检查（等待计划也需要占用会话配额）
-		if !s.checkAndRegisterSession(ctx, acc, sessionHash) {
-			continue // 会话限制已满，尝试下一个账号
+		if acc == nil {
+			continue
 		}
-		return s.newSelectionResult(ctx, acc, false, nil, &AccountWaitPlan{
-			AccountID:      acc.ID,
-			MaxConcurrency: acc.GetEffectiveConcurrencyForModel(requestedModel),
-			Timeout:        cfg.FallbackWaitTimeout,
-			MaxWaiting:     cfg.FallbackMaxWaiting,
+		waitRemaining = append(waitRemaining, accountWithLoad{
+			account:  acc,
+			loadInfo: &AccountLoadInfo{AccountID: acc.ID},
 		})
+	}
+	for len(waitRemaining) > 0 {
+		tier := filterByMinPriorityForModel(waitRemaining, requestedModel)
+		selected := s.selectForFallbackWait(tier, preferOAuth, cfg.FallbackSelectionMode)
+		if selected == nil {
+			break
+		}
+		acc := selected.account
+		// 会话数量限制检查（等待计划也需要占用会话配额）
+		if s.checkAndRegisterSession(ctx, acc, sessionHash) {
+			return s.newSelectionResult(ctx, acc, false, nil, &AccountWaitPlan{
+				AccountID:      acc.ID,
+				MaxConcurrency: acc.GetEffectiveConcurrencyForModel(requestedModel),
+				Timeout:        cfg.FallbackWaitTimeout,
+				MaxWaiting:     cfg.FallbackMaxWaiting,
+			})
+		}
+		waitRemaining = removeAccountWithLoad(waitRemaining, acc.ID)
 	}
 	return nil, ErrNoAvailableAccounts
 }
 
 func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates []*Account, groupID *int64, sessionHash string, preferOAuth bool, requestedModel string, capacityFallback *dualPoolCapacityFallback) (*AccountSelectionResult, bool, error) {
-	ordered := append([]*Account(nil), candidates...)
-	sortAccountsByPriorityAndLastUsedForModel(ordered, preferOAuth, requestedModel)
+	remaining := make([]accountWithLoad, 0, len(candidates))
+	for _, acc := range candidates {
+		if acc == nil {
+			continue
+		}
+		remaining = append(remaining, accountWithLoad{
+			account:  acc,
+			loadInfo: &AccountLoadInfo{AccountID: acc.ID},
+		})
+	}
 
-	for _, acc := range ordered {
+	for len(remaining) > 0 {
+		tierCandidates := filterByMinPriorityForModel(remaining, requestedModel)
+		selected := s.selectByCapacityOrLRU(tierCandidates, preferOAuth)
+		if selected == nil {
+			break
+		}
+		acc := selected.account
 		result, err := s.tryAcquireAccountSlot(ctx, acc.ID, acc.GetEffectiveConcurrencyForModel(requestedModel))
 		if err == nil && result.Acquired {
 			// 会话数量限制检查
 			if !s.checkAndRegisterSession(ctx, acc, sessionHash) {
 				capacityFallback.unavailable(acc, requestedModel)
 				result.ReleaseFunc() // 释放槽位，继续尝试下一个账号
-				continue
+			} else {
+				if sessionHash != "" && s.cache != nil {
+					_ = s.bindGatewayStickySessionForAccountDuringSelection(ctx, groupID, sessionHash, acc)
+				}
+				selection, err := s.newSelectionResult(ctx, acc, true, result.ReleaseFunc, nil)
+				if err != nil {
+					return nil, false, err
+				}
+				return selection, true, nil
 			}
-			if sessionHash != "" && s.cache != nil {
-				_ = s.bindGatewayStickySessionForAccountDuringSelection(ctx, groupID, sessionHash, acc)
-			}
-			selection, err := s.newSelectionResult(ctx, acc, true, result.ReleaseFunc, nil)
-			if err != nil {
-				return nil, false, err
-			}
-			return selection, true, nil
 		} else if err == nil {
 			capacityFallback.unavailable(acc, requestedModel)
 		}
+		remaining = removeAccountWithLoad(remaining, acc.ID)
 	}
 
 	return nil, false, nil
@@ -1925,6 +1952,7 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, account *Accoun
 		}
 		return nil, err
 	}
+	s.recordLocalSelection(hydrated.ID)
 	return attachSelectionProfitGate(ctx, &AccountSelectionResult{
 		Account:     hydrated,
 		Acquired:    acquired,
@@ -2014,61 +2042,7 @@ func filterBySoonestReset(accounts []accountWithLoad) []accountWithLoad {
 // selectByLRU 从集合中选择最久未用的账号
 // 如果有多个账号具有相同的最小 LastUsedAt，则随机选择一个
 func selectByLRU(accounts []accountWithLoad, preferOAuth bool) *accountWithLoad {
-	if len(accounts) == 0 {
-		return nil
-	}
-	if len(accounts) == 1 {
-		return &accounts[0]
-	}
-
-	// 1. 找到最小的 LastUsedAt（nil 被视为最小）
-	var minTime *time.Time
-	hasNil := false
-	for _, acc := range accounts {
-		if acc.account.LastUsedAt == nil {
-			hasNil = true
-			break
-		}
-		if minTime == nil || acc.account.LastUsedAt.Before(*minTime) {
-			minTime = acc.account.LastUsedAt
-		}
-	}
-
-	// 2. 收集所有具有最小 LastUsedAt 的账号索引
-	var candidateIdxs []int
-	for i, acc := range accounts {
-		if hasNil {
-			if acc.account.LastUsedAt == nil {
-				candidateIdxs = append(candidateIdxs, i)
-			}
-		} else {
-			if acc.account.LastUsedAt != nil && acc.account.LastUsedAt.Equal(*minTime) {
-				candidateIdxs = append(candidateIdxs, i)
-			}
-		}
-	}
-
-	// 3. 如果只有一个候选，直接返回
-	if len(candidateIdxs) == 1 {
-		return &accounts[candidateIdxs[0]]
-	}
-
-	// 4. 如果有多个候选且 preferOAuth，优先选择 OAuth 类型
-	if preferOAuth {
-		var oauthIdxs []int
-		for _, idx := range candidateIdxs {
-			if accounts[idx].account.Type == AccountTypeOAuth {
-				oauthIdxs = append(oauthIdxs, idx)
-			}
-		}
-		if len(oauthIdxs) > 0 {
-			candidateIdxs = oauthIdxs
-		}
-	}
-
-	// 5. 随机选择一个
-	selectedIdx := candidateIdxs[mathrand.Intn(len(candidateIdxs))]
-	return &accounts[selectedIdx]
+	return selectByLRUWithTimes(accounts, preferOAuth, "", nil)
 }
 
 func sortAccountsByPriorityAndLastUsed(accounts []*Account, preferOAuth bool) {
@@ -2350,7 +2324,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 			}
 		}
 
-		var selected *Account
+		routedCandidates := make([]*Account, 0, len(routingSet))
 		for i := range accounts {
 			acc := &accounts[i]
 			if _, ok := routingSet[acc.ID]; !ok {
@@ -2388,31 +2362,10 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 			if !s.isAccountSchedulableForRPM(ctx, acc, false) {
 				continue
 			}
-			if selected == nil {
-				selected = acc
-				continue
-			}
-			accPriority := acc.GetEffectivePriorityForModel(requestedModel)
-			selectedPriority := selected.GetEffectivePriorityForModel(requestedModel)
-			if accPriority < selectedPriority {
-				selected = acc
-			} else if accPriority == selectedPriority {
-				switch {
-				case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
-					selected = acc
-				case acc.LastUsedAt != nil && selected.LastUsedAt == nil:
-					// keep selected (never used is preferred)
-				case acc.LastUsedAt == nil && selected.LastUsedAt == nil:
-					if preferOAuth && acc.Type != selected.Type && acc.Type == AccountTypeOAuth {
-						selected = acc
-					}
-				default:
-					if acc.LastUsedAt.Before(*selected.LastUsedAt) {
-						selected = acc
-					}
-				}
-			}
+			routedCandidates = append(routedCandidates, acc)
 		}
+
+		selected := s.selectLegacyCandidate(routedCandidates, preferOAuth, "", requestedModel)
 
 		if selected != nil {
 			if sessionHash != "" && s.cache != nil {
@@ -2465,11 +2418,11 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
 
-	// 3. 按优先级+最久未用选择（考虑模型支持）
+	// 3. 按优先级+容量加权/本地新鲜度 LRU 选择（考虑模型支持）
 	// needsUpstreamCheck 仅在主选择循环中使用；粘性会话命中时跳过此检查，
 	// 因为粘性会话优先保持连接一致性，且 upstream 计费基准极少使用。
 	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
-	var selected *Account
+	eligibleCandidates := make([]*Account, 0, len(accounts))
 	for i := range accounts {
 		acc := &accounts[i]
 		if _, excluded := excludedIDs[acc.ID]; excluded {
@@ -2507,31 +2460,9 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 		if !s.isAccountSchedulableForRPM(ctx, acc, false) {
 			continue
 		}
-		if selected == nil {
-			selected = acc
-			continue
-		}
-		accPriority := acc.GetEffectivePriorityForModel(requestedModel)
-		selectedPriority := selected.GetEffectivePriorityForModel(requestedModel)
-		if accPriority < selectedPriority {
-			selected = acc
-		} else if accPriority == selectedPriority {
-			switch {
-			case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
-				selected = acc
-			case acc.LastUsedAt != nil && selected.LastUsedAt == nil:
-				// keep selected (never used is preferred)
-			case acc.LastUsedAt == nil && selected.LastUsedAt == nil:
-				if preferOAuth && acc.Type != selected.Type && acc.Type == AccountTypeOAuth {
-					selected = acc
-				}
-			default:
-				if acc.LastUsedAt.Before(*selected.LastUsedAt) {
-					selected = acc
-				}
-			}
-		}
+		eligibleCandidates = append(eligibleCandidates, acc)
 	}
+	selected := s.selectLegacyCandidate(eligibleCandidates, preferOAuth, "", requestedModel)
 
 	if selected == nil {
 		stats := s.logDetailedSelectionFailure(ctx, groupID, sessionHash, requestedModel, platform, accounts, excludedIDs, false)
@@ -2616,7 +2547,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 			}
 		}
 
-		var selected *Account
+		routedCandidates := make([]*Account, 0, len(routingSet))
 		for i := range accounts {
 			acc := &accounts[i]
 			if _, ok := routingSet[acc.ID]; !ok {
@@ -2658,31 +2589,10 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 			if !s.isAccountSchedulableForRPM(ctx, acc, false) {
 				continue
 			}
-			if selected == nil {
-				selected = acc
-				continue
-			}
-			accPriority := acc.GetEffectivePriorityForModel(requestedModel)
-			selectedPriority := selected.GetEffectivePriorityForModel(requestedModel)
-			if accPriority < selectedPriority {
-				selected = acc
-			} else if accPriority == selectedPriority {
-				switch {
-				case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
-					selected = acc
-				case acc.LastUsedAt != nil && selected.LastUsedAt == nil:
-					// keep selected (never used is preferred)
-				case acc.LastUsedAt == nil && selected.LastUsedAt == nil:
-					if preferOAuth && acc.Platform == PlatformGemini && selected.Platform == PlatformGemini && acc.Type != selected.Type && acc.Type == AccountTypeOAuth {
-						selected = acc
-					}
-				default:
-					if acc.LastUsedAt.Before(*selected.LastUsedAt) {
-						selected = acc
-					}
-				}
-			}
+			routedCandidates = append(routedCandidates, acc)
 		}
+
+		selected := s.selectLegacyCandidate(routedCandidates, preferOAuth, PlatformGemini, requestedModel)
 
 		if selected != nil {
 			if sessionHash != "" && s.cache != nil {
@@ -2733,10 +2643,10 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
 
-	// 3. 按优先级+最久未用选择（考虑模型支持和混合调度）
+	// 3. 按优先级+容量加权/本地新鲜度 LRU 选择（考虑模型支持和混合调度）
 	// needsUpstreamCheck 仅在主选择循环中使用；粘性会话命中时跳过此检查。
 	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
-	var selected *Account
+	eligibleCandidates := make([]*Account, 0, len(accounts))
 	for i := range accounts {
 		acc := &accounts[i]
 		if _, excluded := excludedIDs[acc.ID]; excluded {
@@ -2778,31 +2688,9 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 		if !s.isAccountSchedulableForRPM(ctx, acc, false) {
 			continue
 		}
-		if selected == nil {
-			selected = acc
-			continue
-		}
-		accPriority := acc.GetEffectivePriorityForModel(requestedModel)
-		selectedPriority := selected.GetEffectivePriorityForModel(requestedModel)
-		if accPriority < selectedPriority {
-			selected = acc
-		} else if accPriority == selectedPriority {
-			switch {
-			case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
-				selected = acc
-			case acc.LastUsedAt != nil && selected.LastUsedAt == nil:
-				// keep selected (never used is preferred)
-			case acc.LastUsedAt == nil && selected.LastUsedAt == nil:
-				if preferOAuth && acc.Platform == PlatformGemini && selected.Platform == PlatformGemini && acc.Type != selected.Type && acc.Type == AccountTypeOAuth {
-					selected = acc
-				}
-			default:
-				if acc.LastUsedAt.Before(*selected.LastUsedAt) {
-					selected = acc
-				}
-			}
-		}
+		eligibleCandidates = append(eligibleCandidates, acc)
 	}
+	selected := s.selectLegacyCandidate(eligibleCandidates, preferOAuth, PlatformGemini, requestedModel)
 
 	if selected == nil {
 		stats := s.logDetailedSelectionFailure(ctx, groupID, sessionHash, requestedModel, nativePlatform, accounts, excludedIDs, true)
