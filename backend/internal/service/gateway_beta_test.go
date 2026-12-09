@@ -317,19 +317,19 @@ func TestComputeFinalAnthropicBeta_OAuthMimicPreservesAdvisorAndCompact(t *testi
 	svc := &GatewayService{}
 	body := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`)
 
-	// Preserves explicitly requested advisor + compact betas while still dropping unknown ones.
+	// Merges FullClaudeCodeMimicryBetas with client betas (e.g. Auto Mode / compact / custom betas).
 	headers := http.Header{}
-	headers.Set("anthropic-beta", "advisor-tool-2026-03-01,compact-2026-01-12,unknown-client-beta")
+	headers.Set("anthropic-beta", "advisor-tool-2026-03-01,compact-2026-01-12,dangerous-tool-use-2026-09-03")
 	beta, shouldSet := svc.computeFinalAnthropicBeta("oauth", true, "claude-sonnet-5-5", headers, body, nil)
 	require.True(t, shouldSet)
 	require.True(t, containsBetaToken(beta, claude.BetaAdvisorTool))
 	require.True(t, containsBetaToken(beta, claude.BetaCompact))
-	require.False(t, containsBetaToken(beta, "unknown-client-beta"))
+	require.True(t, containsBetaToken(beta, "dangerous-tool-use-2026-09-03"))
 
-	// Not added when client does not send them.
+	// Baseline includes advisor-tool (CLI 2.1.333 default) while compact stays client-opt-in.
 	betaNoClient, shouldSet := svc.computeFinalAnthropicBeta("oauth", true, "claude-sonnet-5-5", http.Header{}, body, nil)
 	require.True(t, shouldSet)
-	require.False(t, containsBetaToken(betaNoClient, claude.BetaAdvisorTool))
+	require.True(t, containsBetaToken(betaNoClient, claude.BetaAdvisorTool))
 	require.False(t, containsBetaToken(betaNoClient, claude.BetaCompact))
 
 	// Policy drop still takes precedence.

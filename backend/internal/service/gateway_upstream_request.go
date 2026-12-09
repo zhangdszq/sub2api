@@ -160,6 +160,11 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		if err != nil {
 			return nil, nil, err
 		}
+		// 即便在 MICRO 协议保真路径下，未授权 fast-mode-* beta 时也必须剥离非 "standard" 的 speed，
+		// 避免上游无视 beta 直接按高价 fast 扣费或返回 400 Fast mode is not enabled。
+		if sanitized, changed := stripDisallowedAnthropicSpeed(body, finalBetaHeader); changed {
+			body = sanitized
+		}
 	} else {
 		if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
 			finalBetaHeader, finalBetaShouldSet = beta, true
@@ -238,13 +243,35 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		setHeaderRaw(req.Header, "anthropic-beta", finalBetaHeader)
 	}
 
-	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
-	if sessionHeader := getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"); sessionHeader != "" {
-		if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
-			if parsed := ParseMetadataUserID(uid); parsed != nil {
-				setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
-			}
+	// 同步 X-Claude-Code-Session-Id 与 x-claude-code-prompt-id 头：
+	// - OAuth mimic 路径下跳过了客户端头透传，必须始终主动写入与 body 一致的 session_id 和 prompt_id；
+	// - 非 mimic 透传路径下，若客户端已发 session 头且 body metadata.user_id 已重写则同步覆盖。
+	var resolvedSessionID string
+	if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
+		if parsed := ParseMetadataUserID(uid); parsed != nil {
+			resolvedSessionID = parsed.SessionID
 		}
+	}
+	if tokenType == "oauth" && mimicClaudeCode {
+		if resolvedSessionID == "" && c != nil {
+			resolvedSessionID = strings.TrimSpace(c.GetString(claudeOAuthSessionIDKey))
+		}
+		if resolvedSessionID == "" {
+			var fpClientID string
+			if fingerprint != nil {
+				fpClientID = fingerprint.ClientID
+			}
+			resolvedSessionID = deriveClaudeSessionIDForBody(account.ID, fpClientID, body, getHeaderRaw(clientHeaders, "X-Claude-Code-Session-Id"))
+		}
+		if resolvedSessionID != "" {
+			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", resolvedSessionID)
+		}
+		promptID := resolveClaudePromptID(body, resolvedSessionID, getHeaderRaw(clientHeaders, "x-claude-code-prompt-id"))
+		if promptID != "" {
+			setHeaderRaw(req.Header, "x-claude-code-prompt-id", promptID)
+		}
+	} else if sessionHeader := getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"); sessionHeader != "" && resolvedSessionID != "" {
+		setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", resolvedSessionID)
 	}
 
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）。
@@ -320,7 +347,7 @@ func filterVertexBetaTokens(header string, drop map[string]struct{}) string {
 	out := make([]string, 0, len(tokens))
 	seen := make(map[string]bool, len(tokens))
 	for _, t := range tokens {
-		if _, dropped := drop[t]; dropped {
+		if betaTokenInDropSet(t, drop) {
 			continue
 		}
 		if !vertexSupportedBetaTokens[t] {
@@ -358,7 +385,7 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 	// 剥离其余 token，使该路径与 Anthropic 直连 / Bedrock 路径行为一致。
 	clientBeta := ""
 	if c != nil && c.Request != nil {
-		clientBeta = getHeaderRaw(c.Request.Header, "anthropic-beta")
+		clientBeta = anthropicClientBetaHeader(c.Request.Header)
 	}
 	policy := s.evaluateBetaPolicy(ctx, clientBeta, account, modelID)
 	if policy.blockErr != nil {
@@ -546,9 +573,98 @@ func applyClaudeOAuthHeaderDefaults(req *http.Request) {
 	}
 }
 
+// datedBetaStem 提取以 "-YYYY-MM-DD" 结尾的 beta token 的前缀 stem
+// （如 "message-threads-2026-08-12" -> "message-threads"）。
+func datedBetaStem(beta string) (string, bool) {
+	if len(beta) <= 11 {
+		return "", false
+	}
+	split := len(beta) - 11
+	date := beta[split:]
+	if date[0] != '-' || date[5] != '-' || date[8] != '-' {
+		return "", false
+	}
+	for _, idx := range [...]int{1, 2, 3, 4, 6, 7, 9, 10} {
+		if date[idx] < '0' || date[idx] > '9' {
+			return "", false
+		}
+	}
+	stem := beta[:split]
+	if stem == "" {
+		return "", false
+	}
+	return stem, true
+}
+
+// betaTokenMatchesPattern 支持精确匹配与末尾通配符前缀匹配（如 "fast-mode-*"、"fallback-credit-*"）。
+func betaTokenMatchesPattern(token, pattern string) bool {
+	if token == "" || pattern == "" {
+		return false
+	}
+	if strings.HasSuffix(pattern, "*") {
+		prefix := pattern[:len(pattern)-1]
+		return prefix != "" && strings.HasPrefix(token, prefix)
+	}
+	return token == pattern
+}
+
+// betaTokenInDropSet 检查 token 是否命中精确或前缀通配符 drop 集合。
+func betaTokenInDropSet(token string, drop map[string]struct{}) bool {
+	if token == "" || len(drop) == 0 {
+		return false
+	}
+	if _, ok := drop[token]; ok {
+		return true
+	}
+	for pattern := range drop {
+		if strings.HasSuffix(pattern, "*") && betaTokenMatchesPattern(token, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsBetaPattern 检查逗号分隔的 beta header 中是否存在命中 pattern（精确或前缀通配符）的 token。
+func containsBetaPattern(header, pattern string) bool {
+	if header == "" || pattern == "" {
+		return false
+	}
+	for _, p := range strings.Split(header, ",") {
+		if betaTokenMatchesPattern(strings.TrimSpace(p), pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeAnthropicBeta 合并网关基线 required 与客户端传入的 incoming beta 列表：
+//   - 若基线项以 "-YYYY-MM-DD" 结尾（且不是强制 oauth-2025-04-20），且客户端传了同 stem 的不同日期，
+//     则基线在该位置原位让位给客户端的同 stem 日期，避免互斥日期并存触发上游 400；
+//   - 客户端自己同时发送的多个同 stem 日期（如 server-side-fallback-2026-06-01 与 -07-01）会全部保留，不折叠；
+//   - 其余客户端 beta 按原始顺序追加去重。
 func mergeAnthropicBeta(required []string, incoming string) string {
-	seen := make(map[string]struct{}, len(required)+8)
-	out := make([]string, 0, len(required)+8)
+	clientTokens := make([]string, 0, 8)
+	clientExact := make(map[string]struct{}, 8)
+	clientByStem := make(map[string]string, 8)
+	for _, p := range strings.Split(incoming, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, ok := clientExact[p]; ok {
+			continue
+		}
+		clientExact[p] = struct{}{}
+		clientTokens = append(clientTokens, p)
+		if stem, ok := datedBetaStem(p); ok {
+			if _, exists := clientByStem[stem]; !exists {
+				clientByStem[stem] = p
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(required)+len(clientTokens))
+	out := make([]string, 0, len(required)+len(clientTokens))
 
 	add := func(v string) {
 		v = strings.TrimSpace(v)
@@ -563,31 +679,36 @@ func mergeAnthropicBeta(required []string, incoming string) string {
 	}
 
 	for _, r := range required {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		if r != claude.BetaOAuth {
+			if stem, ok := datedBetaStem(r); ok {
+				if _, exact := clientExact[r]; !exact {
+					if replacement, hasClientStem := clientByStem[stem]; hasClientStem {
+						add(replacement)
+						continue
+					}
+				}
+			}
+		}
 		add(r)
 	}
-	for _, p := range strings.Split(incoming, ",") {
+	for _, p := range clientTokens {
 		add(p)
 	}
 	return strings.Join(out, ",")
 }
 
 func mergeAnthropicBetaDropping(required []string, incoming string, drop map[string]struct{}) string {
-	merged := mergeAnthropicBeta(required, incoming)
+	// 先剔除被策略禁用的客户端 beta，防止一个本应被拦截的客户端 beta 先把基线同 stem 让位挤掉后再被删空。
+	filteredIncoming := stripBetaTokensWithSet(incoming, drop)
+	merged := mergeAnthropicBeta(required, filteredIncoming)
 	if merged == "" || len(drop) == 0 {
 		return merged
 	}
-	out := make([]string, 0, 8)
-	for _, p := range strings.Split(merged, ",") {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		if _, ok := drop[p]; ok {
-			continue
-		}
-		out = append(out, p)
-	}
-	return strings.Join(out, ",")
+	return stripBetaTokensWithSet(merged, drop)
 }
 
 // computeFinalAnthropicBeta 计算发往上游的最终 anthropic-beta header 值。
@@ -619,27 +740,15 @@ func (s *GatewayService) computeFinalAnthropicBeta(
 	defer func() { beta = filterSonnet55ToolsetBeta(beta, body, modelID) }()
 	clientBeta := ""
 	if clientHeaders != nil {
-		clientBeta = getHeaderRaw(clientHeaders, "anthropic-beta")
+		clientBeta = anthropicClientBetaHeader(clientHeaders)
 	}
 
 	if tokenType == "oauth" {
 		if mimicClaudeCode {
-			// Preserve explicitly requested compatibility tokens so the forwarded
-			// body and headers agree. Unknown betas remain excluded; policy drops
-			// still take precedence. Missing companion tokens are not inferred.
-			var incomingBetas []string
-			for _, token := range []string{
-				claude.BetaStructuredOutputs,
-				claude.BetaMidConversationToolChanges,
-				claude.BetaInlineTools,
-				claude.BetaAdvisorTool,
-				claude.BetaCompact,
-			} {
-				if containsBetaToken(clientBeta, token) {
-					incomingBetas = append(incomingBetas, token)
-				}
-			}
-			return mergeAnthropicBetaDropping(claude.FullClaudeCodeMimicryBetas(), strings.Join(incomingBetas, ","), effectiveDropSet), true
+			// 与 MICRO 和真实 CLI 对齐：以 FullClaudeCodeMimicryBetas() 为基线，合并全部客户端 beta
+			// （同 -YYYY-MM-DD stem 时基线原位让位，oauth-2025-04-20 永不让位），再应用策略过滤集
+			// （如默认拦截 fallback-credit-* / fast-mode-*）。
+			return mergeAnthropicBetaDropping(claude.FullClaudeCodeMimicryBetas(), clientBeta, effectiveDropSet), true
 		}
 		// 真 Claude Code 客户端透传路径
 		return stripBetaTokensWithSet(s.getBetaHeader(modelID, clientBeta), effectiveDropSet), true
@@ -680,7 +789,7 @@ func (s *GatewayService) computeFinalCountTokensAnthropicBeta(
 	defer func() { beta = filterSonnet55ToolsetBeta(beta, body, modelID) }()
 	clientBeta := ""
 	if clientHeaders != nil {
-		clientBeta = getHeaderRaw(clientHeaders, "anthropic-beta")
+		clientBeta = anthropicClientBetaHeader(clientHeaders)
 	}
 
 	if tokenType == "oauth" {
@@ -735,7 +844,7 @@ func stripBetaTokensWithSet(header string, drop map[string]struct{}) string {
 		if p == "" {
 			continue
 		}
-		if _, ok := drop[p]; ok {
+		if betaTokenInDropSet(p, drop) {
 			continue
 		}
 		out = append(out, p)
@@ -778,7 +887,7 @@ func (s *GatewayService) evaluateBetaPolicy(ctx context.Context, betaHeader stri
 		effectiveAction, effectiveErrMsg := resolveRuleAction(rule, model)
 		switch effectiveAction {
 		case BetaPolicyActionBlock:
-			if result.blockErr == nil && betaHeader != "" && containsBetaToken(betaHeader, rule.BetaToken) {
+			if result.blockErr == nil && betaHeader != "" && containsBetaPattern(betaHeader, rule.BetaToken) {
 				msg := effectiveErrMsg
 				if msg == "" {
 					msg = "beta feature " + rule.BetaToken + " is not allowed"
@@ -816,6 +925,12 @@ func mergeDropSets(policySet map[string]struct{}, extra ...string) map[string]st
 
 // betaPolicyFilterSetKey is the gin.Context key for caching the policy filter set within a request.
 const betaPolicyFilterSetKey = "betaPolicyFilterSet"
+
+// claudeOAuthSessionIDKey carries the resolved OAuth mimic session_id from Forward /
+// ForwardCountTokens into buildUpstreamRequest / buildCountTokensRequest so that
+// X-Claude-Code-Session-Id and cc_prompt_id stay consistent even when metadata.user_id
+// is absent or thread.type == "continue" has no previous_message_id.
+const claudeOAuthSessionIDKey = "claudeOAuthSessionID"
 
 // getBetaPolicyFilterSet returns the beta policy filter set, using the gin context cache if available.
 // In the /v1/messages path, Forward() evaluates the policy first and caches the result;
@@ -906,7 +1021,7 @@ func filterBetaTokens(tokens []string, filterSet map[string]struct{}) []string {
 	}
 	kept := make([]string, 0, len(tokens))
 	for _, token := range tokens {
-		if _, filtered := filterSet[token]; !filtered {
+		if !betaTokenInDropSet(token, filterSet) {
 			kept = append(kept, token)
 		}
 	}
@@ -961,7 +1076,14 @@ func (s *GatewayService) checkBetaPolicyBlockForTokens(ctx context.Context, toke
 		if !betaPolicyScopeMatches(rule.Scope, isOAuth, isBedrock) {
 			continue
 		}
-		if _, present := tokenSet[rule.BetaToken]; present {
+		matched := false
+		for token := range tokenSet {
+			if betaTokenMatchesPattern(token, rule.BetaToken) {
+				matched = true
+				break
+			}
+		}
+		if matched {
 			msg := effectiveErrMsg
 			if msg == "" {
 				msg = "beta feature " + rule.BetaToken + " is not allowed"
@@ -1013,6 +1135,9 @@ func applyClaudeCodeMimicHeaders(req *http.Request, isStream bool, mimicUserAgen
 	if isStream {
 		setHeaderRaw(req.Header, "x-stainless-helper-method", "stream")
 	}
+	// Real Claude CLI 2.1.333+ 必发请求类别头
+	setHeaderRaw(req.Header, "x-claude-code-request-class", "main")
+	setHeaderRaw(req.Header, "x-claude-1p-request-class", "main")
 	// Real Claude CLI 每个请求都会生成一个新的 UUID 放在 x-client-request-id。
 	// 上游会以此作为会话/请求指纹的一部分，缺失或重复都可能触发第三方判定。
 	if getHeaderRaw(req.Header, "x-client-request-id") == "" {

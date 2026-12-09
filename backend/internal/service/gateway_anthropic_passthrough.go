@@ -325,10 +325,10 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	if c != nil && c.Request != nil {
 		clientHeaders = c.Request.Header
 	}
-	clientBeta := getHeaderRaw(clientHeaders, "anthropic-beta")
-	setBeta := clientBeta != ""
+	clientBeta := anthropicClientBetaHeader(clientHeaders)
+	setBeta := len(anthropicProtocolHeaderValues(clientHeaders, "anthropic-beta")) > 0
 	if preserveAnthropicClientSemantics(ctx) {
-		policy := s.evaluateBetaPolicy(ctx, anthropicClientBetaHeader(clientHeaders), account, gjson.GetBytes(body, "model").String())
+		policy := s.evaluateBetaPolicy(ctx, clientBeta, account, gjson.GetBytes(body, "model").String())
 		if policy.blockErr != nil {
 			return nil, nil, policy.blockErr
 		}
@@ -336,6 +336,9 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 		clientBeta, setBeta, err = preservedAnthropicBeta(account, clientHeaders, "", false, policy.filterSet)
 		if err != nil {
 			return nil, nil, err
+		}
+		if sanitized, changed := stripDisallowedAnthropicSpeed(body, clientBeta); changed {
+			body = sanitized
 		}
 	} else {
 		if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {

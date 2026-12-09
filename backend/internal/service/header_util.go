@@ -38,10 +38,13 @@ var headerWireCasing = map[string]string{
 	"accept-encoding":                           "Accept-Encoding",
 	"authorization":                             "authorization",
 
-	// Claude Code 2.1.87+ 新增 header
-	"x-claude-code-session-id": "X-Claude-Code-Session-Id",
-	"x-client-request-id":      "x-client-request-id",
-	"content-length":           "content-length",
+	// Claude Code 2.1.87+ / 2.1.333+ 新增 header
+	"x-claude-code-session-id":    "X-Claude-Code-Session-Id",
+	"x-claude-code-prompt-id":     "x-claude-code-prompt-id",
+	"x-claude-code-request-class": "x-claude-code-request-class",
+	"x-claude-1p-request-class":   "x-claude-1p-request-class",
+	"x-client-request-id":         "x-client-request-id",
+	"content-length":              "content-length",
 }
 
 // headerWireOrder 定义真实 Claude CLI 发送 header 的顺序（基于抓包）。
@@ -62,6 +65,9 @@ var headerWireOrder = []string{
 	"x-app",
 	"User-Agent",
 	"X-Claude-Code-Session-Id",
+	"x-claude-code-prompt-id",
+	"x-claude-code-request-class",
+	"x-claude-1p-request-class",
 	"content-type",
 	"anthropic-beta",
 	"x-client-request-id",

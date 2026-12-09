@@ -26,23 +26,29 @@ const (
 	BetaAdvisorTool                = "advisor-tool-2026-03-01"
 	BetaCompact                    = "compact-2026-01-12"
 
-	// 新增（对齐官方 CLI 2.1.9x 以来的流量）
-	BetaPromptCachingScope          = "prompt-caching-scope-2026-01-05"
-	BetaEffort                      = "effort-2025-11-24"
-	BetaRedactThinking              = "redact-thinking-2026-02-12"
-	BetaContextManagement           = "context-management-2025-06-27"
-	BetaThinkingBindingControls     = "thinking-binding-controls-2026-08-01"
-	BetaMidConversationOutputConfig = "mid-conversation-output-config-2026-07-01"
-	BetaPerTurnControl              = "per-turn-control-2026-07-01"
-	BetaExtendedCacheTTL            = "extended-cache-ttl-2025-04-11"
+	// 新增（对齐官方 CLI 2.1.9x ~ 2.1.333+ 流量）
+	BetaPromptCachingScope           = "prompt-caching-scope-2026-01-05"
+	BetaEffort                       = "effort-2025-11-24"
+	BetaRedactThinking               = "redact-thinking-2026-02-12"
+	BetaContextManagement            = "context-management-2025-06-27"
+	BetaThinkingBindingControls      = "thinking-binding-controls-2026-08-01"
+	BetaMidConversationOutputConfig  = "mid-conversation-output-config-2026-07-01"
+	BetaPerTurnControl               = "per-turn-control-2026-07-01"
+	BetaExtendedCacheTTL             = "extended-cache-ttl-2025-04-11"
+	BetaThinkingTokenCount           = "thinking-token-count-2026-05-13"
+	BetaAdvancedToolUse              = "advanced-tool-use-2025-11-20"
+	BetaMidConversationSystemClearAt = "mid-conversation-system-clear-at-2026-08-21"
+	BetaThinkingDisplayUpdates       = "thinking-display-updates-2026-08-18"
+	BetaCacheDiagnosis               = "cache-diagnosis-2026-04-07"
+	BetaMessageThreads               = "message-threads-2026-08-12"
 
 	// server-side refusal fallback beta 字段族（beta Messages API 专有）。
 	// 客户端（Claude Code / SDK / OpenCode 等）会默认透传 body.fallbacks /
 	// body.fallback_credit_token，上游仅在 anthropic-beta 携带对应 token 时接受；
 	// 缺 token 时 Pydantic 拒收："fallbacks: Extra inputs are not permitted"。
-	// 仅用于 sanitize 的条件判断（strip-or-keep），禁止加入
-	// FullClaudeCodeMimicryBetas / DefaultBetaHeader / APIKeyBetaHeader /
-	// Bedrock 白名单：server-side fallback 会换模型、改计费，不能默认打开。
+	// BetaServerSideFallback 本身不自动触发降级（仅当 body 显式携带 fallbacks 时生效），
+	// 可加入 OAuth mimic 基线；但 fallback-credit-* 会在订阅额度耗尽后直接消耗 API 余额，
+	// 严禁加入默认基线，并由 BetaPolicy 默认按前缀拦截。
 	BetaServerSideFallback   = "server-side-fallback-2026-07-01"
 	BetaFallbackCredit       = "fallback-credit-2026-07-01"
 	BetaFallbackCreditLegacy = "fallback-credit-2026-06-01"
@@ -90,14 +96,14 @@ const DefaultCacheControlTTL = "5m"
 //
 // ⚠️ 读取实际生效的版本号请用 CLIVersion()，它会叠加 SUB2API_CLAUDE_CLI_VERSION 覆盖。
 // 直接引用本常量只在"表达内置基线"时才正确（例如覆盖值的下限校验）。
-const CLICurrentVersion = "2.1.321"
+const CLICurrentVersion = "2.1.333"
 
-// FullClaudeCodeMimicryBetas 返回最"像"真实 Claude Code CLI 的完整 beta 列表，
+// FullClaudeCodeMimicryBetas 返回最"像"真实 Claude Code CLI 2.1.333+ 的完整 beta 列表，
 // 用于 OAuth 账号伪装成 Claude Code 时使用。
-// 顺序与真实 CLI 抓包一致。
+// 顺序与真实 CLI 抓包一致（不含 context-1m-2025-08-07 与计费类 beta，由客户端和 BetaPolicy 控制）。
 //
 // 使用建议：
-//   - OAuth mimic：所有模型（包括 Haiku）都使用这整份列表。
+//   - OAuth mimic：所有模型（包括 Haiku）都使用这整份列表，并与客户端 beta 做同 stem 让位合并。
 //   - OAuth 真实客户端透传：保留客户端 beta；未提供时使用模型对应默认值。
 //   - API-key 账号：不要使用本函数，参见 APIKeyBetaHeader。
 //   - 不默认加入 redact-thinking，避免上游抹除 thinking 内容；客户端显式传入时由合并逻辑保留。
@@ -106,12 +112,23 @@ func FullClaudeCodeMimicryBetas() []string {
 		BetaClaudeCode,
 		BetaOAuth,
 		BetaInterleavedThinking,
-		BetaPromptCachingScope,
-		BetaEffort,
 		BetaContextManagement,
+		BetaPromptCachingScope,
+		BetaPerTurnControl,
+		BetaMidConversationToolChanges,
+		BetaInlineTools,
+		BetaAdvisorTool,
+		BetaThinkingTokenCount,
+		BetaAdvancedToolUse,
+		BetaMidConversationSystemClearAt,
+		BetaEffort,
 		BetaThinkingBindingControls,
+		BetaThinkingDisplayUpdates,
 		BetaMidConversationOutputConfig,
+		BetaServerSideFallback,
 		BetaExtendedCacheTTL,
+		BetaCacheDiagnosis,
+		BetaMessageThreads,
 	}
 }
 
@@ -121,16 +138,15 @@ func FullClaudeCodeMimicryBetas() []string {
 // billing 两条路径间复用，避免版本缓存翻转瞬间头/体不一致。
 func DefaultHeaders() map[string]string {
 	return map[string]string{
-		// Keep these in sync with recent Claude CLI traffic to reduce the chance
+		// Keep these in sync with recent Claude CLI traffic (2.1.333+) to reduce the chance
 		// that Claude Code-scoped OAuth credentials are rejected as "non-CLI" usage.
-		// 版本参考：对齐 Parrot (src/transform/cc_mimicry.py:49) 的 CLI_USER_AGENT。
 		"User-Agent":                                DefaultUserAgent(),
 		"X-Stainless-Lang":                          "js",
-		"X-Stainless-Package-Version":               "0.94.0",
+		"X-Stainless-Package-Version":               "0.128.0",
 		"X-Stainless-OS":                            "Linux",
 		"X-Stainless-Arch":                          "arm64",
 		"X-Stainless-Runtime":                       "node",
-		"X-Stainless-Runtime-Version":               "v24.3.0",
+		"X-Stainless-Runtime-Version":               "v26.12.1",
 		"X-Stainless-Retry-Count":                   "0",
 		"X-Stainless-Timeout":                       "600",
 		"X-App":                                     "cli",

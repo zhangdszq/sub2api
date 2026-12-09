@@ -179,9 +179,11 @@ func TestProtocolPreservationMediaSchemaToolsAndRefusalFields(t *testing.T) {
 		require.JSONEq(t, gjson.Get(body, path).Raw, gjson.GetBytes(upstream.bodies[0], path).Raw, path)
 	}
 	system := gjson.GetBytes(upstream.bodies[0], "system").Array()
-	require.Len(t, system, 4, "MICRO retains its two blocks and both client blocks")
-	require.JSONEq(t, gjson.Get(body, "system.0").Raw, system[1].Raw)
-	require.JSONEq(t, gjson.Get(body, "system.1").Raw, system[2].Raw)
+	require.Len(t, system, 4, "MICRO retains its two blocks [billing, identity] and both client blocks")
+	require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
+	require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
+	require.JSONEq(t, gjson.Get(body, "system.0").Raw, system[2].Raw)
+	require.JSONEq(t, gjson.Get(body, "system.1").Raw, system[3].Raw)
 	require.JSONEq(t, response, rec.Body.String())
 }
 

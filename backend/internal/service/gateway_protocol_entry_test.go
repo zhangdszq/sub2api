@@ -136,9 +136,9 @@ func TestNativeAnthropicProtocolKeepsClientCacheAndMetadata(t *testing.T) {
 	}
 	sys := gjson.GetBytes(upstream.lastBody, "system").Array()
 	require.Len(t, sys, 3)
-	require.JSONEq(t, gjson.Get(body, "system.0").Raw, sys[1].Raw)
 	require.Contains(t, sys[0].Get("text").String(), "x-anthropic-billing-header")
-	require.Contains(t, sys[2].Get("text").String(), "Claude Code")
+	require.Contains(t, sys[1].Get("text").String(), "Claude Code")
+	require.JSONEq(t, gjson.Get(body, "system.0").Raw, sys[2].Raw)
 }
 
 func TestNativeAnthropicProtocolCountChecksEveryBetaHeader(t *testing.T) {

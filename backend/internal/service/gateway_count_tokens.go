@@ -115,8 +115,27 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 
 	if shouldMimicClaudeCode {
 		minimalSystem := s.claudeOAuthMinimalSystemEnabled(ctx)
+		var clientSessionHeader, clientPromptHeader string
+		if c != nil && c.Request != nil {
+			clientSessionHeader = getHeaderRaw(c.Request.Header, "X-Claude-Code-Session-Id")
+			clientPromptHeader = getHeaderRaw(c.Request.Header, "x-claude-code-prompt-id")
+		}
+		sessionID := ""
+		if parsed.MetadataUserID != "" {
+			if parsedUID := ParseMetadataUserID(parsed.MetadataUserID); parsedUID != nil {
+				sessionID = parsedUID.SessionID
+			}
+		}
+		if sessionID == "" {
+			sessionID = deriveClaudeSessionIDForBody(account.ID, sessionContextDiscriminator(parsed.SessionContext), body, clientSessionHeader)
+		}
+		if c != nil && sessionID != "" {
+			c.Set(claudeOAuthSessionIDKey, sessionID)
+		}
+		promptID := resolveClaudePromptID(body, sessionID, clientPromptHeader)
+
 		systemRaw, _ := parsed.SystemValue()
-		if err := replaceBody(s.rewriteClaudeOAuthSystemForCountMode(ctx, body, systemRaw, reqModel, minimalSystem)); err != nil {
+		if err := replaceBody(s.rewriteClaudeOAuthSystemForCountModeWithPromptID(ctx, body, systemRaw, reqModel, minimalSystem, promptID)); err != nil {
 			return err
 		}
 		var normalizedBody []byte
@@ -645,6 +664,9 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		if err != nil {
 			return nil, nil, err
 		}
+		if sanitized, changed := stripDisallowedAnthropicSpeed(body, finalBetaHeader); changed {
+			body = sanitized
+		}
 	} else if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBetaHeader); changed {
 		body = sanitized
 	}
@@ -705,13 +727,33 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		setHeaderRaw(req.Header, "anthropic-beta", finalBetaHeader)
 	}
 
-	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
-	if sessionHeader := getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"); sessionHeader != "" {
-		if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
-			if parsed := ParseMetadataUserID(uid); parsed != nil {
-				setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
-			}
+	// 同步 X-Claude-Code-Session-Id 与 x-claude-code-prompt-id 头
+	var ctSessionID string
+	if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
+		if parsed := ParseMetadataUserID(uid); parsed != nil {
+			ctSessionID = parsed.SessionID
 		}
+	}
+	if tokenType == "oauth" && mimicClaudeCode {
+		if ctSessionID == "" && c != nil {
+			ctSessionID = strings.TrimSpace(c.GetString(claudeOAuthSessionIDKey))
+		}
+		if ctSessionID == "" {
+			var fpClientID string
+			if ctFingerprint != nil {
+				fpClientID = ctFingerprint.ClientID
+			}
+			ctSessionID = deriveClaudeSessionIDForBody(account.ID, fpClientID, body, getHeaderRaw(clientHeaders, "X-Claude-Code-Session-Id"))
+		}
+		if ctSessionID != "" {
+			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", ctSessionID)
+		}
+		ctPromptID := resolveClaudePromptID(body, ctSessionID, getHeaderRaw(clientHeaders, "x-claude-code-prompt-id"))
+		if ctPromptID != "" {
+			setHeaderRaw(req.Header, "x-claude-code-prompt-id", ctPromptID)
+		}
+	} else if sessionHeader := getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"); sessionHeader != "" && ctSessionID != "" {
+		setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", ctSessionID)
 	}
 
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）

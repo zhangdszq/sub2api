@@ -1263,7 +1263,51 @@ func sanitizeAnthropicBodyForBetaTokens(body []byte, anthropicBetaHeader string)
 		body, changed = b, true
 	}
 
+	// speed：Anthropic 上游即使在没有 fast-mode-* beta 时也会读取 body.speed，
+	// 未开通 fast mode 的组织直接 400，已开通的组织直接按高价 fast 扣费。
+	// 最终 anthropic-beta 不含 fast-mode-* 时剥离非 "standard" 的 speed，平滑降级为标准速度。
+	if b, deleted := stripDisallowedAnthropicSpeed(body, anthropicBetaHeader); deleted {
+		body, changed = b, true
+	}
+
 	return body, changed
+}
+
+// anthropicBetaHasFastMode reports whether a comma-separated anthropic-beta header
+// enables any fast-mode-* beta token.
+func anthropicBetaHasFastMode(anthropicBetaHeader string) bool {
+	if anthropicBetaHeader == "" {
+		return false
+	}
+	for _, raw := range strings.Split(anthropicBetaHeader, ",") {
+		if strings.HasPrefix(strings.TrimSpace(raw), "fast-mode-") {
+			return true
+		}
+	}
+	return false
+}
+
+// stripDisallowedAnthropicSpeed removes a non-"standard" top-level "speed" field
+// whenever the outgoing anthropic-beta header does not authorize a fast-mode-* beta.
+// Keeping "standard" avoids touching explicit standard-tier requests.
+func stripDisallowedAnthropicSpeed(body []byte, anthropicBetaHeader string) ([]byte, bool) {
+	if len(body) == 0 || anthropicBetaHasFastMode(anthropicBetaHeader) {
+		return body, false
+	}
+	speed := gjson.GetBytes(body, "speed")
+	if !speed.Exists() || speed.Type == gjson.Null {
+		return body, false
+	}
+	if speed.Type == gjson.String && strings.EqualFold(strings.TrimSpace(speed.Str), "standard") {
+		return body, false
+	}
+	b, err := sjson.DeleteBytes(body, "speed")
+	if err != nil {
+		logger.LegacyPrintf("service.gateway",
+			"[BetaFieldSanitize] sjson.DeleteBytes(speed) failed unexpectedly: %v (body len=%d).", err, len(body))
+		return body, false
+	}
+	return b, true
 }
 
 // stripAnthropicBodyFieldUnlessBeta 当 field 存在且 anthropic-beta header 不含

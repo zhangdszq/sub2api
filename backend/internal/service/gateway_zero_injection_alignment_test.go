@@ -19,7 +19,7 @@ import (
 
 func TestOAuthSystemAlignmentPreservesClientContent(t *testing.T) {
 	for _, system := range []string{
-		`null`, `""`, `[]`, `"  Keep whitespace\nYou are OpenCode, the best coding agent on the planet.  "`,
+		`null`, `""`, `"   "`, `[]`, `"  Keep whitespace\nYou are OpenCode, the best coding agent on the planet.  "`,
 		`[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral","ttl":"1h"}},{"type":"text","text":"tail","cache_control":{"type":"ephemeral","ttl":"5m"}}]`,
 		`"You are Claude Code, Anthropic's official CLI for Claude."`,
 	} {
@@ -32,21 +32,29 @@ func TestOAuthSystemAlignmentPreservesClientContent(t *testing.T) {
 			original := gjson.Parse(system)
 			blocks := gjson.GetBytes(out, "system").Array()
 			n := 0
+			clientIsIdentity := false
 			if original.IsArray() {
 				n = len(original.Array())
-			} else if original.Type == gjson.String && original.String() != "" {
+			} else if original.Type == gjson.String && strings.TrimSpace(original.String()) != "" {
 				n = 1
+				clientIsIdentity = isClaudeCodeIdentityBlockText(original.String())
 			}
-			require.Len(t, blocks, 2+n)
-			require.Equal(t, claudeCodeSystemPrompt, blocks[len(blocks)-1].Get("text").String())
+			expectedLen := 2 + n
+			if clientIsIdentity {
+				// Idempotent: client already provided identity, so only billing is prepended.
+				expectedLen = 1 + n
+			}
+			require.Len(t, blocks, expectedLen)
+			require.True(t, strings.HasPrefix(blocks[0].Get("text").String(), "x-anthropic-billing-header:"))
+			require.Equal(t, claudeCodeSystemPrompt, blocks[1].Get("text").String())
 			require.False(t, blocks[0].Get("cache_control").Exists())
-			require.False(t, blocks[len(blocks)-1].Get("cache_control").Exists())
+			require.False(t, blocks[1].Get("cache_control").Exists())
 			if original.IsArray() {
 				for i, block := range original.Array() {
-					require.JSONEq(t, block.Raw, blocks[i+1].Raw)
+					require.JSONEq(t, block.Raw, blocks[i+2].Raw)
 				}
-			} else if n == 1 {
-				require.Equal(t, original.String(), blocks[1].Get("text").String())
+			} else if n == 1 && !clientIsIdentity {
+				require.Equal(t, original.String(), blocks[2].Get("text").String())
 			}
 		})
 	}
@@ -72,10 +80,12 @@ func TestOAuthSystemAlignmentKeepsCacheBoundariesAcrossTurns(t *testing.T) {
 			raw, err := json.Marshal(map[string]any{"system": blocks, "messages": []any{map[string]string{"role": "user", "content": "next"}}})
 			require.NoError(t, err)
 			out := rewriteMinimalClaudeOAuthSystem(raw, blocks, "")
-			require.Len(t, gjson.GetBytes(out, "system").Array(), len(blocks)+2)
-			require.Equal(t, claudeCodeSystemPrompt, gjson.GetBytes(out, "system").Array()[len(blocks)+1].Get("text").String())
+			outBlocks := gjson.GetBytes(out, "system").Array()
+			require.Len(t, outBlocks, len(blocks)+2)
+			require.True(t, strings.HasPrefix(outBlocks[0].Get("text").String(), "x-anthropic-billing-header:"))
+			require.Equal(t, claudeCodeSystemPrompt, outBlocks[1].Get("text").String())
 			for i, block := range gjson.GetBytes(raw, "system").Array() {
-				require.JSONEq(t, block.Raw, gjson.GetBytes(out, "system").Array()[i+1].Raw)
+				require.JSONEq(t, block.Raw, outBlocks[i+2].Raw)
 			}
 			require.Equal(t, gjson.GetBytes(raw, "messages").Raw, gjson.GetBytes(out, "messages").Raw)
 		})
@@ -86,7 +96,8 @@ func TestOAuthSystemAlignmentSeparateSystemArgument(t *testing.T) {
 	body := []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
 	for _, system := range []any{"client", json.RawMessage(`"client"`), []any{map[string]any{"type": "text", "text": "client"}}} {
 		out := rewriteMinimalClaudeOAuthSystem(body, system, "")
-		require.Equal(t, "client", gjson.GetBytes(out, "system.1.text").String())
+		require.Equal(t, claudeCodeSystemPrompt, gjson.GetBytes(out, "system.1.text").String())
+		require.Equal(t, "client", gjson.GetBytes(out, "system.2.text").String())
 		require.Equal(t, gjson.GetBytes(body, "messages").Raw, gjson.GetBytes(out, "messages").Raw)
 	}
 }
@@ -215,8 +226,8 @@ func TestOAuthSystemAlignmentGenerationAndCountBillableInputs(t *testing.T) {
 					counted := gjson.GetBytes(wire[1], "system").Array()
 					require.Len(t, generated, len(counted)+1)
 					require.True(t, strings.HasPrefix(generated[0].Get("text").String(), "x-anthropic-billing-header:"))
-					require.Equal(t, claudeCodeSystemPrompt, counted[len(counted)-1].Get("text").String())
-					require.False(t, counted[len(counted)-1].Get("cache_control").Exists())
+					require.Equal(t, claudeCodeSystemPrompt, counted[0].Get("text").String())
+					require.False(t, counted[0].Get("cache_control").Exists())
 					for i, block := range counted {
 						require.JSONEq(t, generated[i+1].Raw, block.Raw)
 					}
@@ -243,13 +254,11 @@ func TestOAuthSystemAlignmentGenerationAndCountBillableInputs(t *testing.T) {
 }
 
 func TestOAuthSystemAlignmentCountPreservesCallerBillingBlocks(t *testing.T) {
-	clientSystem := `[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli;","cache_control":{"type":"ephemeral","ttl":"1h"}},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude.","cache_control":{"type":"ephemeral","ttl":"5m"}}]`
+	clientSystem := `[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.333.abc; cc_entrypoint=cli;","cache_control":{"type":"ephemeral","ttl":"1h"}},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude.","cache_control":{"type":"ephemeral","ttl":"5m"}}]`
 	body := []byte(`{"system":` + clientSystem + `,"messages":[{"role":"user","content":"hello"}]}`)
 	out := rewriteMinimalClaudeOAuthSystemForCountTokens(body, nil, "claude-sonnet-4-6")
 	blocks := gjson.GetBytes(out, "system").Array()
-	require.Len(t, blocks, 3, "count must keep caller billing-looking and identity blocks")
-	require.Equal(t, claudeCodeSystemPrompt, blocks[len(blocks)-1].Get("text").String())
-	require.False(t, blocks[len(blocks)-1].Get("cache_control").Exists())
+	require.Len(t, blocks, 2, "idempotent count must keep caller billing and identity blocks without duplicating identity")
 	for i, original := range gjson.Parse(clientSystem).Array() {
 		require.Equal(t, original.Raw, blocks[i].Raw, "preserve client block bytes and cache TTL")
 	}
@@ -295,8 +304,9 @@ func TestOAuthMinimalSystemModeControlsCompatibilityBody(t *testing.T) {
 				} else if minimal {
 					require.Len(t, gjson.GetBytes(out, "system").Array(), 3)
 					require.False(t, gjson.GetBytes(out, "system.0.cache_control").Exists())
-					require.False(t, gjson.GetBytes(out, "system.2.cache_control").Exists())
-					require.JSONEq(t, gjson.Get(body, "system.0").Raw, gjson.GetBytes(out, "system.1").Raw)
+					require.False(t, gjson.GetBytes(out, "system.1.cache_control").Exists())
+					require.Equal(t, claudeCodeSystemPrompt, gjson.GetBytes(out, "system.1.text").String())
+					require.JSONEq(t, gjson.Get(body, "system.0").Raw, gjson.GetBytes(out, "system.2").Raw)
 					require.Equal(t, gjson.Get(body, "messages").Raw, gjson.GetBytes(out, "messages").Raw)
 					require.NotContains(t, string(out), "saved custom block")
 				} else {
@@ -325,9 +335,10 @@ func TestEnterpriseInjectionModeSwitchDoesNotAffectOtherTenants(t *testing.T) {
 		t.Helper()
 		require.Len(t, gjson.GetBytes(out, "messages").Array(), 1)
 		require.Len(t, gjson.GetBytes(out, "system").Array(), 3)
-		require.Equal(t, "client instruction", gjson.GetBytes(out, "system.1.text").String())
+		require.Equal(t, claudeCodeSystemPrompt, gjson.GetBytes(out, "system.1.text").String())
+		require.Equal(t, "client instruction", gjson.GetBytes(out, "system.2.text").String())
 		require.False(t, gjson.GetBytes(out, "system.0.cache_control").Exists())
-		require.False(t, gjson.GetBytes(out, "system.2.cache_control").Exists())
+		require.False(t, gjson.GetBytes(out, "system.1.cache_control").Exists())
 	}
 	assertMicro(transform(101))
 	assertMicro(transform(202))

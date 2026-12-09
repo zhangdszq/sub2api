@@ -109,19 +109,34 @@ func anthropicProtocolHeaderValues(headers http.Header, name string) []string {
 	return values
 }
 
+// isBillingSpendBetaToken 判定该 beta 是否属于会导致超出订阅额外扣费的计费类 beta。
+// 对这类 beta，在 MICRO 协议保真模式下执行平滑降级（剔除 beta + 剥离非 standard speed），
+// 而不是直接返回 400 拒单。
+func isBillingSpendBetaToken(token string) bool {
+	return strings.HasPrefix(token, "fast-mode-") || strings.HasPrefix(token, "fallback-credit-")
+}
+
 // preservedAnthropicBeta retains authentication/default tokens already selected
 // by the transport while ensuring every requested token reaches the upstream.
-// An administrator's incompatible filter/override is an explicit rejection,
-// never an instruction to silently change a customer's feature selection.
+// An administrator's incompatible filter/override is an explicit rejection for
+// feature betas, while spend-control betas (fast-mode-*, fallback-credit-*)
+// smoothly downgrade by filtering rather than failing the request with 400.
 func preservedAnthropicBeta(account *Account, headers http.Header, legacyBeta string, legacyShouldSet bool, drop map[string]struct{}) (string, bool, error) {
 	clientBeta := anthropicClientBetaHeader(headers)
-	for _, token := range parseAnthropicBetaHeader(clientBeta) {
-		if _, blocked := drop[token]; blocked {
+	clientTokens := parseAnthropicBetaHeader(clientBeta)
+	keptClientTokens := make([]string, 0, len(clientTokens))
+	for _, token := range clientTokens {
+		if betaTokenInDropSet(token, drop) {
+			if isBillingSpendBetaToken(token) {
+				continue
+			}
 			return "", false, &BetaBlockedError{Message: fmt.Sprintf("anthropic-beta %q is disabled by this channel; the request was not modified", token)}
 		}
+		keptClientTokens = append(keptClientTokens, token)
 	}
+	keptClientBeta := strings.Join(keptClientTokens, ",")
 	if account != nil {
-		if override, ok := account.GetHeaderOverrides()["anthropic-beta"]; ok && !sameAnthropicBetaTokens(override, clientBeta) {
+		if override, ok := account.GetHeaderOverrides()["anthropic-beta"]; ok && !sameAnthropicBetaTokens(override, keptClientBeta) {
 			return "", false, &BetaBlockedError{Message: "anthropic-beta conflicts with this channel's header override; the request was not modified"}
 		}
 		if override, ok := account.GetHeaderOverrides()["anthropic-version"]; ok {
@@ -134,8 +149,8 @@ func preservedAnthropicBeta(account *Account, headers http.Header, legacyBeta st
 			}
 		}
 	}
-	beta := mergeAnthropicBeta(parseAnthropicBetaHeader(legacyBeta), clientBeta)
-	return beta, legacyShouldSet || len(anthropicProtocolHeaderValues(headers, "anthropic-beta")) != 0, nil
+	beta := mergeAnthropicBetaDropping(parseAnthropicBetaHeader(legacyBeta), keptClientBeta, drop)
+	return beta, legacyShouldSet || len(keptClientTokens) != 0, nil
 }
 
 func sameAnthropicBetaTokens(a, b string) bool {

@@ -164,9 +164,17 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// Anthropic Fast is requested with speed=fast rather than OpenAI's
 	// service_tier. Attach it at this shared boundary so passthrough, OAuth and
 	// partial-stream results all use the same billing and usage-log path.
+	// Use effectiveWireSpeed so that when fast-mode-* policy strips speed from
+	// the outgoing request body, we do not overcharge the user at the 2x fast tier.
+	effectiveWireSpeed := parsed.Speed
+	wireSpeedResolved := false
 	defer func() {
 		if result != nil {
-			if tier := anthropicSpeedServiceTier(account, parsed.Speed, anthropicSpeedModel(parsed, result)); tier != nil {
+			speed := effectiveWireSpeed
+			if !wireSpeedResolved && parsed.Body != nil {
+				speed = strings.ToLower(strings.TrimSpace(gjson.GetBytes(parsed.Body.Bytes(), "speed").String()))
+			}
+			if tier := anthropicSpeedServiceTier(account, speed, anthropicSpeedModel(parsed, result)); tier != nil {
 				result.ServiceTier = tier
 			}
 		}
@@ -205,10 +213,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// Beta policy: evaluate once; block check + cache filter set for buildUpstreamRequest.
 	// Always overwrite the cache to prevent stale values from a previous retry with a different account.
 	if account.Platform == PlatformAnthropic && c != nil {
-		clientBeta := c.GetHeader("anthropic-beta")
-		if preserveProtocol {
-			clientBeta = anthropicClientBetaHeader(c.Request.Header)
-		}
+		clientBeta := anthropicClientBetaHeader(c.Request.Header)
 		policy := s.evaluateBetaPolicy(ctx, clientBeta, account, parsed.Model)
 		if policy.blockErr != nil {
 			return nil, policy.blockErr
@@ -269,24 +274,56 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 	if shouldMimicClaudeCode {
 		minimalSystem := s.claudeOAuthMinimalSystemEnabled(ctx)
-		systemRaw, _ := parsed.SystemValue()
-		if err := replaceBody(s.rewriteClaudeOAuthSystemForMode(ctx, body, systemRaw, reqModel, minimalSystem)); err != nil {
-			return nil, err
+		normalizeOpts := claudeOAuthNormalizeOptions{
+			preserveSystem:       minimalSystem,
+			preserveClientFields: preserveProtocol,
+			injectDiagnostics:    true,
 		}
-		normalizeOpts := claudeOAuthNormalizeOptions{preserveSystem: minimalSystem, preserveClientFields: preserveProtocol}
 
+		var clientSessionHeader, clientPromptHeader string
+		if c != nil && c.Request != nil {
+			clientSessionHeader = getHeaderRaw(c.Request.Header, "X-Claude-Code-Session-Id")
+			clientPromptHeader = getHeaderRaw(c.Request.Header, "x-claude-code-prompt-id")
+		}
+
+		var fp *Fingerprint
 		if s.identityService != nil && c != nil {
-			fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header)
-			if err == nil && fp != nil {
+			resolvedFP, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header)
+			if err == nil && resolvedFP != nil {
+				fp = resolvedFP
 				// metadata 透传开启时跳过 metadata 注入
 				_, mimicMPT, _ := s.settingService.GetGatewayForwardingSettings(ctx)
 				if !mimicMPT {
-					if metadataUserID := s.buildOAuthMetadataUserID(parsed, account, fp); metadataUserID != "" {
+					if metadataUserID := s.buildOAuthMetadataUserIDWithSessionHeader(parsed, account, fp, clientSessionHeader); metadataUserID != "" {
 						normalizeOpts.injectMetadata = true
 						normalizeOpts.metadataUserID = metadataUserID
 					}
 				}
 			}
+		}
+
+		sessionID := ""
+		if parsed.MetadataUserID != "" {
+			if parsedUID := ParseMetadataUserID(parsed.MetadataUserID); parsedUID != nil {
+				sessionID = parsedUID.SessionID
+			}
+		}
+		if sessionID == "" && normalizeOpts.metadataUserID != "" {
+			if parsedUID := ParseMetadataUserID(normalizeOpts.metadataUserID); parsedUID != nil {
+				sessionID = parsedUID.SessionID
+			}
+		}
+		if sessionID == "" {
+			sessionID = deriveClaudeSessionIDForBody(account.ID, sessionContextDiscriminator(parsed.SessionContext), body, clientSessionHeader)
+		}
+		if c != nil && sessionID != "" {
+			c.Set(claudeOAuthSessionIDKey, sessionID)
+		}
+		promptID := resolveClaudePromptID(body, sessionID, clientPromptHeader)
+
+		systemRaw, _ := parsed.SystemValue()
+		if err := replaceBody(s.rewriteClaudeOAuthSystemForModeWithPromptID(ctx, body, systemRaw, reqModel, minimalSystem, promptID)); err != nil {
+			return nil, err
 		}
 
 		var normalizedBody []byte
@@ -452,6 +489,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 		// 记录本次实际发送的 wire body；只有请求成功后才写回 ParsedRequest，避免 400 retry 基于已签名 CCH 再改写。
 		lastWireBody = wireBody
+		effectiveWireSpeed = strings.ToLower(strings.TrimSpace(gjson.GetBytes(wireBody, "speed").String()))
+		wireSpeedResolved = true
 
 		// 发送请求
 		resp, err = s.sendAnthropicRequest(upstreamReq, proxyURL, account, tlsProfile)

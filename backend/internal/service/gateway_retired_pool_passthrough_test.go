@@ -105,13 +105,15 @@ func TestRetiredPoolPassthroughCannotOverrideEnterpriseMode(t *testing.T) {
 					system := gjson.GetBytes(upstream.lastBody, "system").Array()
 					if mode == ClaudeInjectionModeMicro {
 						expectedBlocks := 3
+						identityIdx := 1
 						if endpoint == "messages/count_tokens" {
 							expectedBlocks = 2
+							identityIdx = 0
 						} else {
 							require.True(t, strings.HasPrefix(system[0].Get("text").String(), "x-anthropic-billing-header:"))
 						}
 						require.Len(t, system, expectedBlocks)
-						require.Equal(t, claudeCodeSystemPrompt, system[len(system)-1].Get("text").String())
+						require.Equal(t, claudeCodeSystemPrompt, system[identityIdx].Get("text").String())
 						require.Contains(t, gjson.GetBytes(upstream.lastBody, "system").Raw, "caller instruction")
 						require.NotContains(t, string(upstream.lastBody), "FULL policy marker")
 					} else {

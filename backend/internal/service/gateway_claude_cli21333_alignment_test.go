@@ -1,0 +1,357 @@
+package service
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func TestMergeAnthropicBeta_DatedStemGiveWay(t *testing.T) {
+	t.Run("baseline gives way in place to client date of same stem", func(t *testing.T) {
+		got := mergeAnthropicBeta(
+			[]string{
+				claude.BetaClaudeCode,
+				claude.BetaOAuth,
+				claude.BetaMessageThreads,
+				claude.BetaExtendedCacheTTL,
+			},
+			"message-threads-2026-12-01,dangerous-tool-use-2026-09-03",
+		)
+		require.Equal(t,
+			"claude-code-20250219,oauth-2025-04-20,message-threads-2026-12-01,extended-cache-ttl-2025-04-11,dangerous-tool-use-2026-09-03",
+			got,
+		)
+		require.False(t, containsBetaToken(got, claude.BetaMessageThreads))
+	})
+
+	t.Run("oauth beta never gives way", func(t *testing.T) {
+		got := mergeAnthropicBeta(
+			[]string{claude.BetaClaudeCode, claude.BetaOAuth},
+			"oauth-2099-01-01",
+		)
+		require.Equal(t, "claude-code-20250219,oauth-2025-04-20,oauth-2099-01-01", got)
+	})
+
+	t.Run("client multiple dates of same stem are both preserved", func(t *testing.T) {
+		got := mergeAnthropicBeta(
+			[]string{claude.BetaOAuth, claude.BetaServerSideFallback},
+			"server-side-fallback-2026-06-01,server-side-fallback-2026-07-01",
+		)
+		require.Equal(t, "oauth-2025-04-20,server-side-fallback-2026-07-01,server-side-fallback-2026-06-01", got)
+	})
+
+	t.Run("dropped client beta cannot displace baseline stem", func(t *testing.T) {
+		got := mergeAnthropicBetaDropping(
+			[]string{claude.BetaOAuth, claude.BetaMessageThreads},
+			"message-threads-2026-12-01,fast-mode-2026-09-01,fallback-credit-2026-07-01",
+			map[string]struct{}{
+				"message-threads-2026-12-01": {},
+				"fast-mode-*":                {},
+				"fallback-credit-*":          {},
+			},
+		)
+		require.Equal(t, "oauth-2025-04-20,message-threads-2026-08-12", got)
+	})
+}
+
+func TestDefaultBetaPolicy_PrefixBlocksBillingBetasAndStripsSpeed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetGatewayForwardingSettingsCacheForTest(t)
+	t.Cleanup(func() { resetGatewayForwardingSettingsCacheForTest(t) })
+
+	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+	settings := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{}}, cfg)
+	account := &Account{
+		ID:          501,
+		Name:        "oauth-billing-guard",
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "oauth-token"},
+		Status:      StatusActive,
+		Schedulable: true,
+	}
+
+	for _, mode := range []string{ClaudeInjectionModeMicro, ClaudeInjectionModeFull} {
+		t.Run(mode+"/smooth downgrade fast-mode and fallback-credit", func(t *testing.T) {
+			upstream := &anthropicHTTPUpstreamRecorder{
+				resp: &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`)),
+				},
+			}
+			svc := &GatewayService{
+				cfg:                  cfg,
+				responseHeaderFilter: compileResponseHeaderFilter(cfg),
+				httpUpstream:         upstream,
+				settingService:       settings,
+				rateLimitService:     &RateLimitService{},
+				deferredService:      &DeferredService{},
+			}
+			ctx := context.WithValue(context.Background(), trustedClaudeInjectionModeContextKey{}, mode)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			body := `{"model":"claude-opus-5","max_tokens":64,"speed":"fast","messages":[{"role":"user","content":"hello"}]}`
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
+			// Send billing betas across multiple header lines to verify full multi-line reading.
+			c.Request.Header.Add("Anthropic-Beta", "fast-mode-2026-09-01")
+			c.Request.Header.Add("Anthropic-Beta", "fallback-credit-2026-07-01,dangerous-tool-use-2026-09-03")
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), PlatformAnthropic)
+			require.NoError(t, err)
+
+			result, err := svc.Forward(ctx, c, account, parsed)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Nil(t, result.ServiceTier, "downgraded fast request must not bill 2x fast tier")
+
+			sentBeta := getHeaderRaw(upstream.lastReq.Header, "anthropic-beta")
+			require.False(t, containsBetaPattern(sentBeta, "fast-mode-*"))
+			require.False(t, containsBetaPattern(sentBeta, "fallback-credit-*"))
+			require.True(t, containsBetaToken(sentBeta, "dangerous-tool-use-2026-09-03"))
+			require.False(t, gjson.GetBytes(upstream.lastBody, "speed").Exists(), "non-standard speed must be stripped")
+		})
+	}
+
+	t.Run("standard speed is preserved without fast-mode beta", func(t *testing.T) {
+		body := []byte(`{"model":"claude-opus-5","speed":"standard","messages":[{"role":"user","content":"hi"}]}`)
+		out, changed := stripDisallowedAnthropicSpeed(body, claude.BetaOAuth)
+		require.False(t, changed)
+		require.Equal(t, "standard", gjson.GetBytes(out, "speed").String())
+	})
+
+	t.Run("fast speed is preserved when fast-mode beta is authorized", func(t *testing.T) {
+		body := []byte(`{"model":"claude-opus-5","speed":"fast","messages":[{"role":"user","content":"hi"}]}`)
+		out, changed := stripDisallowedAnthropicSpeed(body, claude.BetaOAuth+",fast-mode-2026-02-01")
+		require.False(t, changed)
+		require.Equal(t, "fast", gjson.GetBytes(out, "speed").String())
+	})
+
+	t.Run("multi-line anthropic-beta cannot bypass block policy in FULL mode", func(t *testing.T) {
+		blockSettings := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{
+			SettingKeyBetaPolicySettings: `{"rules":[{"beta_token":"fallback-credit-*","action":"block","scope":"all","error_message":"credit fallback disabled"}]}`,
+		}}, cfg)
+		svc := &GatewayService{cfg: cfg, settingService: blockSettings}
+		ctx := context.WithValue(context.Background(), trustedClaudeInjectionModeContextKey{}, ClaudeInjectionModeFull)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		body := `{"model":"claude-opus-5","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}`
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
+		c.Request.Header.Add("Anthropic-Beta", "interleaved-thinking-2025-05-14")
+		c.Request.Header.Add("Anthropic-Beta", "fallback-credit-2026-07-01")
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), PlatformAnthropic)
+		require.NoError(t, err)
+
+		_, err = svc.Forward(ctx, c, account, parsed)
+		var blocked *BetaBlockedError
+		require.ErrorAs(t, err, &blocked)
+		require.Contains(t, blocked.Message, "credit fallback disabled")
+	})
+}
+
+func TestOAuthMimicHeadersAndRealCCPassthroughHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetGatewayForwardingSettingsCacheForTest(t)
+	t.Cleanup(func() { resetGatewayForwardingSettingsCacheForTest(t) })
+
+	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+	settings := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{}}, cfg)
+	fpCache := &stubIdentityCache{
+		fingerprint: &Fingerprint{
+			ClientID:                "client-fp-1234",
+			UserAgent:               claude.DefaultUserAgent(),
+			StainlessLang:           "js",
+			StainlessPackageVersion: "0.128.0",
+			StainlessOS:             "Linux",
+			StainlessArch:           "arm64",
+			StainlessRuntime:        "node",
+			StainlessRuntimeVersion: "v26.12.1",
+		},
+	}
+	account := &Account{
+		ID:          502,
+		Name:        "oauth-headers",
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "oauth-token"},
+		Extra:       map[string]any{"account_uuid": "11111111-2222-4333-8444-555555555555"},
+		Status:      StatusActive,
+		Schedulable: true,
+	}
+
+	t.Run("OAuth mimic emits consistent session_id, prompt_id, request-class, diagnostics", func(t *testing.T) {
+		upstream := &anthropicHTTPUpstreamRecorder{
+			resp: &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`)),
+			},
+		}
+		svc := &GatewayService{
+			cfg:                  cfg,
+			responseHeaderFilter: compileResponseHeaderFilter(cfg),
+			httpUpstream:         upstream,
+			settingService:       settings,
+			identityService:      NewIdentityService(fpCache),
+			rateLimitService:     &RateLimitService{},
+			deferredService:      &DeferredService{},
+		}
+		ctx := context.WithValue(context.Background(), trustedClaudeInjectionModeContextKey{}, ClaudeInjectionModeMicro)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		body := `{"model":"claude-sonnet-4-6","max_tokens":64,"system":"You are a pirate.","messages":[{"role":"user","content":"hello world"}]}`
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
+		c.Request.Header.Set("User-Agent", "my-custom-sdk/1.0")
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), PlatformAnthropic)
+		require.NoError(t, err)
+
+		_, err = svc.Forward(ctx, c, account, parsed)
+		require.NoError(t, err)
+
+		reqHeaders := upstream.lastReq.Header
+		require.Equal(t, "0.128.0", getHeaderRaw(reqHeaders, "X-Stainless-Package-Version"))
+		require.Equal(t, "v26.12.1", getHeaderRaw(reqHeaders, "X-Stainless-Runtime-Version"))
+		require.Equal(t, "main", getHeaderRaw(reqHeaders, "x-claude-code-request-class"))
+		require.Equal(t, "main", getHeaderRaw(reqHeaders, "x-claude-1p-request-class"))
+
+		uid := gjson.GetBytes(upstream.lastBody, "metadata.user_id").String()
+		parsedUID := ParseMetadataUserID(uid)
+		require.NotNil(t, parsedUID)
+		require.Equal(t, parsedUID.SessionID, getHeaderRaw(reqHeaders, "X-Claude-Code-Session-Id"))
+
+		billingPromptID := extractBillingPromptID(upstream.lastBody)
+		require.NotEmpty(t, billingPromptID)
+		require.Equal(t, billingPromptID, getHeaderRaw(reqHeaders, "x-claude-code-prompt-id"))
+		require.True(t, gjson.GetBytes(upstream.lastBody, "diagnostics").Exists())
+		require.Equal(t, gjson.Null, gjson.GetBytes(upstream.lastBody, "diagnostics.previous_message_id").Type)
+	})
+
+	t.Run("real Claude Code passthrough preserves prompt-id and request-class headers", func(t *testing.T) {
+		upstream := &anthropicHTTPUpstreamRecorder{
+			resp: &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`)),
+			},
+		}
+		svc := &GatewayService{
+			cfg:                  cfg,
+			responseHeaderFilter: compileResponseHeaderFilter(cfg),
+			httpUpstream:         upstream,
+			settingService:       settings,
+			rateLimitService:     &RateLimitService{},
+			deferredService:      &DeferredService{},
+		}
+		ctx := context.Background()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		body := `{"model":"claude-sonnet-4-6","max_tokens":64,"metadata":{"user_id":"user_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_account_22222222-2222-4222-8222-222222222222_session_11111111-1111-4111-8111-111111111111"},"messages":[{"role":"user","content":"hi"}]}`
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
+		c.Request.Header.Set("User-Agent", "claude-cli/2.1.333 (external, cli)")
+		c.Request.Header.Set("x-claude-code-prompt-id", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+		c.Request.Header.Set("x-claude-code-request-class", "main")
+		c.Request.Header.Set("x-claude-1p-request-class", "main")
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), PlatformAnthropic)
+		require.NoError(t, err)
+
+		_, err = svc.Forward(ctx, c, account, parsed)
+		require.NoError(t, err)
+
+		require.Equal(t, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", getHeaderRaw(upstream.lastReq.Header, "x-claude-code-prompt-id"))
+		require.Equal(t, "main", getHeaderRaw(upstream.lastReq.Header, "x-claude-code-request-class"))
+		require.Equal(t, "main", getHeaderRaw(upstream.lastReq.Header, "x-claude-1p-request-class"))
+	})
+
+	t.Run("non-UUID cc_prompt_id in client billing block is repeated verbatim in header", func(t *testing.T) {
+		body := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.333.abc; cc_entrypoint=cli; cc_prompt_id=custom-non-uuid-id-42;"}],"messages":[{"role":"user","content":"hi"}]}`)
+		require.Equal(t, "custom-non-uuid-id-42", resolveClaudePromptID(body, "sess-1", ""))
+	})
+}
+
+func TestMicroSystemIdempotencyAndAgentSDKPrefixes(t *testing.T) {
+	t.Run("idempotent for real billing + Agent SDK identity", func(t *testing.T) {
+		body := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=sdk-ts;"},{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."},{"type":"text","text":"custom harness"}],"messages":[{"role":"user","content":"hi"}]}`)
+		out := rewriteMinimalClaudeOAuthSystem(body, nil, "claude-sonnet-4-6")
+		require.Equal(t, string(body), string(out))
+	})
+
+	t.Run("billing without identity inserts identity at system[1] keeping billing at system[0]", func(t *testing.T) {
+		clientBilling := "x-anthropic-billing-header: cc_version=2.1.333.abc; cc_entrypoint=cli;"
+		body := []byte(`{"system":[{"type":"text","text":"` + clientBilling + `"},{"type":"text","text":"custom harness"}],"messages":[{"role":"user","content":"hi"}]}`)
+		out := rewriteMinimalClaudeOAuthSystem(body, nil, "claude-sonnet-4-6")
+		blocks := gjson.GetBytes(out, "system").Array()
+		require.Len(t, blocks, 3)
+		require.Equal(t, clientBilling, blocks[0].Get("text").String())
+		require.Equal(t, claudeCodeSystemPrompt, blocks[1].Get("text").String())
+		require.Equal(t, "custom harness", blocks[2].Get("text").String())
+	})
+
+	t.Run("whitespace-only system string does not emit empty text block", func(t *testing.T) {
+		body := []byte(`{"system":"   \t\n  ","messages":[{"role":"user","content":"hi"}]}`)
+		out := rewriteMinimalClaudeOAuthSystem(body, nil, "claude-sonnet-4-6")
+		blocks := gjson.GetBytes(out, "system").Array()
+		require.Len(t, blocks, 2)
+		require.True(t, strings.HasPrefix(blocks[0].Get("text").String(), "x-anthropic-billing-header:"))
+		require.Equal(t, claudeCodeSystemPrompt, blocks[1].Get("text").String())
+	})
+}
+
+func TestExtractFirstUserText_SkipsLeadingSystemReminder(t *testing.T) {
+	withReminder := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>\nContext here\n</system-reminder>"},{"type":"text","text":"abcdefghijklmnopqrstuvwxyz"}]}]}`)
+	plain := []byte(`{"messages":[{"role":"user","content":"abcdefghijklmnopqrstuvwxyz"}]}`)
+
+	require.Equal(t, "abcdefghijklmnopqrstuvwxyz", extractFirstUserText(withReminder))
+	require.Equal(t, computeClaudeCodeFingerprint(plain, "2.1.333"), computeClaudeCodeFingerprint(withReminder, "2.1.333"))
+}
+
+func TestMessageThreadsContinuationBehavior(t *testing.T) {
+	t.Run("continue omits identity block and turn indices", func(t *testing.T) {
+		body := []byte(`{"model":"claude-sonnet-4-6","thread":{"type":"continue","previous_message_id":"msg_prev_1"},"system":"client sys","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`)
+		out := rewriteMinimalClaudeOAuthSystem(body, nil, "claude-sonnet-4-6")
+		blocks := gjson.GetBytes(out, "system").Array()
+		require.Len(t, blocks, 2)
+		billing := blocks[0].Get("text").String()
+		require.True(t, strings.HasPrefix(billing, "x-anthropic-billing-header:"))
+		require.Contains(t, billing, "cc_prompt_id=")
+		require.Contains(t, billing, "cc_turn_origin=human;")
+		require.NotContains(t, billing, "cc_prompt_index=")
+		require.NotContains(t, billing, "cc_turn_index=")
+		require.Equal(t, "client sys", blocks[1].Get("text").String())
+	})
+
+	t.Run("continue derives session from previous_message_id and distinguishes repeated prompts", func(t *testing.T) {
+		body1 := []byte(`{"thread":{"type":"continue","previous_message_id":"msg_prev_1"},"messages":[{"role":"user","content":"continue"}]}`)
+		body2 := []byte(`{"thread":{"type":"continue","previous_message_id":"msg_prev_2"},"messages":[{"role":"user","content":"continue"}]}`)
+		bodyNoPrev := []byte(`{"thread":{"type":"continue"},"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`)
+
+		s1 := deriveClaudeSessionIDForBody(1, "disc", body1, "")
+		s1Again := deriveClaudeSessionIDForBody(1, "disc", body1, "")
+		s2 := deriveClaudeSessionIDForBody(1, "disc", body2, "")
+		require.Equal(t, s1, s1Again)
+		require.NotEqual(t, s1, s2)
+
+		sFresh1 := deriveClaudeSessionIDForBody(1, "disc", bodyNoPrev, "")
+		sFresh2 := deriveClaudeSessionIDForBody(1, "disc", bodyNoPrev, "")
+		require.NotEqual(t, sFresh1, sFresh2)
+
+		// Even within the same client-provided session, repeated identical prompts on different
+		// continuations must get distinct cc_prompt_ids.
+		p1 := resolveClaudePromptID(body1, "fixed-session", "")
+		p2 := resolveClaudePromptID(body2, "fixed-session", "")
+		require.NotEqual(t, p1, p2)
+	})
+
+	t.Run("count_tokens does not inject diagnostics", func(t *testing.T) {
+		body := []byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}`)
+		out, _ := normalizeClaudeOAuthRequestBody(body, "claude-sonnet-4-6", claudeOAuthNormalizeOptions{
+			preserveSystem:       true,
+			preserveClientFields: true,
+			injectDiagnostics:    false,
+		})
+		require.False(t, gjson.GetBytes(out, "diagnostics").Exists())
+	})
+}

@@ -652,7 +652,12 @@ func DefaultBetaPolicySettings() *BetaPolicySettings {
 	return &BetaPolicySettings{
 		Rules: []BetaPolicyRule{
 			{
-				BetaToken: "fast-mode-2026-02-01",
+				BetaToken: "fast-mode-*",
+				Action:    BetaPolicyActionFilter,
+				Scope:     BetaPolicyScopeAll,
+			},
+			{
+				BetaToken: "fallback-credit-*",
 				Action:    BetaPolicyActionFilter,
 				Scope:     BetaPolicyScopeAll,
 			},

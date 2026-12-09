@@ -102,7 +102,8 @@ func TestAnthropicProtocolPreservedBuilder(t *testing.T) {
 				} else {
 					require.False(t, gjson.GetBytes(sent, "tools.0.cache_control").Exists(), "legacy cleanup remains unchanged")
 					if tokenType == "oauth" {
-						require.False(t, containsBetaToken(beta, "invalid-acceptance-beta-2099-01-01"))
+						// FULL mimic now merges client betas consistently with MICRO (subject to BetaPolicy drops).
+						require.True(t, containsBetaToken(beta, "invalid-acceptance-beta-2099-01-01"))
 					}
 				}
 			})

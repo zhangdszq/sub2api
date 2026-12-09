@@ -211,22 +211,23 @@ func assertProtocolAuditWire(original, wire []byte, count bool) error {
 		}
 		start++
 	}
-	if len(blocks) <= start || blocks[len(blocks)-1].Get("text").String() != claudeCodeSystemPrompt {
-		return fmt.Errorf("existing MICRO identity tail changed")
+	if len(blocks) <= start || blocks[start].Get("text").String() != claudeCodeSystemPrompt {
+		return fmt.Errorf("MICRO identity block must sit at system[%d]", start)
 	}
+	clientStart := start + 1
 	originalSystem := gjson.GetBytes(original, "system")
 	clientBlocks := originalSystem.Array()
 	if originalSystem.Type == gjson.String {
 		encoded, _ := json.Marshal(map[string]string{"type": "text", "text": originalSystem.String()})
 		clientBlocks = []gjson.Result{gjson.ParseBytes(encoded)}
 	}
-	if len(blocks) != start+len(clientBlocks)+1 {
+	if len(blocks) != clientStart+len(clientBlocks) {
 		return fmt.Errorf("client system block count changed")
 	}
 	for i, block := range clientBlocks {
 		var a, b any
 		_ = json.Unmarshal([]byte(block.Raw), &a)
-		_ = json.Unmarshal([]byte(blocks[start+i].Raw), &b)
+		_ = json.Unmarshal([]byte(blocks[clientStart+i].Raw), &b)
 		if !reflect.DeepEqual(a, b) {
 			return fmt.Errorf("client system block %d changed (including cache marker)", i)
 		}
