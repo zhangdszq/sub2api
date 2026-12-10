@@ -14,6 +14,11 @@ import (
 // ClientSessionIDHeader is the explicit client sticky-session and response echo header.
 const ClientSessionIDHeader = openCodeSessionIDHeader
 
+// resolvedTraceSessionIDGinKey stores the gateway's resolved sticky session identifier
+// on gin.Context so downstream trace emitters (including error and local-validation paths)
+// can correlate requests even when the client did not send an explicit X-Session-Id header.
+const resolvedTraceSessionIDGinKey = "anytoken_resolved_trace_session_id"
+
 // maxPersistedSessionIDLength bounds the persisted client session identifier to the
 // usage_logs.session_id column width (VARCHAR(255)). Longer values are rejected so
 // distinct identifiers can never alias through truncation.
@@ -164,6 +169,40 @@ func ExtractClientSessionID(c *gin.Context) string {
 		}
 	}
 	return ""
+}
+
+// ResolveTraceSessionID returns the sanitized explicit client session ID when present,
+// falling back to the gateway's effective sticky session key (e.g. sessionHash derived
+// from metadata.user_id, prompt_cache_key, or content hash) or a previously stored
+// resolved session ID on gin.Context.
+//
+// Like ExtractClientSessionID, this feeds only usage/trace persistence and never changes
+// sticky routing or upstream request headers.
+func ResolveTraceSessionID(c *gin.Context, fallbackSessionKey string) string {
+	if explicit := ExtractClientSessionID(c); explicit != "" {
+		return explicit
+	}
+	if sid := sanitizeSessionID(fallbackSessionKey); sid != "" {
+		return sid
+	}
+	if c != nil {
+		if v, exists := c.Get(resolvedTraceSessionIDGinKey); exists && v != nil {
+			if stored, ok := v.(string); ok {
+				return sanitizeSessionID(stored)
+			}
+		}
+	}
+	return ""
+}
+
+// SetResolvedTraceSessionID stores the resolved trace session identifier on gin.Context
+// and returns it so subsequent usage and error trace emissions share one consistent value.
+func SetResolvedTraceSessionID(c *gin.Context, fallbackSessionKey string) string {
+	sid := ResolveTraceSessionID(c, fallbackSessionKey)
+	if c != nil && sid != "" {
+		c.Set(resolvedTraceSessionIDGinKey, sid)
+	}
+	return sid
 }
 
 // sanitizeSessionID normalizes a raw client-supplied session identifier for safe

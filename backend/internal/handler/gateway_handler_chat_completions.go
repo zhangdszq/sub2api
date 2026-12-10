@@ -192,6 +192,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		ClaudeCodeSessionID: service.ClaudeCodeSessionIDFromHeader(c),
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
+	service.SetResolvedTraceSessionID(c, sessionHash)
 	groupPlatform := effectiveAPIKeyPlatform(c, apiKey)
 	selectionSessionHash := sessionHash
 	if groupPlatform == service.PlatformGemini && selectionSessionHash != "" {
@@ -248,7 +249,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 					if fs.LastFailoverErr != nil && fs.LastFailoverErr.StatusCode > 0 {
 						status = fs.LastFailoverErr.StatusCode
 					}
-					service.EmitAnyTokenBlockedTrace(apiKey, nil, reqModel, c.ClientIP(), status, fs.SwitchCount, fs.BlockReason)
+					stickyBoundID, stickyHonored := fs.StickyTraceSnapshot(nil)
+					service.EmitAnyTokenErrorTraceWithSticky(apiKey, nil, nil, reqModel, c.ClientIP(), status, "", service.ResolveTraceSessionID(c, sessionHash), fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
 				}
 				if fs.LastFailoverErr != nil {
 					h.handleCCFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
@@ -259,6 +261,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		fs.RecordInitialStickyBoundAccountID(selection.StickyBoundAccountID)
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// 4. Acquire account concurrency slot
@@ -310,6 +313,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 
 		// 5. Forward request
+		attemptTraceMeta := fs.BuildSelectionTraceMeta(selection, reqModel)
+		service.RecordAnyTokenStickyTraceOnGinContext(c, attemptTraceMeta.StickyBoundAccountID, attemptTraceMeta.StickyHonored)
 		writerSizeBeforeForward := c.Writer.Size()
 		forwardBody := body
 		if channelMapping.Mapped {
@@ -355,7 +360,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
-			sessionID := service.ExtractClientSessionID(c)
+			sessionID := service.ResolveTraceSessionID(c, sessionHash)
 			stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContext(c.Request.Context()))
 			channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
 			dualPoolMeta := fs.BuildSelectionTraceMeta(selection, reqModel)
@@ -394,7 +399,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 					return
 				}
 				if fs.ApplyDualPoolRiskGate(account, failoverErr) || fs.RecordForbiddenAttempt(c.Request.Context(), h.gatewayService, account, failoverErr) {
-					service.EmitAnyTokenBlockedTrace(apiKey, account, reqModel, c.ClientIP(), failoverErr.StatusCode, fs.SwitchCount, fs.BlockReason)
+					stickyBoundID, stickyHonored := fs.StickyTraceSnapshot(account)
+					service.EmitAnyTokenErrorTraceWithSticky(apiKey, account, nil, reqModel, c.ClientIP(), failoverErr.StatusCode, service.ExtractUpstreamRequestID(failoverErr.ResponseHeaders), service.ResolveTraceSessionID(c, sessionHash), fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
 					setNoRetryHeaderIfApplicable(c, failoverErr.StatusCode, streamStarted, fs.Poison403Detected || fs.RiskGateTriggered)
 					h.handleCCFailoverExhausted(c, failoverErr, streamStarted)
 					return
@@ -405,7 +411,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 					continue
 				case FailoverExhausted:
 					if fs.RiskGateTriggered {
-						service.EmitAnyTokenBlockedTrace(apiKey, account, reqModel, c.ClientIP(), failoverErr.StatusCode, fs.SwitchCount, fs.BlockReason)
+						stickyBoundID, stickyHonored := fs.StickyTraceSnapshot(account)
+						service.EmitAnyTokenErrorTraceWithSticky(apiKey, account, nil, reqModel, c.ClientIP(), failoverErr.StatusCode, service.ExtractUpstreamRequestID(failoverErr.ResponseHeaders), service.ResolveTraceSessionID(c, sessionHash), fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
 					}
 					h.handleCCFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
 					return

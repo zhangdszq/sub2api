@@ -322,3 +322,132 @@ func TestAnyTokenRelaySourceAttributionRoundTrip(t *testing.T) {
 	require.Equal(t, "Pro", payload.SourceAccountPlan)
 	require.Equal(t, "PRO", payload.PoolTier)
 }
+
+func TestBuildAnyTokenTracePayload_StickyTelemetry(t *testing.T) {
+	acc := &Account{
+		ID:       42,
+		Name:     "ACC-POOL-155",
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			"anytoken_account_id": float64(155),
+		},
+	}
+	sid := "6o9q6qa53k08"
+	baseUsage := &UsageLog{
+		ID:        101,
+		RequestID: "req_sticky_1",
+		AccountID: acc.ID,
+		Account:   acc,
+		SessionID: &sid,
+		Model:     "claude-opus-5-5",
+	}
+
+	// 1. Cold start (no prior sticky binding) leaves sticky fields nil.
+	coldCtx := WithDualPoolTraceMeta(context.Background(), DualPoolTraceMeta{})
+	coldPayload := buildAnyTokenTracePayloadWithContext(coldCtx, baseUsage)
+	require.Equal(t, "6o9q6qa53k08", coldPayload.SessionID)
+	require.Nil(t, coldPayload.StickyBoundAccountID)
+	require.Nil(t, coldPayload.StickyBoundSourceAccountID)
+	require.Nil(t, coldPayload.StickyHonored)
+
+	// 2. Sticky hit populates StickyBoundAccountID, StickyBoundSourceAccountID, and StickyHonored=true.
+	hit := true
+	hitCtx := WithDualPoolTraceMeta(context.Background(), DualPoolTraceMeta{
+		StickyBoundAccountID: 42,
+		StickyHonored:        &hit,
+	})
+	hitPayload := buildAnyTokenTracePayloadWithContext(hitCtx, baseUsage)
+	require.NotNil(t, hitPayload.StickyBoundAccountID)
+	require.Equal(t, int64(42), *hitPayload.StickyBoundAccountID)
+	require.NotNil(t, hitPayload.StickyBoundSourceAccountID)
+	require.Equal(t, int64(155), *hitPayload.StickyBoundSourceAccountID)
+	require.NotNil(t, hitPayload.StickyHonored)
+	require.True(t, *hitPayload.StickyHonored)
+
+	// 3. Sticky miss populates StickyBoundAccountID=99 (old sub2api account) and StickyHonored=false,
+	// without incorrectly setting StickyBoundSourceAccountID to the current serving account.
+	miss := false
+	missCtx := WithDualPoolTraceMeta(context.Background(), DualPoolTraceMeta{
+		StickyBoundAccountID: 99,
+		StickyHonored:        &miss,
+	})
+	missPayload := buildAnyTokenTracePayloadWithContext(missCtx, baseUsage)
+	require.NotNil(t, missPayload.StickyBoundAccountID)
+	require.Equal(t, int64(99), *missPayload.StickyBoundAccountID)
+	require.Nil(t, missPayload.StickyBoundSourceAccountID)
+	require.NotNil(t, missPayload.StickyHonored)
+	require.False(t, *missPayload.StickyHonored)
+}
+
+func TestRelaySourceMeta_StickyTelemetryMerge(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	workerAccount := &Account{
+		ID:       7,
+		Name:     "ACC-POOL-027",
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			"anytoken_account_id": float64(27),
+		},
+	}
+	sgRelayAcc := &Account{
+		ID:       19,
+		Name:     "US-WORKER-01",
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeAPIKey,
+		Extra:    map[string]any{"anytoken_relay_node_code": "us-worker-01"},
+	}
+
+	buildRelayHeaders := func(workerBoundID int64, workerHonored *bool) http.Header {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		ctx := context.WithValue(context.Background(), trustedClaudeInjectionModeContextKey{}, "MICRO")
+		ctx = WithDualPoolTraceMeta(ctx, DualPoolTraceMeta{
+			StickyBoundAccountID: workerBoundID,
+			StickyHonored:        workerHonored,
+		})
+		WriteAnyTokenRelaySourceHeaders(ctx, c, workerAccount)
+		return rec.Header()
+	}
+
+	tTrue, tFalse := true, false
+
+	// Case A: SG hit + worker hit -> StickyHonored=true, StickyBoundSourceAccountID=27, StickyBoundAccountID=nil.
+	ctxA := WithDualPoolTraceMeta(context.Background(), DualPoolTraceMeta{
+		StickyBoundAccountID: 19,
+		StickyHonored:        &tTrue,
+	})
+	ctxA = WithAnyTokenTraceRelaySource(ctxA, sgRelayAcc, buildRelayHeaders(7, &tTrue))
+	pA := buildAnyTokenTracePayloadWithContext(ctxA, &UsageLog{ID: 1, AccountID: 19, Account: sgRelayAcc})
+	require.NotNil(t, pA.StickyHonored)
+	require.True(t, *pA.StickyHonored)
+	require.Nil(t, pA.StickyBoundAccountID)
+	require.NotNil(t, pA.StickyBoundSourceAccountID)
+	require.Equal(t, int64(27), *pA.StickyBoundSourceAccountID)
+
+	// Case B: SG hit + worker miss -> StickyHonored=false, neither gateway nor worker-local sub2api ID leaked.
+	ctxB := WithDualPoolTraceMeta(context.Background(), DualPoolTraceMeta{
+		StickyBoundAccountID: 19,
+		StickyHonored:        &tTrue,
+	})
+	ctxB = WithAnyTokenTraceRelaySource(ctxB, sgRelayAcc, buildRelayHeaders(5, &tFalse))
+	pB := buildAnyTokenTracePayloadWithContext(ctxB, &UsageLog{ID: 2, AccountID: 19, Account: sgRelayAcc})
+	require.NotNil(t, pB.StickyHonored)
+	require.False(t, *pB.StickyHonored)
+	require.Nil(t, pB.StickyBoundAccountID)
+	require.Nil(t, pB.StickyBoundSourceAccountID)
+
+	// Case C: SG miss + worker hit -> SG miss (false) must NOT be overwritten by worker hit.
+	ctxC := WithDualPoolTraceMeta(context.Background(), DualPoolTraceMeta{
+		StickyBoundAccountID: 20,
+		StickyHonored:        &tFalse,
+	})
+	ctxC = WithAnyTokenTraceRelaySource(ctxC, sgRelayAcc, buildRelayHeaders(7, &tTrue))
+	pC := buildAnyTokenTracePayloadWithContext(ctxC, &UsageLog{ID: 3, AccountID: 19, Account: sgRelayAcc})
+	require.NotNil(t, pC.StickyHonored)
+	require.False(t, *pC.StickyHonored)
+	require.NotNil(t, pC.StickyBoundAccountID)
+	require.Equal(t, int64(20), *pC.StickyBoundAccountID)
+}

@@ -23,8 +23,8 @@ type dualPoolTraceMetaContextKeyType struct{}
 
 var dualPoolTraceMetaContextKey = dualPoolTraceMetaContextKeyType{}
 
-// DualPoolTraceMeta carries per-request dual-pool scheduling telemetry from the
-// gateway handler loop into the AnyToken trace emitter.
+// DualPoolTraceMeta carries per-request dual-pool and sticky-session scheduling
+// telemetry from the gateway handler loop into the AnyToken trace emitter.
 type DualPoolTraceMeta struct {
 	FailoverCount        int
 	IsOverflow           bool
@@ -33,6 +33,8 @@ type DualPoolTraceMeta struct {
 	BackupTierRestricted bool
 	RiskGateBlocked      bool
 	BlockReason          string
+	StickyBoundAccountID int64
+	StickyHonored        *bool
 }
 
 // WithDualPoolRiskGateConstraint attaches or tightens a dual-pool tier access

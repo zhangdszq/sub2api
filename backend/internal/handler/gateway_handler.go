@@ -368,11 +368,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	// 判断是否真的绑定了粘性会话：有 sessionKey 且已经绑定到某个账号
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
+	traceSessionFallback := sessionHash
+	if traceSessionFallback == "" {
+		traceSessionFallback = sessionKey
+	}
+	service.SetResolvedTraceSessionID(c, traceSessionFallback)
 
 	var pendingSession *service.AccountSelectionResult
 	defer func() { pendingSession.FinishSession(false) }()
 	if platform == service.PlatformGemini {
 		fs := NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession)
+		fs.RecordInitialStickyBoundAccountID(sessionBoundAccountID)
 
 		// 单账号分组首次 503 就不设模型限流标记，避免设 29s 限流导致后续请求连续快速失败；
 		// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
@@ -430,6 +436,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			fs.RecordInitialStickyBoundAccountID(selection.StickyBoundAccountID)
 			setOpsSelectedAccount(c, account.ID, account.Platform)
 
 			// 检查请求拦截（预热请求、SUGGESTION MODE等）
@@ -606,10 +613,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
 			// ForceCacheBilling 提前拍成标量，避免 worker 闭包保活 failover 状态里的响应体。
 			forceCacheBilling := fs.ForceCacheBilling
+			dualPoolMeta := fs.BuildSelectionTraceMeta(selection, reqModel)
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
-			sessionID := service.ExtractClientSessionID(c)
+			sessionID := service.ResolveTraceSessionID(c, traceSessionFallback)
 			channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+				ctx = service.WithDualPoolTraceMeta(ctx, dualPoolMeta)
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 					Result:             result,
 					QuotaPlatform:      quotaPlatform,
@@ -660,6 +669,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	for {
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
+		if !fallbackUsed {
+			fs.RecordInitialStickyBoundAccountID(sessionBoundAccountID)
+		}
 		retryWithFallback := false
 
 		for {
@@ -719,7 +731,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					failoverClientGone(c)
 					return
 				default: // FailoverExhausted
-					sessionID := service.ExtractClientSessionID(c)
+					sessionID := service.ResolveTraceSessionID(c, traceSessionFallback)
+					stickyBoundID, stickyHonored := fs.StickyTraceSnapshot(nil)
 					upstreamReqID := ""
 					if fs.LastFailoverErr != nil {
 						upstreamReqID = service.ExtractUpstreamRequestID(fs.LastFailoverErr.ResponseHeaders)
@@ -729,9 +742,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						if fs.LastFailoverErr != nil && fs.LastFailoverErr.StatusCode > 0 {
 							status = fs.LastFailoverErr.StatusCode
 						}
-						service.EmitAnyTokenErrorTrace(currentAPIKey, nil, reqModel, c.ClientIP(), status, upstreamReqID, sessionID, fs.SwitchCount, fs.BlockReason, true)
+						service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, nil, nil, reqModel, c.ClientIP(), status, upstreamReqID, sessionID, fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
 					} else if fs.LastFailoverErr != nil && upstreamReqID != "" {
-						service.EmitAnyTokenErrorTrace(currentAPIKey, nil, reqModel, c.ClientIP(), fs.LastFailoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, "", false)
+						service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, nil, nil, reqModel, c.ClientIP(), fs.LastFailoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, "", false, stickyBoundID, stickyHonored)
 					}
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
@@ -742,6 +755,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			fs.RecordInitialStickyBoundAccountID(selection.StickyBoundAccountID)
 			setOpsSelectedAccount(c, account.ID, account.Platform)
 
 			// [DEBUG-STICKY] 打印账号选择结果
@@ -907,9 +921,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				attemptedAccountIDs = append(attemptedAccountIDs, account.ID)
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
+			attemptTraceMeta := fs.BuildSelectionTraceMeta(selection, reqModel)
+			service.RecordAnyTokenStickyTraceOnGinContext(c, attemptTraceMeta.StickyBoundAccountID, attemptTraceMeta.StickyHonored)
 			writerSizeBeforeForward := c.Writer.Size()
 			if writerSizeBeforeForward <= 0 {
-				service.WriteAnyTokenRelaySourceHeaders(requestCtx, c, account)
+				service.WriteAnyTokenRelaySourceHeaders(service.WithDualPoolTraceMeta(requestCtx, attemptTraceMeta), c, account)
 			}
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
@@ -958,7 +974,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				forceCacheBilling := fs.ForceCacheBilling
 				dualPoolMeta := fs.BuildSelectionTraceMeta(selection, reqModel)
 				quotaPlatform := service.QuotaPlatform(c.Request.Context(), currentAPIKey)
-				sessionID := service.ExtractClientSessionID(c)
+				sessionID := service.ResolveTraceSessionID(c, traceSessionFallback)
 				channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
 				h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 					ctx = service.WithDualPoolTraceMeta(ctx, dualPoolMeta)
@@ -1049,13 +1065,14 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
-					sessionID := service.ExtractClientSessionID(c)
+					sessionID := service.ResolveTraceSessionID(c, traceSessionFallback)
+					stickyBoundID, stickyHonored := fs.StickyTraceSnapshot(account)
 					upstreamReqID := service.ExtractUpstreamRequestID(failoverErr.ResponseHeaders)
 					relaySource := service.ExtractAnyTokenRelaySourceFromHeaders(account, failoverErr.ResponseHeaders)
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
 					if c.Writer.Size() != writerSizeBeforeForward {
 						if upstreamReqID != "" {
-							service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, relaySource, reqModel, c.ClientIP(), failoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, "", false)
+							service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, account, relaySource, reqModel, c.ClientIP(), failoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, "", false, stickyBoundID, stickyHonored)
 						}
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
@@ -1067,7 +1084,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							zap.String("block_reason", fs.BlockReason),
 							zap.Bool("poison_403_detected", fs.Poison403Detected),
 						)
-						service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, relaySource, reqModel, c.ClientIP(), failoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, fs.BlockReason, true)
+						service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, account, relaySource, reqModel, c.ClientIP(), failoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
 						setNoRetryHeaderIfApplicable(c, failoverErr.StatusCode, streamStarted, fs.Poison403Detected || fs.RiskGateTriggered)
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted)
 						return
@@ -1084,9 +1101,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						finalUpstreamID := service.ExtractUpstreamRequestID(finalErr.ResponseHeaders)
 						finalRelaySource := service.ExtractAnyTokenRelaySourceFromHeaders(account, finalErr.ResponseHeaders)
 						if fs.RiskGateTriggered {
-							service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, finalRelaySource, reqModel, c.ClientIP(), finalErr.StatusCode, finalUpstreamID, sessionID, fs.SwitchCount, fs.BlockReason, true)
+							service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, account, finalRelaySource, reqModel, c.ClientIP(), finalErr.StatusCode, finalUpstreamID, sessionID, fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
 						} else if finalUpstreamID != "" {
-							service.EmitAnyTokenErrorTraceWithSource(currentAPIKey, account, finalRelaySource, reqModel, c.ClientIP(), finalErr.StatusCode, finalUpstreamID, sessionID, fs.SwitchCount, "", false)
+							service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, account, finalRelaySource, reqModel, c.ClientIP(), finalErr.StatusCode, finalUpstreamID, sessionID, fs.SwitchCount, "", false, stickyBoundID, stickyHonored)
 						}
 						h.handleFailoverExhausted(c, finalErr, account.Platform, streamStarted)
 						return

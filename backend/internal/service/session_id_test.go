@@ -241,3 +241,21 @@ func TestApplyAnyTokenRelaySessionHeader_TrustedRelayOnly(t *testing.T) {
 	applyAnyTokenRelaySessionHeader(c, nonRelayCustom, thirdPartyReq)
 	require.Empty(t, thirdPartyReq.Header.Get(ClientSessionIDHeader))
 }
+
+func TestResolveTraceSessionID_ExplicitHeaderPrecedesFallback(t *testing.T) {
+	c := newSessionHeaderContext(t, map[string]string{"X-Session-Id": "explicit-sid-1"})
+	require.Equal(t, "explicit-sid-1", ResolveTraceSessionID(c, "6o9q6qa53k08"))
+	require.Equal(t, "explicit-sid-1", SetResolvedTraceSessionID(c, "6o9q6qa53k08"))
+	require.Equal(t, "explicit-sid-1", ResolveTraceSessionID(c, ""))
+}
+
+func TestResolveTraceSessionID_FallsBackToSessionHashAndGinContext(t *testing.T) {
+	c := newSessionHeaderContext(t, nil)
+	require.Equal(t, "", ExtractClientSessionID(c))
+	require.Equal(t, "6o9q6qa53k08", SetResolvedTraceSessionID(c, "  6o9q6qa53k08  "))
+	require.Equal(t, "6o9q6qa53k08", ResolveTraceSessionID(c, ""))
+	// Direct fallback beats invalid CRLF values and ignores control-char injections.
+	cBad := newSessionHeaderContext(t, nil)
+	require.Equal(t, "", SetResolvedTraceSessionID(cBad, "bad\r\nhash"))
+	require.Equal(t, "", ResolveTraceSessionID(cBad, ""))
+}

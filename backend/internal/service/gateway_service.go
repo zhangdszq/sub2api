@@ -671,12 +671,14 @@ func (p *AccountWaitPlan) Release() {
 }
 
 type AccountSelectionResult struct {
-	sessionReservation  *sessionReservation
-	ProCapacityFallback bool // A preferred Pro candidate was unavailable during this selection.
-	Account             *Account
-	Acquired            bool
-	ReleaseFunc         func()
-	WaitPlan            *AccountWaitPlan // nil means no wait allowed
+	sessionReservation   *sessionReservation
+	ProCapacityFallback  bool // A preferred Pro candidate was unavailable during this selection.
+	Account              *Account
+	Acquired             bool
+	ReleaseFunc          func()
+	WaitPlan             *AccountWaitPlan // nil means no wait allowed
+	StickyBoundAccountID int64            // Sub2API account ID bound in sticky cache before selection (0 if cold start)
+	StickyHonored        bool             // True when StickyBoundAccountID > 0 && Account.ID == StickyBoundAccountID
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的

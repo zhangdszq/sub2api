@@ -33,6 +33,7 @@ const (
 	AnyTokenRequestCountTokens    = "count_tokens"
 	anyTokenIngressTraceKey       = "anytoken_ingress_trace"
 	anyTokenRelaySourceGinKey     = "anytoken_relay_source_meta"
+	anyTokenStickyTraceGinKey     = "anytoken_sticky_trace_meta"
 	anyTokenQueueSize             = 16384
 	anyTokenWorkerCount           = 8
 	maxAnyTokenUpstreamID         = 128
@@ -47,14 +48,21 @@ type anyTokenTraceRelaySourceContextKey struct{}
 // control-plane traces identify the exact underlying Claude account while never exposing
 // internal headers to external clients.
 type AnyTokenRelaySourceMeta struct {
-	AccountID        *int64 `json:"account_id,omitempty"`
-	AccountCode      string `json:"account_code,omitempty"`
-	AccountEmail     string `json:"account_email,omitempty"`
-	AccountPlan      string `json:"account_plan,omitempty"`
-	EgressIP         string `json:"egress_ip,omitempty"`
-	Region           string `json:"region,omitempty"`
-	PoolTier         string `json:"pool_tier,omitempty"`
-	Sub2ApiAccountID int64  `json:"sub2api_account_id,omitempty"`
+	AccountID                  *int64 `json:"account_id,omitempty"`
+	AccountCode                string `json:"account_code,omitempty"`
+	AccountEmail               string `json:"account_email,omitempty"`
+	AccountPlan                string `json:"account_plan,omitempty"`
+	EgressIP                   string `json:"egress_ip,omitempty"`
+	Region                     string `json:"region,omitempty"`
+	PoolTier                   string `json:"pool_tier,omitempty"`
+	Sub2ApiAccountID           int64  `json:"sub2api_account_id,omitempty"`
+	StickyBoundSourceAccountID *int64 `json:"sticky_bound_source_account_id,omitempty"`
+	StickyHonored              *bool  `json:"sticky_honored,omitempty"`
+}
+
+type anyTokenStickyTraceMeta struct {
+	boundAccountID int64
+	honored        *bool
 }
 
 func buildAnyTokenRelaySourceMeta(account *Account) *AnyTokenRelaySourceMeta {
@@ -118,6 +126,14 @@ func WriteAnyTokenRelaySourceHeaders(ctx context.Context, c *gin.Context, accoun
 	meta := buildAnyTokenRelaySourceMeta(account)
 	if meta == nil {
 		return
+	}
+	if dualMeta, ok := DualPoolTraceMetaFromContext(ctx); ok && dualMeta.StickyHonored != nil {
+		honored := *dualMeta.StickyHonored
+		meta.StickyHonored = &honored
+		if honored && meta.AccountID != nil && *meta.AccountID > 0 {
+			srcBoundID := *meta.AccountID
+			meta.StickyBoundSourceAccountID = &srcBoundID
+		}
 	}
 	encodedJSON, err := json.Marshal(meta)
 	if err != nil {
@@ -208,6 +224,45 @@ func AnyTokenRelaySourceFromGinContext(c *gin.Context) *AnyTokenRelaySourceMeta 
 	return meta
 }
 
+// RecordAnyTokenStickyTraceOnGinContext stores the current attempt's sticky-session
+// decision on gin.Context so error-trace emission paths (e.g. EmitAnyTokenForwardError)
+// carry accurate sticky telemetry without widening every error-handler signature.
+func RecordAnyTokenStickyTraceOnGinContext(c *gin.Context, boundAccountID int64, honored *bool) {
+	if c == nil {
+		return
+	}
+	if boundAccountID <= 0 && honored == nil {
+		c.Set(anyTokenStickyTraceGinKey, anyTokenStickyTraceMeta{})
+		return
+	}
+	var honoredCopy *bool
+	if honored != nil {
+		v := *honored
+		honoredCopy = &v
+	}
+	c.Set(anyTokenStickyTraceGinKey, anyTokenStickyTraceMeta{
+		boundAccountID: boundAccountID,
+		honored:        honoredCopy,
+	})
+}
+
+// AnyTokenStickyTraceFromGinContext reads stored sticky-session telemetry from gin.Context.
+func AnyTokenStickyTraceFromGinContext(c *gin.Context) (int64, *bool) {
+	if c == nil {
+		return 0, nil
+	}
+	v, ok := c.Get(anyTokenStickyTraceGinKey)
+	if !ok {
+		return 0, nil
+	}
+	meta, _ := v.(anyTokenStickyTraceMeta)
+	if meta.honored == nil {
+		return meta.boundAccountID, nil
+	}
+	honoredCopy := *meta.honored
+	return meta.boundAccountID, &honoredCopy
+}
+
 func applyRelaySourceToTracePayload(payload *AnyTokenTracePayload, src *AnyTokenRelaySourceMeta) {
 	if payload == nil || src == nil {
 		return
@@ -233,6 +288,26 @@ func applyRelaySourceToTracePayload(payload *AnyTokenTracePayload, src *AnyToken
 	}
 	if src.PoolTier != "" {
 		payload.PoolTier = src.PoolTier
+	}
+	if src.StickyHonored != nil {
+		// Keep a gateway-level sticky miss (false) intact even if the new relay worker
+		// happened to hit a local binding; otherwise adopt the worker's underlying
+		// Claude account sticky outcome and clear gateway-local sub2api bound IDs so
+		// control-plane resolvers never mix worker and gateway ID spaces.
+		if payload.StickyHonored == nil || *payload.StickyHonored {
+			honored := *src.StickyHonored
+			payload.StickyHonored = &honored
+			payload.StickyBoundAccountID = nil
+			if src.StickyBoundSourceAccountID != nil && *src.StickyBoundSourceAccountID > 0 {
+				id := *src.StickyBoundSourceAccountID
+				payload.StickyBoundSourceAccountID = &id
+			} else if honored && payload.SourceAccountID != nil && *payload.SourceAccountID > 0 {
+				id := *payload.SourceAccountID
+				payload.StickyBoundSourceAccountID = &id
+			} else {
+				payload.StickyBoundSourceAccountID = nil
+			}
+		}
 	}
 }
 
@@ -295,14 +370,17 @@ type AnyTokenTracePayload struct {
 	ClientIP            string  `json:"client_ip,omitempty"`
 	StatusCode          int     `json:"status_code"`
 	StatusText          string  `json:"status_text"`
-	PoolTier            string  `json:"pool_tier,omitempty"`
-	IsOverflow          bool    `json:"is_overflow,omitempty"`
-	IsOpusDedicated     bool    `json:"is_opus_dedicated,omitempty"`
-	FailoverCount       int     `json:"failover_count,omitempty"`
-	BackupRestricted    *bool   `json:"backup_tier_restricted,omitempty"`
-	RiskGateBlocked     bool    `json:"risk_gate_blocked,omitempty"`
-	BlockReason         string  `json:"block_reason,omitempty"`
-	CalledAt            string  `json:"called_at"`
+	PoolTier                   string  `json:"pool_tier,omitempty"`
+	IsOverflow                 bool    `json:"is_overflow,omitempty"`
+	IsOpusDedicated            bool    `json:"is_opus_dedicated,omitempty"`
+	FailoverCount              int     `json:"failover_count,omitempty"`
+	BackupRestricted           *bool   `json:"backup_tier_restricted,omitempty"`
+	RiskGateBlocked            bool    `json:"risk_gate_blocked,omitempty"`
+	BlockReason                string  `json:"block_reason,omitempty"`
+	StickyBoundAccountID       *int64  `json:"sticky_bound_account_id,omitempty"`
+	StickyBoundSourceAccountID *int64  `json:"sticky_bound_source_account_id,omitempty"`
+	StickyHonored              *bool   `json:"sticky_honored,omitempty"`
+	CalledAt                   string  `json:"called_at"`
 
 	GatewayValidationRejected bool   `json:"gateway_validation_rejected,omitempty"`
 	RequestKind               string `json:"request_kind,omitempty"`
@@ -507,7 +585,7 @@ func emitAnyTokenLocalValidationError(c *gin.Context, apiKey *APIKey, model, req
 		TraceID:                   id,
 		GatewayValidationRejected: true,
 		RequestKind:               requestKind,
-		SessionID:                 sanitizeSessionID(ExtractClientSessionID(c)),
+		SessionID:                 ResolveTraceSessionID(c, ""),
 		Model:                     strings.TrimSpace(model),
 		ClientIP:                  c.ClientIP(),
 		FailoverCount:             failoverCount,
@@ -533,7 +611,8 @@ func EmitAnyTokenForwardError(c *gin.Context, apiKey *APIKey, account *Account, 
 		if status < http.StatusBadRequest {
 			status = http.StatusBadGateway
 		}
-		EmitAnyTokenErrorTraceWithSource(apiKey, account, AnyTokenRelaySourceFromGinContext(c), model, c.ClientIP(), status, upstreamID, ExtractClientSessionID(c), failoverCount, "", false)
+		stickyBoundID, stickyHonored := AnyTokenStickyTraceFromGinContext(c)
+		EmitAnyTokenErrorTraceWithSticky(apiKey, account, AnyTokenRelaySourceFromGinContext(c), model, c.ClientIP(), status, upstreamID, ResolveTraceSessionID(c, ""), failoverCount, "", false, stickyBoundID, stickyHonored)
 	}
 }
 
@@ -575,6 +654,26 @@ func EmitAnyTokenErrorTraceWithSource(
 	failoverCount int,
 	blockReason string,
 	riskGateBlocked bool,
+) {
+	EmitAnyTokenErrorTraceWithSticky(apiKey, account, relaySource, model, clientIP, statusCode, upstreamRequestID, sessionID, failoverCount, blockReason, riskGateBlocked, 0, nil)
+}
+
+// EmitAnyTokenErrorTraceWithSticky is like EmitAnyTokenErrorTraceWithSource and additionally
+// attaches sticky-session routing telemetry (sticky_bound_account_id / sticky_honored).
+func EmitAnyTokenErrorTraceWithSticky(
+	apiKey *APIKey,
+	account *Account,
+	relaySource *AnyTokenRelaySourceMeta,
+	model string,
+	clientIP string,
+	statusCode int,
+	upstreamRequestID string,
+	sessionID string,
+	failoverCount int,
+	blockReason string,
+	riskGateBlocked bool,
+	stickyBoundAccountID int64,
+	stickyHonored *bool,
 ) {
 	e := getAnyTokenEmitter()
 	if e == nil {
@@ -641,8 +740,27 @@ func EmitAnyTokenErrorTraceWithSource(
 			}
 		}
 	}
+	applyStickyTraceMetaToPayload(&payload, stickyBoundAccountID, stickyHonored)
 	applyRelaySourceToTracePayload(&payload, relaySource)
 	e.enqueueErrorTrace(payload)
+}
+
+func applyStickyTraceMetaToPayload(payload *AnyTokenTracePayload, boundAccountID int64, honored *bool) {
+	if payload == nil {
+		return
+	}
+	if boundAccountID > 0 {
+		id := boundAccountID
+		payload.StickyBoundAccountID = &id
+	}
+	if honored != nil {
+		v := *honored
+		payload.StickyHonored = &v
+		if v && payload.SourceAccountID != nil && *payload.SourceAccountID > 0 {
+			srcID := *payload.SourceAccountID
+			payload.StickyBoundSourceAccountID = &srcID
+		}
+	}
 }
 
 func (p *AnyTokenTracePayload) setErrorAPIKey(key *APIKey) {
@@ -1012,6 +1130,9 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 		BackupRestricted:    backupRestricted,
 		BlockReason:         "",
 		CalledAt:            calledAt.UTC().Format(time.RFC3339),
+	}
+	if hasMeta {
+		applyStickyTraceMetaToPayload(&payload, meta.StickyBoundAccountID, meta.StickyHonored)
 	}
 	applyRelaySourceToTracePayload(&payload, AnyTokenTraceRelaySourceFromContext(ctx))
 	return payload

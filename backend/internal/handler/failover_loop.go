@@ -162,6 +162,11 @@ type FailoverState struct {
 	forbiddenAccountIDs []int64
 	firstForbiddenSig   string
 	Poison403Detected   bool
+
+	// 请求入口观测到的粘性绑定快照（仅首次记录生效，跨 failover 重试保持不变，
+	// 避免首轮冷启动在第 1 次尝试写绑定后第 2 次 failover 被误判为粘性未命中）。
+	stickyBoundObserved  bool
+	stickyBoundAccountID int64
 }
 
 // NewFailoverState 创建 failover 状态
@@ -220,6 +225,34 @@ func (s *FailoverState) SelectionContext(ctx context.Context) context.Context {
 	return service.WithDualPoolRiskGateConstraint(ctx, *s.RiskGateConstraint)
 }
 
+// RecordInitialStickyBoundAccountID records the sticky-session bound account ID
+// observed at request ingress (0 means cold start / no prior binding). Only the
+// first call takes effect so failover retries cannot distort initial sticky state.
+func (s *FailoverState) RecordInitialStickyBoundAccountID(boundAccountID int64) {
+	if s == nil || s.stickyBoundObserved {
+		return
+	}
+	s.stickyBoundObserved = true
+	if boundAccountID > 0 {
+		s.stickyBoundAccountID = boundAccountID
+	}
+}
+
+// StickyTraceSnapshot returns the initial sticky bound account ID and whether
+// finalAccount honored that binding (nil when no prior sticky binding existed or
+// when no serving account was selected).
+func (s *FailoverState) StickyTraceSnapshot(finalAccount *service.Account) (int64, *bool) {
+	if s == nil || s.stickyBoundAccountID <= 0 {
+		return 0, nil
+	}
+	boundID := s.stickyBoundAccountID
+	if finalAccount == nil {
+		return boundID, nil
+	}
+	honored := finalAccount.ID == boundID
+	return boundID, &honored
+}
+
 // BuildDualPoolTraceMeta produces accurate trace telemetry for a completed
 // (HTTP 200) forward. Mid-request risk-gate triggers that later succeeded on
 // another same-tier account are NEVER reported as risk_gate_blocked.
@@ -241,11 +274,23 @@ func (s *FailoverState) BuildSelectionTraceMeta(selection *service.AccountSelect
 	restricted := false
 	switches := 0
 	triggered := false
+	var stickyBoundID int64
+	var stickyHonored *bool
 	if s != nil {
 		switches = s.SwitchCount
 		triggered = s.RiskGateTriggered
 		usedBackup = usedBackup || s.failedPrimaryAttempt
 		restricted = s.RiskGateConstraint != nil && s.RiskGateConstraint.BlockBackupTier
+		if s.stickyBoundObserved {
+			stickyBoundID, stickyHonored = s.StickyTraceSnapshot(account)
+		}
+	}
+	if (s == nil || !s.stickyBoundObserved) && selection != nil && selection.StickyBoundAccountID > 0 {
+		stickyBoundID = selection.StickyBoundAccountID
+		if account != nil {
+			honored := account.ID == stickyBoundID
+			stickyHonored = &honored
+		}
 	}
 	return service.DualPoolTraceMeta{
 		FailoverCount:        switches,
@@ -254,6 +299,8 @@ func (s *FailoverState) BuildSelectionTraceMeta(selection *service.AccountSelect
 		IsOpusDedicated:      isDedicated,
 		RiskGateTriggered:    triggered,
 		RiskGateBlocked:      false,
+		StickyBoundAccountID: stickyBoundID,
+		StickyHonored:        stickyHonored,
 	}
 }
 

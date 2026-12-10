@@ -1040,3 +1040,45 @@ func TestFailoverClientGone(t *testing.T) {
 		require.False(t, failoverClientGone(nil))
 	})
 }
+
+func TestFailoverState_StickyTraceSnapshotAcrossFailover(t *testing.T) {
+	t.Run("冷启动首次尝试后 failover 不误判为粘性未命中", func(t *testing.T) {
+		fs := NewFailoverState(3, false)
+		fs.RecordInitialStickyBoundAccountID(0)
+		// 模拟第 1 次尝试写绑定到账号 64 后失败，第 2 次选号从缓存看到 64 并改选 80。
+		fs.RecordInitialStickyBoundAccountID(64)
+		meta := fs.BuildSelectionTraceMeta(&service.AccountSelectionResult{
+			Account:              &service.Account{ID: 80},
+			StickyBoundAccountID: 64,
+			StickyHonored:        false,
+		}, "claude-opus-5-5")
+		require.Equal(t, int64(0), meta.StickyBoundAccountID)
+		require.Nil(t, meta.StickyHonored)
+	})
+
+	t.Run("已有绑定且命中原号记为 honored=true", func(t *testing.T) {
+		fs := NewFailoverState(3, true)
+		fs.RecordInitialStickyBoundAccountID(64)
+		meta := fs.BuildSelectionTraceMeta(&service.AccountSelectionResult{
+			Account:              &service.Account{ID: 64},
+			StickyBoundAccountID: 64,
+			StickyHonored:        true,
+		}, "claude-opus-5-5")
+		require.Equal(t, int64(64), meta.StickyBoundAccountID)
+		require.NotNil(t, meta.StickyHonored)
+		require.True(t, *meta.StickyHonored)
+	})
+
+	t.Run("已有绑定 failover 切走即使缓存已清仍记为 honored=false", func(t *testing.T) {
+		fs := NewFailoverState(3, true)
+		fs.RecordInitialStickyBoundAccountID(64)
+		meta := fs.BuildSelectionTraceMeta(&service.AccountSelectionResult{
+			Account:              &service.Account{ID: 80},
+			StickyBoundAccountID: 0, // 模拟第 1 次失败后 Redis 粘性键被清理
+			StickyHonored:        false,
+		}, "claude-opus-5-5")
+		require.Equal(t, int64(64), meta.StickyBoundAccountID)
+		require.NotNil(t, meta.StickyHonored)
+		require.False(t, *meta.StickyHonored)
+	})
+}

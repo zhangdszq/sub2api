@@ -132,6 +132,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 	var (
 		waitQueues        accountWaitQueues
+		stickyAccountID   int64
 		stickyHit         bool
 		legacyFallback    bool
 		capacityFallback  dualPoolCapacityFallback
@@ -141,7 +142,15 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		channelRestricted func(*Account) bool
 	)
 	defer func() {
-		if selection == nil || selection.Account == nil || stickyHit {
+		if selection == nil || selection.Account == nil {
+			return
+		}
+		if stickyAccountID == 0 && stickyHit {
+			stickyAccountID = selection.Account.ID
+		}
+		selection.StickyBoundAccountID = stickyAccountID
+		selection.StickyHonored = stickyAccountID > 0 && selection.Account.ID == stickyAccountID
+		if stickyHit {
 			return
 		}
 		if legacyFallback || capacityFallback.appliesTo(selection.Account, requestedModel) {
@@ -188,7 +197,6 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
 	}
 
-	var stickyAccountID int64
 	var stickySource string
 	if prefetch := prefetchedStickyAccountIDFromContext(ctx, groupID); prefetch > 0 {
 		stickyAccountID = prefetch
