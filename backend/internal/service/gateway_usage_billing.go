@@ -906,6 +906,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		ctx = WithAnyTokenTraceUpstreamRequestID(ctx, traceUpstreamID)
 	}
 	ctx = WithAnyTokenTraceRelaySource(ctx, account, result.UpstreamHeaders)
+	ctx = WithAnyTokenTraceUpstreamProof(ctx, result)
 
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {

@@ -896,6 +896,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	WriteAnyTokenUpstreamProofHeaders(ctx, c, account, resp.Header)
 
 	// 设置SSE响应头
 	c.Header("Content-Type", "text/event-stream")
@@ -1810,6 +1811,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	body = restoreCompositeClientModel(ctx, body)
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	WriteAnyTokenUpstreamProofHeaders(ctx, c, account, resp.Header)
 
 	contentType := "application/json"
 	if s.cfg != nil && !s.cfg.Security.ResponseHeaders.Enabled {

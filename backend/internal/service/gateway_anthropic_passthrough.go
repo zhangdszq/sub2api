@@ -451,6 +451,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	WriteAnyTokenUpstreamProofHeaders(ctx, c, account, resp.Header)
 
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
@@ -965,6 +966,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	WriteAnyTokenUpstreamProofHeaders(ctx, c, account, resp.Header)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "application/json"
@@ -1002,12 +1004,16 @@ func writeAnthropicPassthroughResponseHeaders(dst http.Header, src http.Header, 
 
 func writeAnthropicResponseIDs(dst, src http.Header, filter *responseheaders.CompiledHeaderFilter) {
 	requestID := extractUpstreamRequestID(src)
-	for _, name := range []string{"request-id", "x-request-id", "X-Upstream-Request-Id", "Anthropic-Organization-Id"} {
+	cfRay := firstNonEmpty(strings.TrimSpace(src.Get(AnyTokenUpstreamCfRayHeader)), strings.TrimSpace(src.Get("cf-ray")))
+	for _, name := range []string{"request-id", "x-request-id", "X-Upstream-Request-Id", "Anthropic-Organization-Id", AnyTokenUpstreamCfRayHeader} {
 		value := requestID
-		if name == "Anthropic-Organization-Id" {
+		switch name {
+		case "Anthropic-Organization-Id":
 			value = strings.TrimSpace(src.Get(name))
+		case AnyTokenUpstreamCfRayHeader:
+			value = cfRay
 		}
-		// A retry can reach a different organization before the first byte is written.
+		// A retry can reach a different organization or edge PoP before the first byte is written.
 		if value == "" || filter.IsRemoved(name) {
 			dst.Del(name)
 		} else {

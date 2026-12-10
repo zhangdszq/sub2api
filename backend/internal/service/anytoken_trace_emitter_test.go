@@ -451,3 +451,96 @@ func TestRelaySourceMeta_StickyTelemetryMerge(t *testing.T) {
 	require.NotNil(t, pC.StickyBoundAccountID)
 	require.Equal(t, int64(20), *pC.StickyBoundAccountID)
 }
+
+func TestUpstreamProof_DirectAndRelayPropagation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	workerAccount := &Account{
+		ID:       7,
+		Name:     "ACC-POOL-202",
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			"anytoken_account_id":   float64(202),
+			"anytoken_account_code": "ACC-POOL-202",
+		},
+	}
+	sgRelayAcc := &Account{
+		ID:       19,
+		Name:     "US-WORKER-01",
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeAPIKey,
+		Extra:    map[string]any{"anytoken_relay_node_code": "us-worker-01"},
+	}
+
+	// Step 1: US Worker receives Anthropic native headers and writes relay response headers to SG.
+	anthropicHeaders := http.Header{
+		"Request-Id":                               {"req_011CPROOF"},
+		"Cf-Ray":                                   {"9a1b2c3d4e5f6789-BKK"},
+		"Anthropic-Organization-Id":                {"8f2a4c1b-1111-2222-3333-444455559c1d"},
+		"Anthropic-Ratelimit-Unified-5h-Utilization": {"0.145"},
+		"Anthropic-Ratelimit-Unified-5h-Reset":     {"1796889600"},
+		"Anthropic-Ratelimit-Unified-7d-Utilization": {"1.05"},
+		"Anthropic-Ratelimit-Unified-7d-Reset":     {"1797494400000"},
+	}
+
+	workerRec := httptest.NewRecorder()
+	workerC, _ := gin.CreateTestContext(workerRec)
+	workerC.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	relayCtx := context.WithValue(context.Background(), trustedClaudeInjectionModeContextKey{}, "MICRO")
+	WriteAnyTokenRelaySourceHeaders(relayCtx, workerC, workerAccount)
+	writeAnthropicPassthroughResponseHeaders(workerRec.Header(), anthropicHeaders, nil)
+	WriteAnyTokenUpstreamProofHeaders(relayCtx, workerC, workerAccount, anthropicHeaders)
+
+	workerRespHeaders := workerRec.Header()
+	require.Equal(t, "9a1b2c3d4e5f6789-BKK", workerRespHeaders.Get(AnyTokenUpstreamCfRayHeader))
+	require.Equal(t, "0.145", workerRespHeaders.Get(AnyTokenRelayRL5hUtilHeader))
+	require.Equal(t, "1796889600", workerRespHeaders.Get(AnyTokenRelayRL5hResetHeader))
+	require.Equal(t, "1.05", workerRespHeaders.Get(AnyTokenRelayRL7dUtilHeader))
+	require.Equal(t, "1797494400000", workerRespHeaders.Get(AnyTokenRelayRL7dResetHeader))
+	require.Empty(t, workerRespHeaders.Get(AnyTokenAccountCodeHeader), "internal relay hop must not emit public account header")
+
+	// Step 2: SG forwards response to public client — strips internal X-AnyToken-Source-* headers,
+	// exposes X-Upstream-Cf-Ray & X-AnyToken-Account-Code, and records full upstream proof in trace payload.
+	publicRec := httptest.NewRecorder()
+	publicC, _ := gin.CreateTestContext(publicRec)
+	publicC.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	writeAnthropicPassthroughResponseHeaders(publicRec.Header(), workerRespHeaders, nil)
+	WriteAnyTokenUpstreamProofHeaders(context.Background(), publicC, sgRelayAcc, workerRespHeaders)
+
+	publicHeaders := publicRec.Header()
+	require.Equal(t, "req_011CPROOF", publicHeaders.Get("Request-Id"))
+	require.Equal(t, "9a1b2c3d4e5f6789-BKK", publicHeaders.Get(AnyTokenUpstreamCfRayHeader))
+	require.Equal(t, "ACC-POOL-202", publicHeaders.Get(AnyTokenAccountCodeHeader))
+	require.Empty(t, publicHeaders.Get(AnyTokenRelaySourceMetaHeader))
+	require.Empty(t, publicHeaders.Get(AnyTokenRelayRL5hUtilHeader))
+	require.Empty(t, publicHeaders.Get(AnyTokenRelayRL7dUtilHeader))
+
+	fwdResult := &ForwardResult{
+		RequestID:                 "req_011CPROOF",
+		UpstreamHeaders:           workerRespHeaders,
+		UpstreamResponseMessageID: "msg_01PROOF999",
+		UpstreamResponseModel:     "claude-sonnet-4-5-20250929",
+	}
+	traceCtx := WithAnyTokenTraceUpstreamRequestID(context.Background(), fwdResult.RequestID)
+	traceCtx = WithAnyTokenTraceRelaySource(traceCtx, sgRelayAcc, fwdResult.UpstreamHeaders)
+	traceCtx = WithAnyTokenTraceUpstreamProof(traceCtx, fwdResult)
+
+	payload := buildAnyTokenTracePayloadWithContext(traceCtx, &UsageLog{
+		ID:             88,
+		AccountID:      sgRelayAcc.ID,
+		Account:        sgRelayAcc,
+		RequestedModel: "claude-sonnet-4-5",
+	})
+	require.Equal(t, "ACC-POOL-202", payload.SourceAccountCode)
+	require.Equal(t, "msg_01PROOF999", payload.UpstreamMessageID)
+	require.Equal(t, "claude-sonnet-4-5-20250929", payload.UpstreamResponseModel)
+	require.Equal(t, "9a1b2c3d4e5f6789-BKK", payload.UpstreamCfRay)
+	require.Equal(t, "8f2a4c1b-1111-2222-3333-444455559c1d", payload.UpstreamOrgID)
+	require.NotNil(t, payload.UpstreamQuota5hPct)
+	require.Equal(t, 14.5, *payload.UpstreamQuota5hPct)
+	require.Equal(t, time.Unix(1796889600, 0).UTC().Format(time.RFC3339), payload.UpstreamQuota5hReset)
+	require.NotNil(t, payload.UpstreamQuota7dPct)
+	require.Equal(t, 100.0, *payload.UpstreamQuota7dPct)
+	require.Equal(t, time.Unix(1797494400, 0).UTC().Format(time.RFC3339), payload.UpstreamQuota7dReset)
+}
