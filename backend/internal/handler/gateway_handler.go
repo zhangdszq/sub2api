@@ -689,7 +689,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				zap.Int("failed_account_count", len(fs.FailedAccountIDs)),
 			)
 			pendingSession.FinishSession(false)
-			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(fs.SelectionContext(c.Request.Context()), currentAPIKey.GroupID, sessionKey, reqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
+			selCtx := service.WithStickyRequestContext(fs.SelectionContext(c.Request.Context()), service.StickyRequestContext{
+				AllowStandInBackSwitch: service.IsRealUserMessage(attemptParsedReq) && !hasClaudeThread,
+			})
+			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selCtx, currentAPIKey.GroupID, sessionKey, reqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
 			pendingSession = selection
 			if errors.Is(err, service.ErrAccountWaitQueueFull) {
 				h.handleConcurrencyError(c, err, "account", streamStarted)
@@ -1008,6 +1011,57 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				})
 			}
 
+			// 绑定粘性会话与缓存/溢流元数据：成功路径与流中断部分 usage 路径共用。
+			commitStickyAfterForward := func(fwdResult *service.ForwardResult) {
+				failedOverAccountIDs := make([]int64, 0, len(attemptedAccountIDs))
+				for _, attemptedAccountID := range attemptedAccountIDs {
+					if attemptedAccountID != account.ID {
+						failedOverAccountIDs = append(failedOverAccountIDs, attemptedAccountID)
+					}
+				}
+				var forwardUsage *service.ClaudeUsage
+				if fwdResult != nil {
+					forwardUsage = &fwdResult.Usage
+				}
+				if sessionKey != "" {
+					forceBind := sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID || selection.StandInBackSwitched
+					replaceable := failedOverAccountIDs
+					if selection.StandInBackSwitched && sessionBoundAccountID > 0 && sessionBoundAccountID != account.ID {
+						replaceable = append(append([]int64(nil), failedOverAccountIDs...), sessionBoundAccountID)
+					}
+					// Forward has completed; finish the bounded write even if the client disconnects.
+					bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+					bindErr := h.gatewayService.BindStickySessionAfterForward(
+						bindCtx,
+						currentAPIKey.GroupID,
+						sessionKey,
+						account,
+						replaceable,
+						forwardUsage,
+						attemptTraceMeta.IsOverflow,
+						forceBind,
+					)
+					cancelBind()
+					if bindErr != nil {
+						reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Int("failed_over_account_count", len(failedOverAccountIDs)), zap.Error(bindErr))
+					}
+				}
+				if hasClaudeThread && fwdResult != nil && fwdResult.UpstreamResponseMessageID != "" {
+					var bindKeyID int64
+					if currentAPIKey != nil {
+						bindKeyID = currentAPIKey.ID
+					}
+					if threadRespKey := service.AnthropicThreadMessageStickyKey(bindKeyID, fwdResult.UpstreamResponseMessageID); threadRespKey != "" {
+						bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+						bindErr := h.gatewayService.BindThreadStickySessionAfterForward(bindCtx, currentAPIKey.GroupID, sessionKey, threadRespKey, account, forwardUsage)
+						cancelBind()
+						if bindErr != nil {
+							reqLog.Warn("gateway.bind_thread_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+						}
+					}
+				}
+			}
+
 			if err != nil {
 				// Beta policy block: return 400 immediately, no failover
 				var betaBlockedErr *service.BetaBlockedError
@@ -1140,6 +1194,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// 避免上游已产生消耗的请求完全漏记（#5148）。failover 错误恒定 result=nil，
 				// 不会走到这里重复计费。
 				if result != nil {
+					commitStickyAfterForward(result)
 					submitForwardUsage(result)
 				} else {
 					service.EmitAnyTokenForwardError(c, currentAPIKey, account, reqModel, fs.SwitchCount, err)
@@ -1156,43 +1211,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 
-			// 绑定粘性会话（成功转发后绑定/刷新）
-			// - 无现有绑定（首次请求）：创建绑定
-			// - 选中账号与粘性账号一致：刷新 TTL
-			// - 粘性账号因负载/RPM 被跳过、选中了其他账号：不覆盖原绑定，
-			//   下次请求粘性账号恢复后仍可命中
-			// 写入只覆盖缺失的键与本请求在利润门下 failover 掉的账号（准入时本请求自己写过它），
-			// 转发期间别的请求改绑的值不动。
-			failedOverAccountIDs := make([]int64, 0, len(attemptedAccountIDs))
-			for _, attemptedAccountID := range attemptedAccountIDs {
-				if attemptedAccountID != account.ID {
-					failedOverAccountIDs = append(failedOverAccountIDs, attemptedAccountID)
-				}
-			}
-			if sessionKey != "" && (sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID) {
-				// Forward has completed; finish the bounded write even if the client disconnects.
-				bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
-				bindErr := h.gatewayService.BindStickySessionUnlessReboundWithTTL(bindCtx, currentAPIKey.GroupID, sessionKey, account.ID, failedOverAccountIDs, account.GetStickySessionTTL())
-				cancelBind()
-				if bindErr != nil {
-					reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Int("failed_over_account_count", len(failedOverAccountIDs)), zap.Error(bindErr))
-				}
-			}
-			if hasClaudeThread && result != nil && result.UpstreamResponseMessageID != "" {
-				var bindKeyID int64
-				if currentAPIKey != nil {
-					bindKeyID = currentAPIKey.ID
-				}
-				if threadRespKey := service.AnthropicThreadMessageStickyKey(bindKeyID, result.UpstreamResponseMessageID); threadRespKey != "" {
-					bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
-					bindErr := h.gatewayService.BindStickySessionWithTTL(bindCtx, currentAPIKey.GroupID, threadRespKey, account.ID, account.GetStickySessionTTL())
-					cancelBind()
-					if bindErr != nil {
-						reqLog.Warn("gateway.bind_thread_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
-					}
-				}
-			}
-
+			commitStickyAfterForward(result)
 			submitForwardUsage(result)
 			return
 		}

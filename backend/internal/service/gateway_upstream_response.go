@@ -1166,17 +1166,30 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		// Cache TTL Override: 重写 SSE 事件中的 cache_creation 分类。
 		// 账号级设置优先；全局 1h 请求注入开启时，默认把 usage 计费归回 5m。
+		// 在改写前保留上游原始 ephemeral_1h_input_tokens，供粘性会话准确识别 1h 缓存寿命。
 		overrideTarget, overrideCacheTTL := s.resolveCacheTTLUsageOverrideTarget(ctx, account)
+		rawUpstream1h := 0
+		observedRawUpstream1h := false
 		if overrideCacheTTL {
+			captureRawUpstream1h := func(u map[string]any) {
+				if ccObj, ok := u["cache_creation"].(map[string]any); ok {
+					observedRawUpstream1h = true
+					if v1h, exists := parseSSEUsageInt(ccObj["ephemeral_1h_input_tokens"]); exists {
+						rawUpstream1h = max(rawUpstream1h, v1h)
+					}
+				}
+			}
 			if eventType == "message_start" {
 				if msg, ok := event["message"].(map[string]any); ok {
 					if u, ok := msg["usage"].(map[string]any); ok {
+						captureRawUpstream1h(u)
 						eventChanged = rewriteCacheCreationJSON(u, overrideTarget) || eventChanged
 					}
 				}
 			}
 			if eventType == "message_delta" {
 				if u, ok := event["usage"].(map[string]any); ok {
+					captureRawUpstream1h(u)
 					eventChanged = rewriteCacheCreationJSON(u, overrideTarget) || eventChanged
 				}
 			}
@@ -1200,6 +1213,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		usagePatch := s.extractSSEUsagePatch(event, dataLine)
+		if observedRawUpstream1h && usagePatch != nil {
+			usagePatch.upstreamCacheCreation1hTokens = rawUpstream1h
+			usagePatch.hasUpstreamCacheCreation1h = true
+		}
 		if overrideCacheTTL && usagePatch != nil && usagePatch.iterations != nil {
 			applyCacheTTLOverride(&usagePatch.iterations.total, overrideTarget)
 			applyCacheTTLOverride(&usagePatch.iterations.compaction, overrideTarget)
@@ -1494,8 +1511,10 @@ type sseUsagePatch struct {
 	hasCacheReadInput        bool
 	cacheCreation5mTokens    int
 	hasCacheCreation5m       bool
-	cacheCreation1hTokens    int
-	hasCacheCreation1h       bool
+	cacheCreation1hTokens         int
+	hasCacheCreation1h            bool
+	upstreamCacheCreation1hTokens int
+	hasUpstreamCacheCreation1h    bool
 }
 
 func (s *GatewayService) extractSSEUsagePatch(event map[string]any, data string) *sseUsagePatch {
@@ -1649,6 +1668,12 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 	if patch.hasCacheCreation1h {
 		usage.CacheCreation1hTokens = patch.cacheCreation1hTokens
 	}
+	if patch.hasUpstreamCacheCreation1h {
+		if !usage.UpstreamCacheTTLObserved || patch.upstreamCacheCreation1hTokens > usage.UpstreamCacheCreation1hTokens {
+			usage.UpstreamCacheCreation1hTokens = patch.upstreamCacheCreation1hTokens
+		}
+		usage.UpstreamCacheTTLObserved = true
+	}
 	if (!usage.cacheCreationInputTokensPresent || usage.cacheCreationInputTokensFromDetails || usage.CacheCreationInputTokens <= 0) && (patch.hasCacheCreation5m || patch.hasCacheCreation1h) {
 		usage.CacheCreationInputTokens = max(usage.CacheCreation5mTokens, 0) + max(usage.CacheCreation1hTokens, 0)
 		usage.cacheCreationInputTokensFromDetails = true
@@ -1686,6 +1711,10 @@ func parseSSEUsageInt(value any) (int, bool) {
 // applyCacheTTLOverride 将所有 cache creation tokens 归入指定的 TTL 类型。
 // target 为 "5m" 或 "1h"。返回 true 表示发生了变更。
 func applyCacheTTLOverride(usage *ClaudeUsage, target string) bool {
+	if !usage.UpstreamCacheTTLObserved {
+		usage.UpstreamCacheCreation1hTokens = usage.CacheCreation1hTokens
+		usage.UpstreamCacheTTLObserved = true
+	}
 	total := max(usage.CacheCreationInputTokens, 0)
 	if total == 0 {
 		total = max(usage.CacheCreation5mTokens, 0) + max(usage.CacheCreation1hTokens, 0)

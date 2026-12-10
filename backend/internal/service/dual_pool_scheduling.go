@@ -7,6 +7,123 @@ import (
 	"time"
 )
 
+const (
+	// StickyDefaultCacheTTL matches Anthropic's default 5-minute ephemeral prompt cache.
+	StickyDefaultCacheTTL = 5 * time.Minute
+	// StickyExtended1hCacheTTL matches Anthropic's 1-hour ephemeral prompt cache.
+	StickyExtended1hCacheTTL = 60 * time.Minute
+	// StickyExtended1hSessionTTL is the sticky-binding TTL floor applied when a session
+	// creates or actively reads a 1-hour ephemeral prompt cache.
+	StickyExtended1hSessionTTL = 65 * time.Minute
+	// StickyLowCacheTokenLimit is the total cache token floor (read + creation) below
+	// which a Max stand-in session has negligible warm-cache value and may back-switch
+	// to a recovered Pro account on the next real user turn.
+	StickyLowCacheTokenLimit = 1024
+	// StandInBackSwitchMaxLoad requires at least one healthy Pro account strictly below
+	// this concurrency load percentage before switching a Max stand-in back to Pro,
+	// preventing Pro <-> Max ping-pong under sustained pressure.
+	StandInBackSwitchMaxLoad = 85
+)
+
+// StickySessionMeta stores lightweight cache- and overflow-affinity metadata alongside
+// sticky_session:{groupID}:{sessionHash} without changing the primary key's decimal
+// accountID format.
+type StickySessionMeta struct {
+	AccountID       int64 `json:"account_id"`
+	StandIn         bool  `json:"standin,omitempty"`
+	CacheTTLSeconds int   `json:"cache_ttl_sec,omitempty"`
+	LastCacheTokens int   `json:"last_cache_tokens,omitempty"`
+	LastActiveUnix  int64 `json:"last_active_unix,omitempty"`
+}
+
+// StickyRequestContext carries per-request turn semantics into the scheduler so
+// overflow stand-in back-switch never breaks mid-tool-use rounds or thread continuations.
+type StickyRequestContext struct {
+	AllowStandInBackSwitch bool
+}
+
+type stickyRequestContextKeyType struct{}
+
+var stickyRequestContextKey = stickyRequestContextKeyType{}
+
+// WithStickyRequestContext attaches per-request sticky turn semantics to ctx.
+func WithStickyRequestContext(ctx context.Context, reqCtx StickyRequestContext) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, stickyRequestContextKey, reqCtx)
+}
+
+// StickyRequestContextFromContext extracts per-request sticky turn semantics from ctx.
+func StickyRequestContextFromContext(ctx context.Context) (StickyRequestContext, bool) {
+	if ctx == nil {
+		return StickyRequestContext{}, false
+	}
+	v, ok := ctx.Value(stickyRequestContextKey).(StickyRequestContext)
+	return v, ok
+}
+
+// ResolveEffectiveStickyTTL computes the sticky binding TTL and cache metadata to persist
+// after a completed turn. It never shrinks below the account's configured sticky TTL
+// (preserving Pro 30m anti-IP-drift stability), and extends to StickyExtended1hSessionTTL
+// (65m) whenever a 1-hour ephemeral cache is created or actively read.
+func ResolveEffectiveStickyTTL(account *Account, usage *ClaudeUsage, prevMeta *StickySessionMeta, now time.Time) (ttl time.Duration, cacheTTLSec int, cacheTokens int) {
+	ttl = stickySessionTTL
+	if account != nil {
+		ttl = account.GetStickySessionTTL()
+	}
+	cacheTTLSec = int(StickyDefaultCacheTTL / time.Second)
+	samePrevAccount := prevMeta != nil && account != nil && prevMeta.AccountID == account.ID
+	prev1hActive := samePrevAccount &&
+		prevMeta.CacheTTLSeconds >= int(StickyExtended1hCacheTTL/time.Second) &&
+		prevMeta.LastActiveUnix > 0 &&
+		now.Sub(time.Unix(prevMeta.LastActiveUnix, 0)) < StickyExtended1hCacheTTL
+
+	if usage != nil {
+		cacheCreation := max(usage.CacheCreationInputTokens, max(usage.CacheCreation5mTokens, 0)+max(usage.CacheCreation1hTokens, 0))
+		cacheTokens = max(usage.CacheReadInputTokens, 0) + max(cacheCreation, 0)
+		if usage.EffectiveUpstreamCacheCreation1hTokens() > 0 {
+			cacheTTLSec = int(StickyExtended1hCacheTTL / time.Second)
+		} else if prev1hActive && usage.CacheReadInputTokens > 0 {
+			cacheTTLSec = int(StickyExtended1hCacheTTL / time.Second)
+		}
+	} else if samePrevAccount {
+		cacheTokens = prevMeta.LastCacheTokens
+		if prev1hActive {
+			cacheTTLSec = int(StickyExtended1hCacheTTL / time.Second)
+		}
+	}
+	if cacheTTLSec >= int(StickyExtended1hCacheTTL/time.Second) && ttl < StickyExtended1hSessionTTL {
+		ttl = StickyExtended1hSessionTTL
+	}
+	return ttl, cacheTTLSec, cacheTokens
+}
+
+// ShouldBackSwitchStandIn reports whether a Max stand-in binding (created via Pro->Max
+// overflow) can safely back-switch to a recovered Pro account on a new real user turn
+// without wasting hot prompt cache.
+func ShouldBackSwitchStandIn(meta *StickySessionMeta, boundAccountID int64, now time.Time) (bool, string) {
+	if meta == nil || !meta.StandIn || boundAccountID <= 0 || meta.AccountID != boundAccountID {
+		return false, ""
+	}
+	if meta.LastActiveUnix <= 0 {
+		// In-flight eager binding before the first turn completed: do not disturb.
+		return false, ""
+	}
+	cacheTTL := time.Duration(meta.CacheTTLSeconds) * time.Second
+	if cacheTTL <= 0 {
+		cacheTTL = StickyDefaultCacheTTL
+	}
+	idle := now.Sub(time.Unix(meta.LastActiveUnix, 0))
+	if idle >= cacheTTL {
+		return true, "cache_cold"
+	}
+	if meta.LastCacheTokens < StickyLowCacheTokenLimit {
+		return true, "low_cache_value"
+	}
+	return false, ""
+}
+
 // DualPoolRiskGateConstraint separates access control (which pool tiers may be
 // selected after a risk/auth error) from candidate ordering (which may include
 // model-specific priority overrides such as Opus on Max).

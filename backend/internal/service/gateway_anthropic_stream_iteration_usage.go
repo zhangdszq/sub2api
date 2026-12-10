@@ -59,6 +59,12 @@ func (state *anthropicStreamIterationState) publish(u *ClaudeUsage) {
 	u.InputTokens, u.OutputTokens = sum.InputTokens, sum.OutputTokens
 	u.CacheCreationInputTokens, u.CacheReadInputTokens = sum.CacheCreationInputTokens, sum.CacheReadInputTokens
 	u.CacheCreation5mTokens, u.CacheCreation1hTokens = sum.CacheCreation5mTokens, sum.CacheCreation1hTokens
+	if sum.UpstreamCacheTTLObserved {
+		if !u.UpstreamCacheTTLObserved || sum.UpstreamCacheCreation1hTokens > u.UpstreamCacheCreation1hTokens {
+			u.UpstreamCacheCreation1hTokens = sum.UpstreamCacheCreation1hTokens
+		}
+		u.UpstreamCacheTTLObserved = true
+	}
 	u.cacheCreationInputTokensPresent = true
 	u.cacheCreationInputTokensFromDetails = false
 }

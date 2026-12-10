@@ -134,6 +134,8 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		waitQueues        accountWaitQueues
 		stickyAccountID   int64
 		stickyHit         bool
+		refreshSticky     bool
+		loadAwareBinding  bool
 		legacyFallback    bool
 		capacityFallback  dualPoolCapacityFallback
 		selectedPlatform  string
@@ -150,20 +152,34 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		}
 		selection.StickyBoundAccountID = stickyAccountID
 		selection.StickyHonored = stickyAccountID > 0 && selection.Account.ID == stickyAccountID
-		if stickyHit {
+		if !stickyHit {
+			if legacyFallback || capacityFallback.appliesTo(selection.Account, requestedModel) {
+				selection.ProCapacityFallback = true
+			} else if selectedPlatform != "" && selection.Account.IsDualPoolEnabled() &&
+				selection.Account.GetPoolTier() == "MAX" &&
+				!selection.Account.IsModelDedicatedLane(requestedModel) {
+				selection.ProCapacityFallback = s.hasTemporarilyUnavailablePrimaryPool(
+					ctx, groupID, selectedPlatform, selectedUseMixed,
+					requestedModel, selectedRouteIDs, excludedIDs, channelRestricted, selection.Account,
+				)
+			}
+		}
+		// Bind only an admitted, fully hydrated load-aware account after ProCapacityFallback
+		// is finalized so overflow stand-in metadata is written accurately.
+		if !loadAwareBinding || selectionErr != nil || !selection.Acquired || sessionHash == "" || s.cache == nil {
 			return
 		}
-		if legacyFallback || capacityFallback.appliesTo(selection.Account, requestedModel) {
-			selection.ProCapacityFallback = true
-			return
-		}
-		if selectedPlatform != "" && selection.Account.IsDualPoolEnabled() &&
-			selection.Account.GetPoolTier() == "MAX" &&
-			!selection.Account.IsModelDedicatedLane(requestedModel) {
-			selection.ProCapacityFallback = s.hasTemporarilyUnavailablePrimaryPool(
-				ctx, groupID, selectedPlatform, selectedUseMixed,
-				requestedModel, selectedRouteIDs, excludedIDs, channelRestricted, selection.Account,
-			)
+		if refreshSticky {
+			ttl, meta := s.resolveStickyRefreshTTL(ctx, groupID, sessionHash, selection.Account)
+			_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), sessionHash, ttl)
+			if meta != nil && meta.AccountID == selection.Account.ID {
+				s.refreshStickySessionMetaTTL(ctx, groupID, sessionHash, ttl)
+			}
+		} else if !stickyHit && !selection.StandInBackSwitched {
+			// Skip eager overwrite on stand-in back-switch so a retryable Pro failure
+			// never clobbers the Max stand-in binding before upstream succeeds;
+			// BindStickySessionAfterForward commits the Pro swap via CAS post-forward.
+			_ = s.bindGatewayStickySessionDuringSelectionWithOverflow(ctx, groupID, sessionHash, selection.Account, selection.ProCapacityFallback)
 		}
 	}()
 
@@ -337,19 +353,8 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		return isHydratedRestricted(account.ID) || isChannelRestricted(account)
 	}
 
-	// Bind only an admitted, fully hydrated account. Wait plans bind in the
-	// handler after acquiring a slot. Existing routed sticky hits need no write.
-	refreshSticky := false
-	defer func() {
-		if selectionErr != nil || selection == nil || !selection.Acquired || sessionHash == "" || s.cache == nil {
-			return
-		}
-		if refreshSticky {
-			_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), sessionHash, selection.Account.GetStickySessionTTL())
-		} else if !stickyHit {
-			_ = s.bindGatewayStickySessionForAccountDuringSelection(ctx, groupID, sessionHash, selection.Account)
-		}
-	}()
+	// Enable eager sticky bind/refresh in the unified outer defer once load-aware path runs.
+	loadAwareBinding = true
 
 	// 获取模型路由配置（anthropic / openai 目标平台；composite 分组按目标平台判断）
 	var routingAccountIDs []int64
@@ -494,6 +499,17 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				if containsInt64(routingAccountIDs, stickyAccountID) && !isExcluded(stickyAccountID) {
 					// 粘性账号在路由列表中，优先使用
 					if stickyAccount, ok := accountByID[stickyAccountID]; ok {
+						// Pro->Max 溢流备池会话：若新用户轮次缓存已冷/低缓存价值且 Pro 池恢复有余量，主动回切 Pro
+						if backSwitched, switched, bsErr := s.tryBackSwitchStandInToPrimary(
+							ctx, groupID, sessionHash, requestedModel, stickyAccount, routingCandidates,
+							isExcluded, isChannelRestricted, markHydratedRestricted, platform, useMixed,
+							schedulingOrderOptions{preferOAuth: preferOAuth, soonestReset: cfg.PreferSoonestReset},
+						); bsErr != nil {
+							return nil, bsErr
+						} else if switched {
+							return backSwitched, nil
+						}
+
 						var stickyCacheMissReason string
 
 						gatePass := stickyAccount.IsAllowedByDualPoolRiskGate(ctx) &&
@@ -532,6 +548,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 											if s.debugModelRoutingEnabled() {
 												logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), stickyAccountID)
 											}
+											refreshSticky = true
 											stickyHit = true
 										}
 										return selected, selectErr
@@ -691,6 +708,22 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 						"session", shortSessionHash(sessionHash),
 					)
 					_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
+				} else if account.IsDualPoolEnabled() && account.GetPoolTier() == "MAX" && !account.IsModelDedicatedLane(requestedModel) {
+					// Pro->Max 溢流备池会话：新用户轮次（非 tool_result）且缓存已冷/低缓存价值，
+					// 当 Pro 主池已恢复健康且有负载余量时，主动切回 Pro 释放 Max 槽位。
+					allCandidates := make([]*Account, len(accounts))
+					for i := range accounts {
+						allCandidates[i] = &accounts[i]
+					}
+					if backSwitched, switched, bsErr := s.tryBackSwitchStandInToPrimary(
+						ctx, groupID, sessionHash, requestedModel, account, allCandidates,
+						isExcluded, isChannelRestricted, markHydratedRestricted, platform, useMixed,
+						schedulingOrderOptions{preferOAuth: preferOAuth, soonestReset: cfg.PreferSoonestReset},
+					); bsErr != nil {
+						return nil, bsErr
+					} else if switched {
+						return backSwitched, nil
+					}
 				}
 
 				// 注意：不再检查 isAccountInGroup，因为 accountByID 已经从按分组过滤的
@@ -1455,6 +1488,130 @@ func (s *GatewayService) isSingleAntigravityAccountGroup(ctx context.Context, gr
 		return false
 	}
 	return len(accounts) == 1
+}
+
+func (s *GatewayService) tryBackSwitchStandInToPrimary(
+	ctx context.Context,
+	groupID *int64,
+	sessionHash string,
+	requestedModel string,
+	stickyAccount *Account,
+	candidatePool []*Account,
+	isExcluded func(int64) bool,
+	isChannelRestricted func(*Account) bool,
+	markHydratedRestricted func(int64),
+	platform string,
+	useMixed bool,
+	orderOpts schedulingOrderOptions,
+) (*AccountSelectionResult, bool, error) {
+	if s == nil || s.concurrencyService == nil || stickyAccount == nil || sessionHash == "" {
+		return nil, false, nil
+	}
+	if !stickyAccount.IsDualPoolEnabled() || stickyAccount.GetPoolTier() != "MAX" || stickyAccount.IsModelDedicatedLane(requestedModel) {
+		return nil, false, nil
+	}
+	reqCtx, ok := StickyRequestContextFromContext(ctx)
+	if !ok || !reqCtx.AllowStandInBackSwitch {
+		return nil, false, nil
+	}
+	meta := s.GetStickySessionMeta(ctx, groupID, sessionHash)
+	eligible, reason := ShouldBackSwitchStandIn(meta, stickyAccount.ID, time.Now())
+	if !eligible {
+		return nil, false, nil
+	}
+
+	stickyPriority := stickyAccount.GetEffectivePriorityForModel(requestedModel)
+	var proCandidates []*Account
+	for _, acc := range candidatePool {
+		if acc == nil || acc.ID == stickyAccount.ID || isExcluded(acc.ID) {
+			continue
+		}
+		if !acc.IsDualPoolEnabled() || acc.GetPoolTier() != "PRO" {
+			continue
+		}
+		if acc.GetEffectivePriorityForModel(requestedModel) >= stickyPriority {
+			continue
+		}
+		if !acc.IsAllowedByDualPoolRiskGate(ctx) ||
+			!s.isAccountSchedulableForSelection(acc) ||
+			!s.isGatewayAccountProfitEligible(ctx, acc) ||
+			!s.isAccountAllowedForPlatform(acc, platform, useMixed) ||
+			(requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel)) ||
+			isChannelRestricted(acc) ||
+			!s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) ||
+			!s.isAccountSchedulableForQuota(acc) ||
+			!s.isAccountSchedulableForWindowCost(ctx, acc, false) ||
+			!s.isAccountSchedulableForRPM(ctx, acc, false) {
+			continue
+		}
+		proCandidates = append(proCandidates, acc)
+	}
+	if len(proCandidates) == 0 {
+		return nil, false, nil
+	}
+
+	proLoads := make([]AccountWithConcurrency, 0, len(proCandidates))
+	for _, acc := range proCandidates {
+		proLoads = append(proLoads, AccountWithConcurrency{
+			ID:             acc.ID,
+			MaxConcurrency: acc.loadFactorForModel(requestedModel),
+		})
+	}
+	loadMap, err := s.concurrencyService.GetAccountsLoadBatch(ctx, proLoads)
+	if err != nil {
+		return nil, false, nil
+	}
+	var healthyPro []accountWithLoad
+	for _, acc := range proCandidates {
+		loadInfo := loadMap[acc.ID]
+		if loadInfo == nil {
+			loadInfo = &AccountLoadInfo{AccountID: acc.ID}
+		}
+		if loadInfo.LoadRate < StandInBackSwitchMaxLoad {
+			healthyPro = append(healthyPro, accountWithLoad{account: acc, loadInfo: loadInfo})
+		}
+	}
+	if len(healthyPro) == 0 {
+		return nil, false, nil
+	}
+
+	order := s.newSchedulingOrder(healthyPro, requestedModel, orderOpts)
+	defer order.close()
+	for candidate := order.next(); candidate != nil; candidate = order.next() {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+		effConc := candidate.account.GetEffectiveConcurrencyForModel(requestedModel)
+		slot, slotErr := s.tryAcquireAccountSlot(ctx, candidate.account.ID, effConc)
+		if slotErr != nil || !slot.Acquired {
+			continue
+		}
+		if !s.checkAndRegisterSession(ctx, candidate.account, sessionHash) {
+			slot.ReleaseFunc()
+			continue
+		}
+		selected, selErr := s.newSelectionResult(ctx, candidate.account, true, slot.ReleaseFunc, nil, isChannelRestricted)
+		if errors.Is(selErr, errHydratedChannelRestricted) {
+			if markHydratedRestricted != nil {
+				markHydratedRestricted(candidate.account.ID)
+			}
+			continue
+		}
+		if selErr != nil || selected == nil {
+			continue
+		}
+		selected.StandInBackSwitched = true
+		slog.Info("sticky.standin_back_switch",
+			"group_id", derefGroupID(groupID),
+			"session_hash", shortSessionHash(sessionHash),
+			"reason", reason,
+			"from_max_account_id", stickyAccount.ID,
+			"to_pro_account_id", candidate.account.ID,
+			"pro_load_rate", candidate.loadInfo.LoadRate,
+		)
+		return selected, true, nil
+	}
+	return nil, false, nil
 }
 
 func (s *GatewayService) isAccountAllowedForPlatform(account *Account, platform string, useMixed bool) bool {

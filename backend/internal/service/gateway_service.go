@@ -580,6 +580,21 @@ type GatewayStickySessionCompareCache interface {
 	CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error)
 }
 
+// GatewayStickySessionCompareRefreshCache is an optional GatewayCache capability that
+// atomically refreshes a sticky key's TTL only if it currently holds accountID.
+type GatewayStickySessionCompareRefreshCache interface {
+	CompareAndRefreshSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, ttl time.Duration) (bool, error)
+}
+
+// GatewayStickySessionMetaCache is an optional GatewayCache capability that stores
+// sidecar cache-lifetime and overflow stand-in metadata alongside sticky session keys.
+type GatewayStickySessionMetaCache interface {
+	GetStickySessionMeta(ctx context.Context, groupID int64, sessionHash string) (*StickySessionMeta, error)
+	SetStickySessionMeta(ctx context.Context, groupID int64, sessionHash string, meta *StickySessionMeta, ttl time.Duration) error
+	RefreshStickySessionMetaTTL(ctx context.Context, groupID int64, sessionHash string, ttl time.Duration) error
+	DeleteStickySessionMeta(ctx context.Context, groupID int64, sessionHash string) error
+}
+
 // GatewayClaudePrevRequestCache is an optional GatewayCache capability that tracks
 // the last upstream Anthropic `request-id` per (accountID, sessionID) across nodes
 // so OAuth mimic billing blocks can chain `cc_prev_req=<request-id>;` like real CLI.
@@ -673,6 +688,7 @@ func (p *AccountWaitPlan) Release() {
 type AccountSelectionResult struct {
 	sessionReservation   *sessionReservation
 	ProCapacityFallback  bool // A preferred Pro candidate was unavailable during this selection.
+	StandInBackSwitched  bool // Session moved from a Max overflow stand-in back to a recovered Pro account.
 	Account              *Account
 	Acquired             bool
 	ReleaseFunc          func()
@@ -698,9 +714,11 @@ type ClaudeUsage struct {
 	OutputTokens             int `json:"output_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	CacheCreation5mTokens    int // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
-	CacheCreation1hTokens    int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
-	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
+	CacheCreation5mTokens         int  // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
+	CacheCreation1hTokens         int  // 1小时缓存创建token（来自嵌套 cache_creation 对象）
+	UpstreamCacheCreation1hTokens int  `json:"-"` // 上游原始 1h 缓存创建 token（在计费 TTL 改写前采集，供粘性寿命判断）
+	UpstreamCacheTTLObserved      bool `json:"-"` // 标记 UpstreamCacheCreation1hTokens 是否已在计费改写前采集
+	ImageOutputTokens             int  `json:"image_output_tokens,omitempty"`
 
 	// thinkingTokens 是 usage.output_tokens_details.thinking_tokens（output_tokens 的子集，不另计费），
 	// 只用于转 OpenAI 格式时输出 reasoning_tokens；上游给了才算数（0 也算）。
@@ -712,6 +730,18 @@ type ClaudeUsage struct {
 	promptTotalTokens                   int
 	promptTotalPresent                  bool
 	streamIterations                    *anthropicStreamIterationState
+}
+
+// EffectiveUpstreamCacheCreation1hTokens returns the true upstream 1-hour ephemeral
+// cache creation tokens observed before any billing cache_ttl_override rewrite.
+func (u *ClaudeUsage) EffectiveUpstreamCacheCreation1hTokens() int {
+	if u == nil {
+		return 0
+	}
+	if u.UpstreamCacheTTLObserved {
+		return u.UpstreamCacheCreation1hTokens
+	}
+	return u.CacheCreation1hTokens
 }
 
 // ForwardResult 转发结果
@@ -1200,24 +1230,203 @@ func (s *GatewayService) BindStickySessionUnlessRebound(ctx context.Context, gro
 // BindStickySessionUnlessReboundWithTTL is the per-account TTL variant of
 // BindStickySessionUnlessRebound.
 func (s *GatewayService) BindStickySessionUnlessReboundWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) error {
+	_, err := s.compareAndBindStickySessionWithTTL(ctx, groupID, sessionHash, accountID, replaceableAccountIDs, ttl)
+	return err
+}
+
+func (s *GatewayService) compareAndBindStickySessionWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error) {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
-		return nil
+		return false, nil
 	}
 	if ttl <= 0 {
 		ttl = stickySessionTTL
 	}
 	if cache, ok := s.cache.(GatewayStickySessionCompareCache); ok {
-		_, err := cache.CompareAndBindSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, replaceableAccountIDs, ttl)
+		return cache.CompareAndBindSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, replaceableAccountIDs, ttl)
+	}
+	if err := s.BindStickySessionWithTTL(ctx, groupID, sessionHash, accountID, ttl); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// GetStickySessionMeta retrieves sidecar sticky-affinity metadata when supported by the cache.
+func (s *GatewayService) GetStickySessionMeta(ctx context.Context, groupID *int64, sessionHash string) *StickySessionMeta {
+	if s == nil || s.cache == nil || sessionHash == "" {
+		return nil
+	}
+	metaCache, ok := s.cache.(GatewayStickySessionMetaCache)
+	if !ok {
+		return nil
+	}
+	meta, err := metaCache.GetStickySessionMeta(ctx, derefGroupID(groupID), sessionHash)
+	if err != nil {
+		return nil
+	}
+	return meta
+}
+
+func (s *GatewayService) setStickySessionMeta(ctx context.Context, groupID *int64, sessionHash string, meta *StickySessionMeta, ttl time.Duration) {
+	if s == nil || s.cache == nil || sessionHash == "" || meta == nil {
+		return
+	}
+	metaCache, ok := s.cache.(GatewayStickySessionMetaCache)
+	if !ok {
+		return
+	}
+	if ttl <= 0 {
+		ttl = stickySessionTTL
+	}
+	_ = metaCache.SetStickySessionMeta(ctx, derefGroupID(groupID), sessionHash, meta, ttl)
+}
+
+func (s *GatewayService) refreshStickySessionMetaTTL(ctx context.Context, groupID *int64, sessionHash string, ttl time.Duration) {
+	if s == nil || s.cache == nil || sessionHash == "" || ttl <= 0 {
+		return
+	}
+	metaCache, ok := s.cache.(GatewayStickySessionMetaCache)
+	if !ok {
+		return
+	}
+	_ = metaCache.RefreshStickySessionMetaTTL(ctx, derefGroupID(groupID), sessionHash, ttl)
+}
+
+func (s *GatewayService) resolveStickyRefreshTTL(ctx context.Context, groupID *int64, sessionHash string, account *Account) (time.Duration, *StickySessionMeta) {
+	ttl := stickySessionTTL
+	if account != nil {
+		ttl = account.GetStickySessionTTL()
+	}
+	meta := s.GetStickySessionMeta(ctx, groupID, sessionHash)
+	if meta != nil && account != nil && meta.AccountID == account.ID &&
+		meta.CacheTTLSeconds >= int(StickyExtended1hCacheTTL/time.Second) &&
+		meta.LastActiveUnix > 0 &&
+		time.Since(time.Unix(meta.LastActiveUnix, 0)) < StickyExtended1hCacheTTL &&
+		ttl < StickyExtended1hSessionTTL {
+		ttl = StickyExtended1hSessionTTL
+	}
+	return ttl, meta
+}
+
+// BindStickySessionAfterForward persists the terminal sticky binding and cache/stand-in
+// metadata after an upstream forward completes. It preserves 1h ephemeral cache lifetimes,
+// keeps standin=true across subsequent sticky hits on a Max stand-in account, and clears
+// standin=false when a session back-switches to Pro or starts directly on a non-overflow account.
+func (s *GatewayService) BindStickySessionAfterForward(
+	ctx context.Context,
+	groupID *int64,
+	sessionHash string,
+	account *Account,
+	replaceableAccountIDs []int64,
+	usage *ClaudeUsage,
+	isOverflow bool,
+	forceBind bool,
+) error {
+	if s == nil || s.cache == nil || sessionHash == "" || account == nil || account.ID <= 0 {
+		return nil
+	}
+	now := time.Now()
+	prevMeta := s.GetStickySessionMeta(ctx, groupID, sessionHash)
+	ttl, cacheTTLSec, cacheTokens := ResolveEffectiveStickyTTL(account, usage, prevMeta, now)
+
+	standIn := false
+	if account.IsDualPoolEnabled() && account.GetPoolTier() == "MAX" {
+		if isOverflow {
+			standIn = true
+		} else if prevMeta != nil && prevMeta.AccountID == account.ID && prevMeta.StandIn {
+			standIn = true
+		}
+	}
+
+	var bound bool
+	var err error
+	if forceBind {
+		bound, err = s.compareAndBindStickySessionWithTTL(ctx, groupID, sessionHash, account.ID, replaceableAccountIDs, ttl)
+		if err != nil {
+			return err
+		}
+	} else if refreshCache, ok := s.cache.(GatewayStickySessionCompareRefreshCache); ok {
+		// Non-force path (ingress saw a different bound account): atomically refresh TTL
+		// only if Redis still holds this account (e.g., eager bind during selection).
+		bound, err = refreshCache.CompareAndRefreshSessionAccountID(ctx, derefGroupID(groupID), sessionHash, account.ID, ttl)
+		if err != nil {
+			return err
+		}
+	} else {
+		currentID, getErr := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
+		if getErr != nil || currentID != account.ID {
+			return nil
+		}
+		if err := s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), sessionHash, ttl); err != nil {
+			return err
+		}
+		bound = true
+	}
+	if !bound {
+		return nil
+	}
+
+	s.setStickySessionMeta(ctx, groupID, sessionHash, &StickySessionMeta{
+		AccountID:       account.ID,
+		StandIn:         standIn,
+		CacheTTLSeconds: cacheTTLSec,
+		LastCacheTokens: cacheTokens,
+		LastActiveUnix:  now.Unix(),
+	}, ttl)
+	return nil
+}
+
+// BindThreadStickySessionAfterForward binds a message-thread continuation key
+// (previous_message_id -> account) with cache-aware TTL propagation so multi-turn
+// 1h-cache threads keep their 65m binding across turns without ever marking standin.
+func (s *GatewayService) BindThreadStickySessionAfterForward(
+	ctx context.Context,
+	groupID *int64,
+	prevSessionKey string,
+	threadRespKey string,
+	account *Account,
+	usage *ClaudeUsage,
+) error {
+	if s == nil || s.cache == nil || threadRespKey == "" || account == nil || account.ID <= 0 {
+		return nil
+	}
+	now := time.Now()
+	prevMeta := s.GetStickySessionMeta(ctx, groupID, prevSessionKey)
+	ttl, cacheTTLSec, cacheTokens := ResolveEffectiveStickyTTL(account, usage, prevMeta, now)
+	if err := s.BindStickySessionWithTTL(ctx, groupID, threadRespKey, account.ID, ttl); err != nil {
 		return err
 	}
-	return s.BindStickySessionWithTTL(ctx, groupID, sessionHash, accountID, ttl)
+	s.setStickySessionMeta(ctx, groupID, threadRespKey, &StickySessionMeta{
+		AccountID:       account.ID,
+		StandIn:         false,
+		CacheTTLSeconds: cacheTTLSec,
+		LastCacheTokens: cacheTokens,
+		LastActiveUnix:  now.Unix(),
+	}, ttl)
+	return nil
 }
 
 func (s *GatewayService) bindGatewayStickySessionForAccountDuringSelection(ctx context.Context, groupID *int64, sessionHash string, account *Account) error {
+	return s.bindGatewayStickySessionDuringSelectionWithOverflow(ctx, groupID, sessionHash, account, false)
+}
+
+func (s *GatewayService) bindGatewayStickySessionDuringSelectionWithOverflow(ctx context.Context, groupID *int64, sessionHash string, account *Account, isOverflow bool) error {
 	if account == nil || gatewayProfitControlGateActive(ctx) {
 		return nil
 	}
-	return s.BindStickySessionForAccount(ctx, groupID, sessionHash, account)
+	ttl := account.GetStickySessionTTL()
+	if err := s.BindStickySessionWithTTL(ctx, groupID, sessionHash, account.ID, ttl); err != nil {
+		return err
+	}
+	standIn := isOverflow && account.IsDualPoolEnabled() && account.GetPoolTier() == "MAX"
+	// Keep LastActiveUnix=0 during eager pre-forward bind so a concurrent turn does
+	// not prematurely back-switch before the first turn finishes and reports usage.
+	s.setStickySessionMeta(ctx, groupID, sessionHash, &StickySessionMeta{
+		AccountID:       account.ID,
+		StandIn:         standIn,
+		CacheTTLSeconds: int(StickyDefaultCacheTTL / time.Second),
+		LastActiveUnix:  0,
+	}, ttl)
+	return nil
 }
 
 // BindStickySessionAfterProfitAdmission records a terminally admitted account.
@@ -1225,12 +1434,20 @@ func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Conte
 	return s.BindStickySessionAfterProfitAdmissionWithTTL(ctx, groupID, sessionHash, accountID, stickySessionTTL)
 }
 
-// BindAdmittedAccountSession stores the same account-specific TTL for every protocol.
+// BindAdmittedAccountSession stores the same account-specific TTL for every protocol,
+// preserving any active 1-hour ephemeral cache TTL on the same account.
 func (s *GatewayService) BindAdmittedAccountSession(ctx context.Context, groupID *int64, sessionHash string, account *Account) error {
 	if account == nil {
 		return nil
 	}
-	return s.BindStickySessionAfterProfitAdmissionWithTTL(ctx, groupID, sessionHash, account.ID, account.GetStickySessionTTL())
+	ttl, meta := s.resolveStickyRefreshTTL(ctx, groupID, sessionHash, account)
+	if err := s.BindStickySessionAfterProfitAdmissionWithTTL(ctx, groupID, sessionHash, account.ID, ttl); err != nil {
+		return err
+	}
+	if meta != nil && meta.AccountID == account.ID {
+		s.refreshStickySessionMetaTTL(ctx, groupID, sessionHash, ttl)
+	}
+	return nil
 }
 
 // BindStickySessionAfterProfitAdmissionWithTTL is the per-account TTL variant

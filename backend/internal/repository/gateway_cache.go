@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 )
 
 const stickySessionPrefix = "sticky_session:"
+const stickySessionMetaPrefix = "sticky_session_meta:"
 const openAIResponsesSessionWindowPrefix = "openai_responses_session_window:"
 const liveCallPrefix = "live:call:"
 const claudePrevRequestPrefix = "claude_prev_req:"
@@ -31,6 +33,10 @@ func NewGatewayCache(rdb *redis.Client) service.GatewayCache {
 // 格式: sticky_session:{groupID}:{sessionHash}
 func buildSessionKey(groupID int64, sessionHash string) string {
 	return fmt.Sprintf("%s%d:%s", stickySessionPrefix, groupID, sessionHash)
+}
+
+func buildSessionMetaKey(groupID int64, sessionHash string) string {
+	return fmt.Sprintf("%s%d:%s", stickySessionMetaPrefix, groupID, sessionHash)
 }
 
 func buildOpenAIResponsesSessionWindowKey(groupID int64, sessionHash string) string {
@@ -67,8 +73,57 @@ func (c *gatewayCache) RefreshSessionTTL(ctx context.Context, groupID int64, ses
 // Called when the bound account becomes unavailable (e.g., error status, disabled,
 // or unschedulable), allowing subsequent requests to select a new available account.
 func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64, sessionHash string) error {
+	if c == nil || c.rdb == nil {
+		return errors.New("gateway cache unavailable")
+	}
 	key := buildSessionKey(groupID, sessionHash)
-	return c.rdb.Del(ctx, key).Err()
+	err := c.rdb.Del(ctx, key).Err()
+	// Delete sidecar meta in a separate single-key command to stay Redis Cluster CROSSSLOT-safe.
+	_ = c.rdb.Del(ctx, buildSessionMetaKey(groupID, sessionHash)).Err()
+	return err
+}
+
+func (c *gatewayCache) GetStickySessionMeta(ctx context.Context, groupID int64, sessionHash string) (*service.StickySessionMeta, error) {
+	if c == nil || c.rdb == nil || strings.TrimSpace(sessionHash) == "" {
+		return nil, nil
+	}
+	raw, err := c.rdb.Get(ctx, buildSessionMetaKey(groupID, sessionHash)).Bytes()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var meta service.StickySessionMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, nil
+	}
+	return &meta, nil
+}
+
+func (c *gatewayCache) SetStickySessionMeta(ctx context.Context, groupID int64, sessionHash string, meta *service.StickySessionMeta, ttl time.Duration) error {
+	if c == nil || c.rdb == nil || strings.TrimSpace(sessionHash) == "" || meta == nil || ttl <= 0 {
+		return nil
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return c.rdb.Set(ctx, buildSessionMetaKey(groupID, sessionHash), raw, ttl).Err()
+}
+
+func (c *gatewayCache) RefreshStickySessionMetaTTL(ctx context.Context, groupID int64, sessionHash string, ttl time.Duration) error {
+	if c == nil || c.rdb == nil || strings.TrimSpace(sessionHash) == "" || ttl <= 0 {
+		return nil
+	}
+	return c.rdb.Expire(ctx, buildSessionMetaKey(groupID, sessionHash), ttl).Err()
+}
+
+func (c *gatewayCache) DeleteStickySessionMeta(ctx context.Context, groupID int64, sessionHash string) error {
+	if c == nil || c.rdb == nil || strings.TrimSpace(sessionHash) == "" {
+		return nil
+	}
+	return c.rdb.Del(ctx, buildSessionMetaKey(groupID, sessionHash)).Err()
 }
 
 // compareAndBindStickySessionScript writes the served account unless another
@@ -95,6 +150,32 @@ for i = 3, #ARGV do
 end
 return 0
 `)
+
+var compareAndRefreshStickySessionScript = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if current ~= ARGV[1] then
+  return 0
+end
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return 1
+`)
+
+func (c *gatewayCache) CompareAndRefreshSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, ttl time.Duration) (bool, error) {
+	if c == nil || c.rdb == nil {
+		return false, errors.New("gateway cache unavailable")
+	}
+	if strings.TrimSpace(sessionHash) == "" || ttl <= 0 {
+		return false, errors.New("invalid sticky session refresh")
+	}
+	n, err := compareAndRefreshStickySessionScript.Run(
+		ctx,
+		c.rdb,
+		[]string{buildSessionKey(groupID, sessionHash)},
+		strconv.FormatInt(accountID, 10),
+		ttl.Milliseconds(),
+	).Int()
+	return n == 1, err
+}
 
 func (c *gatewayCache) CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error) {
 	if c == nil || c.rdb == nil {
@@ -209,6 +290,8 @@ func (c *gatewayCache) CompareAndDeleteOpenAIResponsesSessionWindow(ctx context.
 
 var _ service.OpenAIWSSessionPreemptionCache = (*gatewayCache)(nil)
 var _ service.GatewayStickySessionCompareCache = (*gatewayCache)(nil)
+var _ service.GatewayStickySessionCompareRefreshCache = (*gatewayCache)(nil)
+var _ service.GatewayStickySessionMetaCache = (*gatewayCache)(nil)
 
 const (
 	grokVideoPendingBillingPrefix = "grok_video_pending:"

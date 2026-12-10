@@ -66,3 +66,72 @@ func TestGatewayCacheCompareAndBindSessionAccountID(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayCacheStickySessionMetaLifecycle(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	cache := NewGatewayCache(client)
+	metaCache, ok := cache.(service.GatewayStickySessionMetaCache)
+	require.True(t, ok, "Redis gatewayCache must expose sticky session metadata capability")
+
+	ctx := context.Background()
+	const (
+		groupID = int64(11)
+		session = "meta-session-1"
+	)
+
+	// Missing meta returns nil, nil (fail-open).
+	got, err := metaCache.GetStickySessionMeta(ctx, groupID, session)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	// Set sticky account + meta and verify round-trip and TTL.
+	want := &service.StickySessionMeta{
+		AccountID:       202,
+		StandIn:         true,
+		CacheTTLSeconds: 3600,
+		LastCacheTokens: 15000,
+		LastActiveUnix:  1796800000,
+	}
+	require.NoError(t, cache.SetSessionAccountID(ctx, groupID, session, 202, 65*time.Minute))
+	require.NoError(t, metaCache.SetStickySessionMeta(ctx, groupID, session, want, 65*time.Minute))
+
+	got, err = metaCache.GetStickySessionMeta(ctx, groupID, session)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Greater(t, mr.TTL(buildSessionMetaKey(groupID, session)), 60*time.Minute)
+
+	// RefreshStickySessionMetaTTL updates TTL via EXPIRE without mutating value.
+	require.NoError(t, metaCache.RefreshStickySessionMetaTTL(ctx, groupID, session, 20*time.Minute))
+	require.LessOrEqual(t, mr.TTL(buildSessionMetaKey(groupID, session)), 20*time.Minute)
+	got, err = metaCache.GetStickySessionMeta(ctx, groupID, session)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	// CompareAndRefreshSessionAccountID atomically refreshes only when accountID matches.
+	refreshCache, ok := cache.(service.GatewayStickySessionCompareRefreshCache)
+	require.True(t, ok, "Redis gatewayCache must expose compare-and-refresh capability")
+	refreshed, err := refreshCache.CompareAndRefreshSessionAccountID(ctx, groupID, session, 999, 10*time.Minute)
+	require.NoError(t, err)
+	require.False(t, refreshed, "mismatched accountID must not refresh TTL")
+	refreshed, err = refreshCache.CompareAndRefreshSessionAccountID(ctx, groupID, session, 202, 15*time.Minute)
+	require.NoError(t, err)
+	require.True(t, refreshed, "matching accountID must refresh TTL")
+	require.LessOrEqual(t, mr.TTL(buildSessionKey(groupID, session)), 15*time.Minute)
+
+	// DeleteSessionAccountID clears both primary sticky key and sidecar meta key via separate single-key DELs.
+	require.NoError(t, cache.DeleteSessionAccountID(ctx, groupID, session))
+	_, err = cache.GetSessionAccountID(ctx, groupID, session)
+	require.ErrorIs(t, err, service.ErrStickySessionNotFound)
+	got, err = metaCache.GetStickySessionMeta(ctx, groupID, session)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	// Malformed JSON fails open to nil, nil instead of breaking scheduling.
+	require.NoError(t, client.Set(ctx, buildSessionMetaKey(groupID, session), "{corrupt", time.Minute).Err())
+	got, err = metaCache.GetStickySessionMeta(ctx, groupID, session)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
