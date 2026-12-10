@@ -350,6 +350,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		errMsg := "Upstream request failed"
 		switch resp.StatusCode {
 		case 429:
+			s.writeAnthropicRetryAfter(c, resp.Header)
 			errMsg = "Rate limit exceeded"
 		case 529:
 			errMsg = "Service overloaded"
@@ -483,6 +484,7 @@ func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx contex
 		errMsg := "Upstream request failed"
 		switch resp.StatusCode {
 		case 429:
+			s.writeAnthropicRetryAfter(c, resp.Header)
 			errMsg = "Rate limit exceeded"
 		case 529:
 			errMsg = "Service overloaded"

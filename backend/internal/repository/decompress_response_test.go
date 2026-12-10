@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"io"
 	"log/slog"
 	"net/http"
@@ -43,7 +44,8 @@ func TestDecompressResponseBodyExistingEncodings(t *testing.T) {
 	}{
 		{name: "gzip", encoding: "gzip", compress: compressGzip},
 		{name: "brotli", encoding: "br", compress: compressBrotli},
-		{name: "deflate", encoding: "deflate", compress: compressDeflate},
+		{name: "zlib-wrapped deflate", encoding: "deflate", compress: compressZlib},
+		{name: "raw deflate", encoding: "deflate", compress: compressDeflate},
 	}
 
 	for _, tt := range tests {
@@ -78,6 +80,26 @@ func TestDecompressResponseBodyWithoutEncodingLeavesBodyUntouched(t *testing.T) 
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	require.Equal(t, "plain", string(body))
+	require.NoError(t, resp.Body.Close())
+}
+
+func TestDecompressResponseBodyZlibDictionaryLeavesBodyUntouched(t *testing.T) {
+	payload := []byte("dictionary compressed data")
+	var compressed bytes.Buffer
+	writer, err := zlib.NewWriterLevelDict(&compressed, zlib.DefaultCompression, []byte("dictionary"))
+	require.NoError(t, err)
+	_, err = writer.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	original := compressed.Bytes()
+	resp := newEncodedResponse("deflate", original)
+
+	decompressResponseBody(resp)
+
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, original, body)
+	require.Equal(t, "deflate", resp.Header.Get("Content-Encoding"))
 	require.NoError(t, resp.Body.Close())
 }
 
@@ -184,6 +206,16 @@ func compressDeflate(t *testing.T, payload []byte) []byte {
 	zw, err := flate.NewWriter(&buf, flate.DefaultCompression)
 	require.NoError(t, err)
 	_, err = zw.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	return buf.Bytes()
+}
+
+func compressZlib(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	_, err := zw.Write(payload)
 	require.NoError(t, err)
 	require.NoError(t, zw.Close())
 	return buf.Bytes()

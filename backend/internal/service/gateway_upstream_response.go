@@ -717,6 +717,56 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 	return nil, fmt.Errorf("upstream error: %d (retries exhausted) message=%s", resp.StatusCode, upstreamMsg)
 }
 
+const AnthropicRetryStoppedReason GatewayFailureReason = "anthropic_retry_stopped"
+
+func anthropicStopMessage(account *Account, resp *http.Response, body []byte) string {
+	if account.Platform != PlatformAnthropic {
+		return ""
+	}
+	switch resp.StatusCode {
+	case http.StatusForbidden:
+		if isAccountSpecificForbiddenBody(body) {
+			return "Upstream access forbidden. Contact your administrator."
+		}
+	case http.StatusTooManyRequests:
+		switch gjson.GetBytes(body, "error.details.error_code").String() {
+		case "enforced_spend_limit_reached":
+			return "The upstream organization has reached its spending limit. Contact your administrator."
+		case "credits_required":
+			return "The upstream provider requires usage credits for this model. Contact your administrator."
+		}
+		if anthropicRequestsBackoff(account, resp) {
+			return "Upstream rate limit exceeded. Please retry later."
+		}
+	}
+	return ""
+}
+
+func (s *GatewayService) anthropicForwardError(account *Account, resp *http.Response, body []byte, disabled bool) *UpstreamFailoverError {
+	headers := resp.Header.Clone()
+	if s.responseHeaderFilter.IsRemoved("Retry-After") || responseheaders.SafeRetryAfter(headers) == "" {
+		headers.Del("Retry-After")
+	}
+	failure := &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body, ResponseHeaders: headers}
+	if message := anthropicStopMessage(account, resp, body); message != "" {
+		failure.NextAccountAction = NextAccountStop
+		failure.Reason = AnthropicRetryStoppedReason
+		failure.ClientMessage = message
+		return failure
+	}
+	failure.RetryableOnSameAccount = !disabled && !isDeterministicForbidden(resp.StatusCode, body) &&
+		account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
+	return failure
+}
+
+func (s *GatewayService) writeAnthropicRetryAfter(c *gin.Context, headers http.Header) {
+	if value := responseheaders.SafeRetryAfter(headers); value != "" && !s.responseHeaderFilter.IsRemoved("Retry-After") {
+		c.Header("Retry-After", value)
+	} else {
+		c.Writer.Header().Del("Retry-After")
+	}
+}
+
 // WritePreservedAnthropicErrorResponse forwards a final upstream error without
 // narrowing its JSON shape or changing its HTTP status. Once SSE has started,
 // its status is fixed, so deliver the complete error object as an error event.
@@ -725,9 +775,7 @@ func (s *GatewayService) WritePreservedAnthropicErrorResponse(c *gin.Context, re
 	streamStarted := gatewaySSEStarted(c)
 	MarkResponseCommitted(c)
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" && !s.responseHeaderFilter.IsRemoved("Retry-After") {
-		c.Header("Retry-After", retryAfter)
-	}
+	s.writeAnthropicRetryAfter(c, resp.Header)
 	if streamStarted {
 		c.Header("Content-Type", "text/event-stream")
 		errType := gjson.GetBytes(body, "error.type").String()

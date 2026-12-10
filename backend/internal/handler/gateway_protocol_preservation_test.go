@@ -91,3 +91,34 @@ func TestNativeProtocolExhaustedFailoverPreservesFinalError(t *testing.T) {
 	require.Equal(t, "7", rec.Header().Get("Retry-After"))
 	require.Equal(t, "req_fixture", rec.Header().Get("Request-Id"))
 }
+
+func TestAnthropicRetryAfterReachesClient(t *testing.T) {
+	h := &GatewayHandler{gatewayService: &service.GatewayService{}}
+	for _, run := range []struct {
+		name  string
+		write func(*gin.Context, *service.UpstreamFailoverError, bool)
+	}{
+		{"messages", func(c *gin.Context, e *service.UpstreamFailoverError, started bool) {
+			h.handleFailoverExhausted(c, e, service.PlatformAnthropic, started)
+		}},
+		{"chat", h.handleCCFailoverExhausted},
+		{"responses", h.handleResponsesFailoverExhausted},
+	} {
+		t.Run(run.name, func(t *testing.T) {
+			c, rec := nativeProtocolHandlerContext(t, false)
+			e := &service.UpstreamFailoverError{
+				StatusCode: http.StatusTooManyRequests, ResponseHeaders: http.Header{"Retry-After": {"120"}},
+				Reason: service.AnthropicRetryStoppedReason, NextAccountAction: service.NextAccountStop,
+				ClientMessage: "Upstream rate limit exceeded. Please retry later.",
+			}
+			state := NewFailoverState(3, false)
+			require.Equal(t, FailoverExhausted, state.HandleFailoverError(c.Request.Context(), nil, 1, service.PlatformAnthropic, 3, e))
+			require.Zero(t, state.SwitchCount)
+			run.write(c, state.LastFailoverErr, false)
+			require.Equal(t, http.StatusTooManyRequests, rec.Code)
+			require.Equal(t, "120", rec.Result().Header.Get("Retry-After"))
+			require.Equal(t, "false", rec.Result().Header.Get("X-Should-Retry"))
+			require.Contains(t, rec.Body.String(), "rate_limit_error")
+		})
+	}
+}

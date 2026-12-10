@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	// socks5DialTimeout 限制到 SOCKS5 代理自身的 TCP 建连耗时。
-	socks5DialTimeout = 10 * time.Second
+	// ProxySetupTimeout bounds connection setup through a proxy.
+	ProxySetupTimeout = 10 * time.Second
 	// socks5DialKeepAlive 与 Go 默认 keepalive 探测间隔保持一致。
 	socks5DialKeepAlive = 30 * time.Second
 )
@@ -35,7 +35,7 @@ const (
 // 覆盖 Transport.DialContext，因此调用方在 Transport 上设置的建连超时对这条路径
 // 无效，必须在这里补上。
 var socks5ForwardDialer = &net.Dialer{
-	Timeout:   socks5DialTimeout,
+	Timeout:   ProxySetupTimeout,
 	KeepAlive: socks5DialKeepAlive,
 }
 
@@ -64,23 +64,36 @@ func ConfigureTransportProxy(transport *http.Transport, proxyURL *url.URL) error
 		return nil
 
 	case "socks5", "socks5h":
-		dialer, err := proxy.FromURL(proxyURL, socks5ForwardDialer)
+		dial, err := NewSOCKS5DialContext(proxyURL)
 		if err != nil {
-			return fmt.Errorf("create socks5 dialer: %w", err)
+			return err
 		}
-		// 优先使用支持 context 的 DialContext，以支持请求取消和超时
-		if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
-			transport.DialContext = contextDialer.DialContext
-		} else {
-			// 回退路径：如果 dialer 不支持 ContextDialer，则包装为简单的 DialContext
-			// 注意：此回退不支持请求取消和超时控制
-			transport.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
-				return dialer.Dial(network, addr)
-			}
-		}
+		transport.DialContext = dial
 		return nil
 
 	default:
 		return fmt.Errorf("unsupported proxy scheme: %s", scheme)
 	}
+}
+
+// NewSOCKS5DialContext bounds TCP dialing and SOCKS negotiation, including when
+// net/http supplies a dial context without the original request's deadline.
+func NewSOCKS5DialContext(proxyURL *url.URL) (func(context.Context, string, string) (net.Conn, error), error) {
+	dialer, err := proxy.FromURL(proxyURL, socks5ForwardDialer)
+	if err != nil {
+		return nil, fmt.Errorf("create SOCKS5 dialer: %w", err)
+	}
+	contextDialer, ok := dialer.(proxy.ContextDialer)
+	if !ok {
+		return nil, fmt.Errorf("SOCKS5 dialer does not support context cancellation")
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, ProxySetupTimeout)
+		defer cancel()
+		conn, err := contextDialer.DialContext(ctx, network, addr)
+		if err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return conn, err
+	}, nil
 }

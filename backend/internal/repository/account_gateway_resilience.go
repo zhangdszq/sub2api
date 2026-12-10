@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -104,6 +105,62 @@ func (r *accountRepository) ExtendOverloadDeadline(ctx context.Context, id int64
 		return time.Time{}, service.ErrAccountNotFound
 	}
 	return effective, err
+}
+
+// ExtendModelRateLimitDeadlines applies independent observations from one
+// response in one statement. Refreshing the generation even for an equal or
+// shorter deadline prevents an older recovery from releasing this observation.
+func (r *accountRepository) ExtendModelRateLimitDeadlines(ctx context.Context, id int64, deadlines []service.ModelRateLimitDeadline) error {
+	if len(deadlines) == 0 {
+		return nil
+	}
+	payload, err := json.Marshal(deadlines)
+	if err != nil {
+		return err
+	}
+	const ctes = `prior AS (
+		SELECT id, CASE WHEN jsonb_typeof(extra)='object' THEN extra ELSE '{}'::jsonb END AS base,
+			CASE WHEN jsonb_typeof(extra->'model_rate_limits')='object' THEN extra->'model_rate_limits' ELSE '{}'::jsonb END AS limits
+		FROM accounts WHERE id=$1 AND deleted_at IS NULL FOR UPDATE
+	), observations AS (
+		SELECT d.scope, d.until, d.reason, prior.limits->d.scope AS existing,
+			NULLIF(prior.limits->d.scope->>'rate_limit_reset_at', '')::timestamptz AS previous_until
+		FROM prior CROSS JOIN jsonb_to_recordset($2::jsonb) AS d(scope text, until timestamptz, reason text)
+	), merged AS (
+		SELECT jsonb_object_agg(scope, jsonb_build_object(
+			'rate_limited_at', clock_timestamp(), 'generation', gen_random_uuid(),
+			'rate_limit_reset_at', GREATEST(previous_until, until),
+			'reason', CASE WHEN previous_until > until THEN existing->>'reason' ELSE reason END)) AS entries
+		FROM observations
+	), changed AS (
+		UPDATE accounts a SET extra=jsonb_set(prior.base, '{model_rate_limits}', prior.limits || merged.entries, true),
+			updated_at=clock_timestamp()
+		FROM prior, merged WHERE a.id=prior.id RETURNING a.id, a.updated_at AS effective_time
+	)`
+	stamp, err := r.gatewayAccountChangeTime(ctx, id, ctes, id, string(payload))
+	if err == nil && stamp.IsZero() {
+		return service.ErrAccountNotFound
+	}
+	return err
+}
+
+// ClearModelRateLimitIfObserved removes only the exact entry checked by the
+// caller. Full JSON equality also handles legacy entries without a generation.
+func (r *accountRepository) ClearModelRateLimitIfObserved(ctx context.Context, id int64, scope string, observed map[string]any) (bool, error) {
+	if len(observed) == 0 || scope == "" {
+		return false, nil
+	}
+	payload, err := json.Marshal(observed)
+	if err != nil {
+		return false, err
+	}
+	const ctes = `changed AS (
+		UPDATE accounts SET extra=extra #- ARRAY['model_rate_limits',$2::text], updated_at=clock_timestamp()
+		WHERE id=$1 AND deleted_at IS NULL AND extra #> ARRAY['model_rate_limits',$2::text] = $3::jsonb
+		RETURNING id, updated_at AS effective_time
+	)`
+	stamp, err := r.gatewayAccountChangeTime(ctx, id, ctes, id, scope, string(payload))
+	return !stamp.IsZero(), err
 }
 
 // Enqueue the scheduler update in the same statement as the account change.

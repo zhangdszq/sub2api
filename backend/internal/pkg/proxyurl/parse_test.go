@@ -120,7 +120,7 @@ func TestParse_含密码URL脱敏(t *testing.T) {
 		t.Error("升级后应保留 UserInfo")
 	}
 
-	// 场景 2: 带密码但缺少 host（触发 Redacted 脱敏路径）
+	// 场景 2: 带密码但缺少 host
 	_, _, err = Parse("http://user:secret_password@:0/")
 	if err == nil {
 		t.Fatal("缺少 host 应返回错误")
@@ -211,5 +211,23 @@ func TestParse_无Scheme裸地址(t *testing.T) {
 	_, _, err := Parse("proxy.example.com:8080")
 	if err == nil {
 		t.Fatal("无 scheme 的裸地址应返回错误")
+	}
+}
+
+func TestHostForLog(t *testing.T) {
+	for _, tc := range []struct{ raw, host string }{
+		{"  ", "direct"},
+		{"http://fixture-user:fixture-pass@proxy.example:8080/fixture-path?token=fixture-query#fixture-fragment", "proxy.example:8080"},
+		{"socks5h://fixture-user:fixture-pass@[::1]:1080", "[::1]:1080"},
+		{"http://fixture-user:fixture-pass@proxy.example/%xx", "proxy"},
+		{"http://fixture-user:fixture-pass@:8080/?token=fixture-query", "proxy"},
+	} {
+		if got := HostForLog(tc.raw); got != tc.host {
+			t.Errorf("HostForLog returned %q, want %q", got, tc.host)
+		}
+		_, _, err := Parse(tc.raw)
+		if err != nil && strings.Contains(err.Error(), "fixture-") {
+			t.Error("parse error contains part of the original proxy URL")
+		}
 	}
 }

@@ -215,11 +215,7 @@ func (s *GatewayService) ForwardAsResponses(
 				Kind:               "failover",
 				Message:            upstreamMsg,
 			})
-			return nil, &UpstreamFailoverError{
-				StatusCode:             resp.StatusCode,
-				ResponseBody:           respBody,
-				RetryableOnSameAccount: !shouldDisable && !isDeterministicForbidden(resp.StatusCode, respBody) && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
-			}
+			return nil, s.anthropicForwardError(account, resp, respBody, shouldDisable)
 		}
 
 		// Non-failover error: return Responses-formatted error to client

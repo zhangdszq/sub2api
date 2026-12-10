@@ -2016,7 +2016,7 @@ func (h *GatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotT
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
-	setNoRetryHeaderIfApplicable(c, statusCode, streamStarted, false)
+	setNoRetryHeaderIfApplicable(c, statusCode, streamStarted, failoverErr.Reason == service.AnthropicRetryStoppedReason)
 	// Keep normal account failover, but return the final upstream error without
 	// changing its status or fields for authenticated MICRO native requests.
 	if platform == service.PlatformAnthropic && service.IsAnthropicProtocolPreserved(c.Request.Context()) && len(responseBody) > 0 {
@@ -2032,6 +2032,9 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 		}
 		h.gatewayService.WritePreservedAnthropicErrorResponse(c, &http.Response{StatusCode: statusCode, Header: respHeaders}, responseBody)
 		return
+	}
+	if platform == service.PlatformAnthropic && statusCode == http.StatusTooManyRequests && !streamStarted && !c.Writer.Written() {
+		copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
 	}
 	if platform == service.PlatformAnthropic && h.gatewayService != nil && len(failoverErr.ResponseHeaders) > 0 {
 		h.gatewayService.WriteAnthropicResponseIDs(c, failoverErr.ResponseHeaders)

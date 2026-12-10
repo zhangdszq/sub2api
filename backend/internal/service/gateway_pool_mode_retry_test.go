@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -12,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGatewayCompatPoolMode429AllowsSameAccountRetry(t *testing.T) {
+func TestGatewayAnthropicForwardRetrySignals(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	tests := []struct {
@@ -21,6 +22,14 @@ func TestGatewayCompatPoolMode429AllowsSameAccountRetry(t *testing.T) {
 		body []byte
 		call func(*GatewayService, context.Context, *gin.Context, *Account, []byte) (*ForwardResult, error)
 	}{
+		{
+			name: "messages",
+			path: "/v1/messages",
+			body: []byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`),
+			call: func(svc *GatewayService, ctx context.Context, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+				return svc.Forward(ctx, c, account, &ParsedRequest{Body: NewRequestBodyRef(body), Model: "claude-sonnet-4-5"})
+			},
+		},
 		{
 			name: "chat completions",
 			path: "/v1/chat/completions",
@@ -40,39 +49,57 @@ func TestGatewayCompatPoolMode429AllowsSameAccountRetry(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
-				StatusCode: http.StatusTooManyRequests,
-				Header:     http.Header{"X-Request-Id": []string{"pool-429"}},
-				Body:       io.NopCloser(http.NoBody),
-			}}}
-			svc := &GatewayService{
-				cfg:                 &config.Config{},
-				httpUpstream:        upstream,
-				tlsFPProfileService: &TLSFingerprintProfileService{},
-			}
-			recorder := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(recorder)
-			c.Request = httptest.NewRequest(http.MethodPost, tt.path, nil)
-			account := &Account{
-				ID:       1,
-				Name:     "pool-account",
-				Platform: PlatformAnthropic,
-				Type:     AccountTypeAPIKey,
-				Credentials: map[string]any{
-					"api_key":   "test-key",
-					"pool_mode": true,
-				},
-			}
+		for _, tc := range []struct {
+			name    string
+			status  int
+			headers http.Header
+			body    string
+			stop    bool
+		}{
+			{"no hint", 429, nil, `{"error":{"message":"limit"}}`, false},
+			{"wait", 429, http.Header{"Retry-After": {"120"}}, `{"error":{"message":"limit"}}`, true},
+			{"no retry", 429, http.Header{"X-Should-Retry": {"false"}}, `{"error":{"message":"limit"}}`, true},
+			{"disabled", 403, nil, `{"error":{"message":"organization has been disabled"}}`, true},
+			{"monthly spend cap", 429, nil, `{"error":{"details":{"error_code":"enforced_spend_limit_reached"}}}`, true},
+			{"credits required", 429, nil, `{"error":{"details":{"error_code":"credits_required"}}}`, true},
+		} {
+			t.Run(tt.name+"/"+tc.name, func(t *testing.T) {
+				upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+					StatusCode: tc.status,
+					Header:     tc.headers,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				}}}
+				svc := &GatewayService{
+					cfg:                 &config.Config{},
+					rateLimitService:    &RateLimitService{},
+					httpUpstream:        upstream,
+					tlsFPProfileService: &TLSFingerprintProfileService{},
+				}
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, tt.path, nil)
+				account := &Account{
+					ID:       1,
+					Name:     "pool-account",
+					Platform: PlatformAnthropic,
+					Type:     AccountTypeAPIKey,
+					Credentials: map[string]any{
+						"api_key":   "test-key",
+						"pool_mode": true,
+					},
+				}
 
-			result, err := tt.call(svc, context.Background(), c, account, tt.body)
-			require.Nil(t, result)
-			var failoverErr *UpstreamFailoverError
-			require.ErrorAs(t, err, &failoverErr)
-			require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
-			require.True(t, failoverErr.RetryableOnSameAccount)
-			require.Equal(t, 1, upstream.callCount)
-			require.Empty(t, recorder.Body.String())
-		})
+				result, err := tt.call(svc, context.Background(), c, account, tt.body)
+				require.Nil(t, result)
+				var failoverErr *UpstreamFailoverError
+				require.ErrorAs(t, err, &failoverErr)
+				require.Equal(t, tc.status, failoverErr.StatusCode)
+				require.Equal(t, !tc.stop, failoverErr.RetryableOnSameAccount)
+				require.Equal(t, !tc.stop, failoverErr.ShouldRetryNextAccount())
+				require.Equal(t, tc.headers.Get("Retry-After"), failoverErr.ResponseHeaders.Get("Retry-After"))
+				require.Equal(t, 1, upstream.callCount)
+				require.Empty(t, recorder.Body.String())
+			})
+		}
 	}
 }

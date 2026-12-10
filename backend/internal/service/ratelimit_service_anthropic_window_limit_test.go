@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,6 +19,7 @@ type anthropicWindowLimitRepo struct {
 	tempUnschedCalls        int
 	lastRateLimitReset      time.Time
 	modelRateLimitCalls     int
+	modelBatches            [][]ModelRateLimitDeadline
 	lastModelRateLimitScope string
 	lastModelRateLimitReset time.Time
 	sessionWindowCalls      int
@@ -39,6 +41,16 @@ func (r *anthropicWindowLimitRepo) SetModelRateLimit(_ context.Context, _ int64,
 	r.modelRateLimitCalls++
 	r.lastModelRateLimitScope = scope
 	r.lastModelRateLimitReset = resetAt
+	return nil
+}
+
+func (r *anthropicWindowLimitRepo) ExtendModelRateLimitDeadlines(ctx context.Context, id int64, limits []ModelRateLimitDeadline) error {
+	r.modelBatches = append(r.modelBatches, limits)
+	for _, limit := range limits {
+		if err := r.SetModelRateLimit(ctx, id, limit.Scope, limit.Until, limit.Reason); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -150,7 +162,7 @@ func TestHandleUpstreamError_Anthropic7dOiOnlyMarksModelRateLimit(t *testing.T) 
 	require.Zero(t, repo.tempUnschedCalls, "7d_oi window must not trigger local temp-unsched rules")
 	require.Zero(t, repo.sessionWindowCalls, "7d_oi window must not rewrite the 5h session window as rejected")
 	require.Equal(t, 1, repo.modelRateLimitCalls)
-	require.Equal(t, anthropicFableRateLimitKey, repo.lastModelRateLimitScope)
+	require.Equal(t, anthropicFableWindowKey, repo.lastModelRateLimitScope)
 	require.Equal(t, resetOI, repo.lastModelRateLimitReset)
 
 	// 429 响应头也要被动采样，避免 7d F 进度条在限流期内冻结在旧值
@@ -176,7 +188,7 @@ func TestHandleUpstreamError_AnthropicFableCreditsRequiredOnlyMarksModelRateLimi
 	require.Zero(t, repo.rateLimitCalls, "Fable entitlement failure must not rate limit the whole account")
 	require.Zero(t, repo.sessionWindowCalls, "Fable entitlement failure must not rewrite the shared session window")
 	require.Equal(t, 1, repo.modelRateLimitCalls)
-	require.Equal(t, anthropicFableRateLimitKey, repo.lastModelRateLimitScope)
+	require.Equal(t, anthropicFableRequiredKey, repo.lastModelRateLimitScope)
 	require.Equal(t, resetAt, repo.lastModelRateLimitReset)
 }
 
@@ -191,7 +203,7 @@ func TestHandleUpstreamError_AnthropicFableCreditsRequiredFallsBackToRequestedMo
 
 	require.Zero(t, repo.rateLimitCalls)
 	require.Equal(t, 1, repo.modelRateLimitCalls)
-	require.Equal(t, anthropicFableRateLimitKey, repo.lastModelRateLimitScope)
+	require.Equal(t, anthropicFableRequiredKey, repo.lastModelRateLimitScope)
 	require.True(t, repo.lastModelRateLimitReset.After(startedAt))
 }
 
@@ -254,7 +266,7 @@ func TestHandleUpstreamError_Anthropic5hWindowStillWinsOver7dOi(t *testing.T) {
 	require.Equal(t, 1, repo.rateLimitCalls, "exhausted 5h window must still rate limit the account")
 	require.Equal(t, reset5h, repo.lastRateLimitReset)
 	require.Equal(t, 1, repo.modelRateLimitCalls)
-	require.Equal(t, anthropicFableRateLimitKey, repo.lastModelRateLimitScope)
+	require.Equal(t, anthropicFableWindowKey, repo.lastModelRateLimitScope)
 }
 
 func TestHandleUpstreamError_AnthropicAccountWindowStillWinsOver7dOi(t *testing.T) {
@@ -275,7 +287,7 @@ func TestHandleUpstreamError_AnthropicAccountWindowStillWinsOver7dOi(t *testing.
 	require.Equal(t, 1, repo.rateLimitCalls, "exhausted 7d window must still rate limit the account")
 	require.Equal(t, resetOI, repo.lastRateLimitReset)
 	require.Equal(t, 1, repo.modelRateLimitCalls, "Fable model rate limit should also be recorded")
-	require.Equal(t, anthropicFableRateLimitKey, repo.lastModelRateLimitScope)
+	require.Equal(t, anthropicFableWindowKey, repo.lastModelRateLimitScope)
 }
 
 func TestHandleUpstreamError_Anthropic429Without7dOiKeepsLegacyBehavior(t *testing.T) {
@@ -302,4 +314,178 @@ func TestHandleUpstreamError_Anthropic429Without7dOiKeepsLegacyBehavior(t *testi
 	require.Equal(t, 1, repo.rateLimitCalls)
 	require.Equal(t, reset5h, repo.lastRateLimitReset, "legacy path picks the sooner reset")
 	require.Equal(t, 1, repo.sessionWindowCalls)
+}
+
+func TestAnthropic429RetryAfterDeadline(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	earlier := now.Add(10 * time.Minute)
+	later := now.Add(2 * time.Hour)
+	for _, tc := range []struct {
+		name, retry, resetHeader, statusHeader string
+		window, want                           time.Time
+	}{
+		{name: "date only", retry: earlier.UTC().Format(http.TimeFormat), want: earlier},
+		{name: "aggregate later", retry: "90", resetHeader: "anthropic-ratelimit-unified-reset", window: later, want: later},
+		{name: "aggregate earlier", retry: later.UTC().Format(http.TimeFormat), resetHeader: "anthropic-ratelimit-unified-reset", window: earlier, want: later},
+		{name: "nonexhausted window", retry: later.UTC().Format(http.TimeFormat), resetHeader: "anthropic-ratelimit-unified-5h-reset", window: earlier, want: later},
+		{name: "rejected with only aggregate reset", retry: "90", resetHeader: "anthropic-ratelimit-unified-reset", statusHeader: "anthropic-ratelimit-unified-5h-status", window: later, want: later},
+		{name: "exhausted window", retry: later.UTC().Format(http.TimeFormat), resetHeader: "anthropic-ratelimit-unified-5h-reset", statusHeader: "anthropic-ratelimit-unified-5h-status", window: earlier, want: later},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := http.Header{"Retry-After": {tc.retry}}
+			if tc.resetHeader != "" {
+				headers.Set(tc.resetHeader, strconv.FormatInt(tc.window.Unix(), 10))
+			}
+			if tc.statusHeader != "" {
+				headers.Set(tc.statusHeader, "rejected")
+			}
+			repo := &anthropicWindowLimitRepo{}
+			svc := NewRateLimitService(repo, nil, nil, nil, nil)
+			account := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic}
+			svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, headers, nil)
+			require.Equal(t, 1, repo.rateLimitCalls)
+			require.True(t, tc.want.Equal(repo.lastRateLimitReset), "want %v, got %v", tc.want, repo.lastRateLimitReset)
+			if tc.resetHeader == "" {
+				require.Zero(t, repo.sessionWindowCalls)
+			}
+		})
+	}
+}
+
+func TestAnthropic429RetryAfterRespectsExplicitWaitWithFallbackDisabled(t *testing.T) {
+	repo := &anthropicWindowLimitRepo{}
+	settings := newMockSettingRepo()
+	settings.data[SettingKeyRateLimit429CooldownSettings] = `{"enabled":false,"cooldown_seconds":5}`
+	svc := NewRateLimitService(repo, nil, nil, nil, nil)
+	svc.SetSettingService(NewSettingService(settings, &config.Config{}))
+	account := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic}
+	start := time.Now()
+	headers := http.Header{"Retry-After": {"120"}}
+	headers.Set("anthropic-ratelimit-unified-reset", "malformed")
+	svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, headers, nil)
+	require.False(t, repo.lastRateLimitReset.Before(start.Add(120*time.Second)))
+	require.False(t, repo.lastRateLimitReset.After(time.Now().Add(120*time.Second)))
+	require.Zero(t, repo.sessionWindowCalls)
+
+	for _, values := range [][]string{{"0"}, {"-1"}, {"1e3"}, {"18446744073709551615"}, {"60", "600"}, {"Sun, 06 Nov 1994 08:49:37 GMT"}} {
+		svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, http.Header{"Retry-After": values}, nil)
+	}
+	require.Equal(t, 1, repo.rateLimitCalls, "invalid or expired hints must leave the disabled fallback in effect")
+}
+
+func TestAnthropic429RetryAfterPreservesModelScope(t *testing.T) {
+	now := time.Now()
+	retryAt := now.Add(3 * time.Hour).Truncate(time.Second)
+	for _, tc := range []struct {
+		name, body string
+		window     bool
+	}{
+		{name: "Fable credits", body: `{"error":{"details":{"error_code":"credits_required","model":"claude-fable-5"}}}`},
+		{name: "Fable window without a reset", window: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &anthropicWindowLimitRepo{}
+			svc := NewRateLimitService(repo, nil, nil, nil, nil)
+			account := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic}
+			headers := http.Header{"Retry-After": {retryAt.UTC().Format(http.TimeFormat)}}
+			if tc.window {
+				headers.Set("anthropic-ratelimit-unified-7d_oi-status", "rejected")
+			}
+			svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, headers, []byte(tc.body), "claude-fable-5")
+			require.Zero(t, repo.rateLimitCalls)
+			require.Equal(t, anthropicFableRequiredKey, repo.lastModelRateLimitScope)
+			require.True(t, repo.lastModelRateLimitReset.Equal(retryAt))
+		})
+	}
+}
+
+type extendingAnthropicWindowRepo struct {
+	anthropicWindowLimitRepo
+	extensions int
+}
+
+func (r *extendingAnthropicWindowRepo) SetRateLimitedIfLater(_ context.Context, _ int64, resetAt time.Time) error {
+	r.extensions++
+	if resetAt.After(r.lastRateLimitReset) {
+		r.lastRateLimitReset = resetAt
+	}
+	return nil
+}
+
+func TestAnthropic429OutOfOrderResponsesKeepLaterDeadline(t *testing.T) {
+	// A second in-flight request has the same (stale) account snapshot; the
+	// previously received explicit wait exists only in the repository.
+	repo := &extendingAnthropicWindowRepo{}
+	svc := NewRateLimitService(repo, nil, nil, nil, nil)
+	account := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic}
+	later := time.Now().Add(time.Hour).Truncate(time.Second)
+	svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, http.Header{"Retry-After": {later.UTC().Format(http.TimeFormat)}}, nil)
+	svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, http.Header{}, nil)
+	require.Equal(t, 2, repo.extensions)
+	require.Zero(t, repo.rateLimitCalls, "no unconditional reset may replace the provider's deadline")
+	require.True(t, repo.lastRateLimitReset.Equal(later))
+}
+
+func TestAnthropic429RetryAfterWithLocalPause(t *testing.T) {
+	repo := &anthropicWindowLimitRepo{}
+	svc := NewRateLimitService(repo, nil, nil, nil, nil)
+	account := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic,
+		Credentials: map[string]any{
+			"temp_unschedulable_enabled": true,
+			"temp_unschedulable_rules": []any{map[string]any{
+				"error_code": float64(http.StatusTooManyRequests), "keywords": []any{"rate limit"}, "duration_minutes": float64(1),
+			}},
+		},
+	}
+	retryAt := time.Now().Add(time.Hour).Truncate(time.Second)
+	headers := http.Header{"Retry-After": {retryAt.UTC().Format(http.TimeFormat)}}
+	svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, headers, []byte(`{"error":{"message":"rate limit"}}`))
+	require.Equal(t, 1, repo.tempUnschedCalls)
+	require.True(t, repo.lastRateLimitReset.Equal(retryAt))
+}
+
+func TestAnthropic429RetryAfterWithRejectedSharedAndModelWindows(t *testing.T) {
+	repo := &anthropicWindowLimitRepo{}
+	svc := NewRateLimitService(repo, nil, nil, nil, nil)
+	account := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic}
+	retryAt := time.Now().Add(time.Hour).Truncate(time.Second)
+	headers := http.Header{"Retry-After": {retryAt.UTC().Format(http.TimeFormat)}}
+	headers.Set("anthropic-ratelimit-unified-7d_oi-status", "rejected")
+	headers.Set("anthropic-ratelimit-unified-7d-status", "rejected")
+	svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, headers, nil, "claude-fable-5")
+	require.True(t, repo.lastRateLimitReset.Equal(retryAt))
+	require.True(t, repo.lastModelRateLimitReset.Equal(retryAt))
+}
+
+func TestAnthropic429FableWindowCreditsAndExplicitWaitRemainIndependent(t *testing.T) {
+	windowEnd := time.Now().Add(4 * time.Hour).UTC().Truncate(time.Second)
+	creditEnd := windowEnd.Add(-time.Hour)
+	retryEnd := creditEnd.Add(-time.Hour)
+	headers := http.Header{"Retry-After": {retryEnd.Format(http.TimeFormat)}}
+	headers.Set("anthropic-ratelimit-unified-7d_oi-status", "rejected")
+	headers.Set("anthropic-ratelimit-unified-7d_oi-reset", strconv.FormatInt(windowEnd.Unix(), 10))
+	headers.Set("anthropic-ratelimit-unified-reset", strconv.FormatInt(creditEnd.Unix(), 10))
+	body := []byte(`{"error":{"details":{"error_code":"credits_required","model":"claude-fable-5"}}}`)
+
+	repo := &anthropicWindowLimitRepo{}
+	svc := NewRateLimitService(repo, nil, nil, nil, nil)
+	account := &Account{ID: 42, Platform: PlatformAnthropic, Type: AccountTypeOAuth}
+	svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, headers, body, "claude-fable-5")
+	require.Zero(t, repo.rateLimitCalls)
+	require.Len(t, repo.modelBatches, 1)
+	limits := repo.modelBatches[0]
+	require.Len(t, limits, 2)
+	require.Equal(t, anthropicFableWindowKey, limits[0].Scope)
+	require.True(t, limits[0].Until.Equal(windowEnd))
+	require.Equal(t, anthropicFableRequiredKey, limits[1].Scope)
+	require.True(t, limits[1].Until.Equal(creditEnd))
+	for _, limit := range limits {
+		setAccountModelRateLimitSnapshot(account, limit.Scope, limit.Until, limit.Reason, time.Now())
+	}
+
+	store := &fableRecoveryRepo{}
+	require.True(t, recoverAnthropicFableWindowLimit(context.Background(), store, account, 0.3))
+	require.Equal(t, []string{anthropicFableWindowKey}, store.clearedScopes)
+	require.True(t, account.isModelRateLimitedWithContext(context.Background(), "claude-fable-5[1m]"))
+	require.False(t, account.isModelRateLimitedWithContext(context.Background(), "claude-sonnet-5"))
 }

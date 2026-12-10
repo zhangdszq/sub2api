@@ -2,6 +2,7 @@ package repository
 
 import (
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"fmt"
 	"io"
@@ -153,12 +154,19 @@ func TestHTTPUpstreamConcurrentEarlyCloseDoesNotPoisonNextResponse(t *testing.T)
 }
 
 func TestHTTPUpstreamCompletedBodyPreservesKeepAlive(t *testing.T) {
-	for _, encoding := range []string{"", "gzip"} {
+	for _, encoding := range []string{"", "gzip", "deflate"} {
 		t.Run("encoding="+encoding, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if encoding == "gzip" {
 					w.Header().Set("Content-Encoding", encoding)
 					zw := gzip.NewWriter(w)
+					_, _ = io.WriteString(zw, "complete response")
+					_ = zw.Close()
+					return
+				}
+				if encoding == "deflate" {
+					w.Header().Set("Content-Encoding", encoding)
+					zw := zlib.NewWriter(w)
 					_, _ = io.WriteString(zw, "complete response")
 					_ = zw.Close()
 					return

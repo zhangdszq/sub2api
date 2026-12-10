@@ -7,7 +7,7 @@
 package proxyurl
 
 import (
-	"fmt"
+	"errors"
 	"net/url"
 	"strings"
 )
@@ -30,7 +30,7 @@ var allowedSchemes = map[string]bool{
 // 验证规则:
 //   - TrimSpace 后为空视为直连
 //   - url.Parse 失败返回 error（不含原始 URL，防凭据泄露）
-//   - Host 为空返回 error（用 Redacted() 脱敏）
+//   - Host 为空返回 error（不包含输入值）
 //   - Scheme 必须为 http/https/socks5/socks5h
 //   - socks5:// 自动升级为 socks5h://（确保 DNS 由代理端解析，防止 DNS 泄漏）
 func Parse(raw string) (trimmed string, parsed *url.URL, err error) {
@@ -41,17 +41,17 @@ func Parse(raw string) (trimmed string, parsed *url.URL, err error) {
 
 	parsed, err = url.Parse(trimmed)
 	if err != nil {
-		// 不使用 %w 包装，避免 url.Parse 的底层错误消息泄漏原始 URL（可能含凭据）
-		return "", nil, fmt.Errorf("invalid proxy URL: %v", err)
+		// url.Error includes the original URL even when formatted without wrapping.
+		return "", nil, errors.New("invalid proxy URL")
 	}
 
 	if parsed.Host == "" || parsed.Hostname() == "" {
-		return "", nil, fmt.Errorf("proxy URL missing host: %s", parsed.Redacted())
+		return "", nil, errors.New("proxy URL missing host")
 	}
 
 	scheme := strings.ToLower(parsed.Scheme)
 	if !allowedSchemes[scheme] {
-		return "", nil, fmt.Errorf("unsupported proxy scheme %q (allowed: http, https, socks5, socks5h)", scheme)
+		return "", nil, errors.New("unsupported proxy scheme (allowed: http, https, socks5, socks5h)")
 	}
 
 	// 自动升级 socks5 → socks5h，确保 DNS 由代理端解析，防止 DNS 泄漏。
@@ -63,4 +63,17 @@ func Parse(raw string) (trimmed string, parsed *url.URL, err error) {
 	}
 
 	return trimmed, parsed, nil
+}
+
+// HostForLog returns only the proxy host and port. Invalid URLs can contain
+// credentials in any component, so they get a fixed label.
+func HostForLog(raw string) string {
+	_, u, err := Parse(raw)
+	if err != nil {
+		return "proxy"
+	}
+	if u == nil {
+		return "direct"
+	}
+	return u.Host
 }

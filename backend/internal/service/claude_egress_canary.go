@@ -8,13 +8,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 )
 
@@ -130,14 +130,6 @@ func shouldRunAnthropicEgressCanary(req *http.Request, proxyURL string, account 
 	return strings.EqualFold(req.URL.Hostname(), "api.anthropic.com")
 }
 
-func sanitizeProxyHostForLog(proxyURL string) string {
-	u, err := url.Parse(strings.TrimSpace(proxyURL))
-	if err != nil || u.Host == "" {
-		return "proxy"
-	}
-	return u.Host
-}
-
 func isAnthropicBlockedCountry(loc string) bool {
 	_, blocked := anthropicBlockedCountryCodes[strings.ToUpper(strings.TrimSpace(loc))]
 	return blocked
@@ -225,7 +217,7 @@ func (c *anthropicEgressCanary) check(
 	}
 
 	now := c.currentTime()
-	proxyHost := sanitizeProxyHostForLog(proxyURL)
+	proxyHost := proxyurl.HostForLog(proxyURL)
 	accountID := account.ID
 	accountConcurrency := account.Concurrency
 

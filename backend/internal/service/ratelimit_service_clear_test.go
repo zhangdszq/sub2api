@@ -311,3 +311,22 @@ func TestRateLimitService_RecoverAccountState_InvalidatesOAuthTokenOnErrorRecove
 	require.Len(t, invalidator.accounts, 1)
 	require.Equal(t, int64(21), invalidator.accounts[0].ID)
 }
+
+func TestSuccessfulProbePreservesAnthropicRateLimit(t *testing.T) {
+	now := time.Now()
+	until := now.Add(time.Hour)
+	repo := &rateLimitClearRepoStub{getByIDAccount: &Account{
+		ID: 42, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusError,
+		RateLimitedAt: &now, RateLimitResetAt: &until,
+	}}
+	blocker := &runtimeBlockRecorder{}
+	svc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	svc.SetAccountRuntimeBlocker(blocker)
+	result, err := svc.RecoverAccountAfterSuccessfulTest(context.Background(), 42)
+	require.NoError(t, err)
+	require.True(t, result.ClearedError)
+	require.False(t, result.ClearedRateLimit)
+	require.Zero(t, repo.clearRateLimitCalls)
+	require.Zero(t, repo.clearModelRateLimitCalls)
+	require.Empty(t, blocker.clearedIDs)
+}

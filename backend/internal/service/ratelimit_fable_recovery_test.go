@@ -24,11 +24,22 @@ type fableRecoveryRepo struct {
 	sessionWindowMockRepo
 	clearedScopes []string
 	clearErr      error
+	stale         bool
 }
 
-func (r *fableRecoveryRepo) ClearModelRateLimit(_ context.Context, _ int64, scope string) error {
+func (r *fableRecoveryRepo) ClearModelRateLimitIfObserved(_ context.Context, _ int64, scope string, observed map[string]any) (bool, error) {
+	if r.stale || len(observed) == 0 {
+		return false, nil
+	}
 	r.clearedScopes = append(r.clearedScopes, scope)
-	return r.clearErr
+	return r.clearErr == nil, r.clearErr
+}
+
+func TestPassiveFableRecoveryKeepsRearmedWindow(t *testing.T) {
+	account := newFableRecoveryAccount(anthropicFableWindowReason, nil)
+	repo := &fableRecoveryRepo{stale: true}
+	require.False(t, recoverAnthropicFableWindowLimit(context.Background(), repo, account, 0.2))
+	require.True(t, account.isRateLimitActiveForKey(anthropicFableRateLimitKey))
 }
 
 func newFableRecoveryAccount(reason string, extraLimits map[string]any) *Account {

@@ -20,6 +20,44 @@ func (s *AccountRepoSuite) TestRequestForbiddenRecoveryAndOverloadDeadline() {
 	verifyGatewayPenalties(s.T(), s.repo, a.ID)
 }
 
+func (s *AccountRepoSuite) TestModelRateLimitExtensionAndObservedWindowRecovery() {
+	account := &service.Account{Name: "model deadline", Platform: service.PlatformAnthropic, Type: service.AccountTypeOAuth,
+		Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{}, Extra: map[string]any{}}
+	s.Require().NoError(s.repo.Create(s.ctx, account))
+	const window, mandatory = "anthropic:fable:7d_oi", "anthropic:fable:required"
+	until := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	extend := func(until time.Time) {
+		s.Require().NoError(s.repo.ExtendModelRateLimitDeadlines(s.ctx, account.ID, []service.ModelRateLimitDeadline{
+			{Scope: window, Until: until, Reason: "window"}, {Scope: mandatory, Until: until, Reason: "retry_after"},
+		}))
+	}
+	read := func() map[string]any {
+		row, err := s.repo.GetByID(s.ctx, account.ID)
+		s.Require().NoError(err)
+		return row.Extra["model_rate_limits"].(map[string]any)
+	}
+	extend(until)
+	observed := read()[window].(map[string]any)
+	extend(until.Add(-time.Minute))
+	current := read()
+	for _, scope := range []string{window, mandatory} {
+		got, err := time.Parse(time.RFC3339, current[scope].(map[string]any)["rate_limit_reset_at"].(string))
+		s.Require().NoError(err)
+		s.Require().True(got.Equal(until))
+	}
+	winner := current[window].(map[string]any)
+	s.Require().NotEqual(observed["generation"], winner["generation"])
+	cleared, err := s.repo.ClearModelRateLimitIfObserved(s.ctx, account.ID, window, observed)
+	s.Require().NoError(err)
+	s.Require().False(cleared)
+	cleared, err = s.repo.ClearModelRateLimitIfObserved(s.ctx, account.ID, window, winner)
+	s.Require().NoError(err)
+	s.Require().True(cleared)
+	after := read()
+	s.Require().NotContains(after, window)
+	s.Require().Equal(current[mandatory], after[mandatory])
+}
+
 func verifyGatewayPenalties(t *testing.T, repo *accountRepository, id int64) {
 	t.Helper()
 	ctx := context.Background()

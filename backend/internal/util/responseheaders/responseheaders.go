@@ -1,8 +1,11 @@
 package responseheaders
 
 import (
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 )
@@ -135,4 +138,33 @@ func WriteFilteredHeaders(dst http.Header, src http.Header, filter *CompiledHead
 			dst.Add(key, value)
 		}
 	}
+}
+
+// ParseRetryAfter accepts a single HTTP delay in seconds or an HTTP date.
+func ParseRetryAfter(headers http.Header, now time.Time) (string, time.Time) {
+	values := headers.Values("Retry-After")
+	if len(values) != 1 || strings.ContainsAny(values[0], "\r\n") {
+		return "", time.Time{}
+	}
+	value := strings.TrimSpace(values[0])
+	if value == "" || len(value) > 128 {
+		return "", time.Time{}
+	}
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil && seconds <= math.MaxInt64/uint64(time.Second) {
+		return value, now.Add(time.Duration(seconds) * time.Second)
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return value, date
+	}
+	return "", time.Time{}
+}
+
+// SafeRetryAfter preserves the gateway's one-week ceiling for client-facing hints.
+func SafeRetryAfter(headers http.Header) string {
+	now := time.Now()
+	value, resetAt := ParseRetryAfter(headers, now)
+	if resetAt.After(now.Add(7 * 24 * time.Hour)) {
+		return ""
+	}
+	return value
 }

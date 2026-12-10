@@ -19,7 +19,7 @@ var errStub = errors.New("stub dial")
 // 代理不可达时会一直卡到内核 TCP 重传耗尽（Linux 约 130 秒）。
 func TestSOCKS5ForwardDialerHasBoundedTimeout(t *testing.T) {
 	require.Greater(t, socks5ForwardDialer.Timeout, time.Duration(0))
-	require.Equal(t, socks5DialTimeout, socks5ForwardDialer.Timeout)
+	require.Equal(t, ProxySetupTimeout, socks5ForwardDialer.Timeout)
 	require.Equal(t, socks5DialKeepAlive, socks5ForwardDialer.KeepAlive)
 }
 

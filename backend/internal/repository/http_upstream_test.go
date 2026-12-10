@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,38 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
+
+func TestHTTPUpstreamLogsExcludeProxyCredentials(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIHTTP2 = config.GatewayOpenAIHTTP2Config{
+		Enabled:                   true,
+		AllowProxyFallbackToHTTP1: true,
+		FallbackErrorThreshold:    1,
+	}
+	svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	const endpoint = "http://log-test-user:log-test-password@proxy.example:8080"
+	profile := &tlsfingerprint.Profile{Name: "test"}
+	for range 2 {
+		_, err := svc.getClientEntryWithTLS(endpoint, 1, 1, profile, service.HTTPUpstreamProfileDefault, false, false)
+		require.NoError(t, err)
+	}
+	svc.recordOpenAIHTTP2Failure(service.HTTPUpstreamProfileOpenAI, upstreamProtocolModeOpenAIH2, endpoint, errors.New("http2: protocol error"))
+
+	req := httptest.NewRequest(http.MethodGet, "https://upstream.invalid", nil)
+	_, err := svc.DoWithTLS(req, endpoint+"/%xx", 1, 1, profile)
+	require.Error(t, err)
+	output := logs.String()
+	for _, event := range []string{"tls_fingerprint_reusing_client", "tls_fingerprint_creating_new_client", "openai_http2_proxy_fallback_activated", "tls_fingerprint_acquire_client_failed"} {
+		require.Contains(t, output, event)
+	}
+	require.NotContains(t, output, "log-test-user")
+	require.NotContains(t, output, "log-test-password")
+}
 
 func TestHTTPUpstreamDoCanDisableRedirectsPerRequest(t *testing.T) {
 	var redirectedCalls atomic.Int64

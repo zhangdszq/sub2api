@@ -445,3 +445,17 @@ func TestUpdateSessionWindow_NoStatusHeader(t *testing.T) {
 		t.Errorf("expected no calls when status header absent, got %d", len(repo.sessionWindowCalls))
 	}
 }
+
+func TestUpdateSessionWindowAllowedPreservesAnthropicCooldown(t *testing.T) {
+	repo := &sessionWindowMockRepo{}
+	svc := &RateLimitService{accountRepo: repo}
+	now := time.Now()
+	until := now.Add(time.Hour)
+	account := &Account{ID: 42, Platform: PlatformAnthropic, RateLimitedAt: &now, RateLimitResetAt: &until}
+	headers := http.Header{}
+	headers.Set("anthropic-ratelimit-unified-5h-status", "allowed")
+	svc.UpdateSessionWindow(context.Background(), account, headers)
+	if len(repo.clearRateLimitIDs) != 0 {
+		t.Fatal("an allowed 5h sample cleared an active cooldown")
+	}
+}

@@ -462,7 +462,12 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
 	}
 	if lastErr != nil {
 		copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
-		setNoRetryHeaderIfApplicable(c, lastErr.StatusCode, streamStarted, false)
+		setNoRetryHeaderIfApplicable(c, lastErr.StatusCode, streamStarted, lastErr.Reason == service.AnthropicRetryStoppedReason)
+	}
+	if lastErr != nil && lastErr.Reason == service.AnthropicRetryStoppedReason {
+		_, code, _ := h.mapUpstreamError(lastErr.StatusCode)
+		h.chatCompletionsErrorResponse(c, lastErr.StatusCode, code, lastErr.ClientMessage)
+		return
 	}
 	if lastErr != nil && lastErr.IsCredentialFailure() {
 		status, message := credentialFailoverClientResponse(lastErr)

@@ -18,7 +18,9 @@ const (
 	openAICodexSparkRateLimitReason    = "openai_codex_spark_rate_limit"
 	// anthropicFableRateLimitKey 是 Anthropic 7d_oi（Fable 专属 7d 窗口）限流的
 	// 家族级 scope：命中后所有 Fable 变体（含 [1m] 等后缀）都不再调度到该账号。
-	anthropicFableRateLimitKey   = "claude-fable-5"
+	anthropicFableRateLimitKey   = "claude-fable-5" // existing cooldowns and administrator thresholds
+	anthropicFableWindowKey      = "anthropic:fable:7d_oi"
+	anthropicFableRequiredKey    = "anthropic:fable:required"
 	anthropicOverloadScopePrefix = "anthropic:overload:"
 	anthropicOverloadReason      = "anthropic_529_overload"
 )
@@ -90,8 +92,11 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 			keys = append(keys, openAIImageGenerationRateLimitKey)
 		}
 	case PlatformAnthropic:
-		if isAnthropicFableModel(modelKey) && modelKey != anthropicFableRateLimitKey {
-			keys = append(keys, anthropicFableRateLimitKey)
+		if isAnthropicFableModel(modelKey) {
+			if modelKey != anthropicFableRateLimitKey {
+				keys = append(keys, anthropicFableRateLimitKey)
+			}
+			keys = append(keys, anthropicFableWindowKey, anthropicFableRequiredKey)
 		}
 		if overloadScope := anthropicOverloadScopeForModel(modelKey); overloadScope != "" && overloadScope != modelKey {
 			keys = append(keys, overloadScope)

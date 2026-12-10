@@ -113,7 +113,7 @@ func TestHandleUpstreamError_SamplesWeeklyUsageWithoutFiveHourHeaders(t *testing
 			}
 			if scenario == "fable_only" {
 				require.Equal(t, 1, repo.modelLimitCalls)
-				require.Equal(t, anthropicFableRateLimitKey, repo.modelLimitScope)
+				require.Equal(t, anthropicFableWindowKey, repo.modelLimitScope)
 				require.Equal(t, reset, repo.modelLimitReset)
 				require.Equal(t, []string{anthropicFableWindowReason}, repo.modelLimitReasons)
 			} else {

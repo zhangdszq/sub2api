@@ -742,6 +742,15 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 		if account.Platform == PlatformAnthropic {
 			PreserveAnthropicUsageObservations(normalizedExtra, account.Extra)
+			// Preserve per-account TLS fingerprint opt-in across routine control-plane PUT syncs
+			// that do not explicitly pass enable_tls_fingerprint (explicit true/false still overrides).
+			for _, tlsKey := range []string{"enable_tls_fingerprint", "tls_fingerprint_profile_id"} {
+				if _, explicitlySet := normalizedExtra[tlsKey]; !explicitlySet {
+					if v, ok := account.Extra[tlsKey]; ok {
+						normalizedExtra[tlsKey] = v
+					}
+				}
+			}
 		}
 		normalizedExtra = prepareCodexFingerprintExtraForUpdate(account, normalizedExtra)
 		account.Extra = normalizedExtra
