@@ -28,15 +28,19 @@ func (r instanceRole) GetCredentials() (sls.Credentials, error) {
 }
 
 func replayCredentials() (sls.CredentialsProvider, error) {
+	role := os.Getenv("ANYTOKEN_REPLAY_SLS_ROLE")
 	id, idSet := os.LookupEnv("ANYTOKEN_REPLAY_SLS_ACCESS_KEY_ID")
 	secret, secretSet := os.LookupEnv("ANYTOKEN_REPLAY_SLS_ACCESS_KEY_SECRET")
-	if idSet || secretSet {
+	if role == "" && (idSet || secretSet) {
 		if id == "" || secret == "" {
 			return nil, errors.New("both replay SLS AccessKey fields must be set")
 		}
 		return sls.NewStaticCredentialsProvider(id, secret, ""), nil
 	}
 	config := (&credentials.Config{}).SetType("ecs_ram_role").SetDisableIMDSv1(true).SetConnectTimeout(1000)
+	if role != "" {
+		config.SetRoleName(role)
+	}
 	provider, err := credentials.NewCredential(config)
 	if err != nil {
 		return nil, err
