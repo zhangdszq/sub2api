@@ -25,6 +25,11 @@ func (h *AccountHandler) InventoryProfile(c *gin.Context) {
 		response.BadRequest(c, "Invalid account id")
 		return
 	}
+	enrolledID, parseErr := strconv.ParseInt(os.Getenv("ANYTOKEN_OAUTH_PROFILE_REMOTE_ID"), 10, 64)
+	if parseErr != nil || id != enrolledID {
+		response.Error(c, 404, "Account not enrolled")
+		return
+	}
 	a, err := h.adminService.GetAccount(ctx, id)
 	if err != nil {
 		response.ErrorFrom(c, err)
