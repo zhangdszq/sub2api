@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/replaytrial"
 	"io"
 	"net/http"
 	"strings"
@@ -420,6 +421,7 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	}
 	applyAnyTokenRelaySessionHeader(c, account, req)
 
+	replaytrial.ObserveForward(c, body)
 	return req, body, nil
 }
 

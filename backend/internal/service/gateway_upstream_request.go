@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/replaytrial"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -307,6 +308,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 	applyAnyTokenRelaySessionHeader(c, account, req)
 
+	replaytrial.ObserveForward(c, body)
 	return req, body, nil
 }
 
@@ -442,6 +444,7 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 		"stream":     strconv.FormatBool(reqStream),
 	})
 
+	replaytrial.ObserveForward(c, vertexBody)
 	return req, nil
 }
 

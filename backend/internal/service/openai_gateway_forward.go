@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/replaytrial"
 	"io"
 	"net/http"
 	"strings"
@@ -1556,6 +1557,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
 		return nil, err
 	}
+	replaytrial.ObserveForward(c, body)
 	return req, nil
 }
 
