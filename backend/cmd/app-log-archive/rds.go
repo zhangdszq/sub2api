@@ -59,7 +59,21 @@ func (w writer) rds(mode string) error {
 	}
 	defer st.source.Close()
 	defer st.state.Close()
-	rows, e := st.source.Query("SELECT id FROM ops_system_logs WHERE created_at>=now()-interval '30 days' ORDER BY id")
+	if mode == "rds-stats" {
+		var rows, expired, ageSeconds, allocated int64
+		if err := st.source.QueryRow(`SELECT count(*), count(*) FILTER (WHERE created_at < now()-interval '24 hours'),
+			COALESCE(EXTRACT(EPOCH FROM now()-min(created_at))::bigint,0),pg_total_relation_size('ops_system_logs')
+			FROM ops_system_logs`).Scan(&rows, &expired, &ageSeconds, &allocated); err != nil {
+			return fmt.Errorf("read operations log statistics: %T", err)
+		}
+		fmt.Printf("rows=%d older_24h=%d oldest_age_seconds=%d allocated_bytes=%d\n", rows, expired, ageSeconds, allocated)
+		return nil
+	}
+	query := "SELECT id FROM ops_system_logs WHERE created_at>=now()-interval '30 days'"
+	if mode == "rds-prune" {
+		query += " AND created_at < now()-interval '23 hours 55 minutes'"
+	}
+	rows, e := st.source.Query(query + " ORDER BY id")
 	if e != nil {
 		return fmt.Errorf("read source IDs: %T", e)
 	}
@@ -203,8 +217,14 @@ func (w writer) rds(mode string) error {
 		}
 	}
 	// Only numeric delivery receipts live here. Keep receipts bounded by source retention.
-	if mode == "rds-prune" && len(all) > 0 {
-		_, e = st.state.Exec("DELETE FROM delivered WHERE id < ?", all[0])
+	if mode == "rds-prune" {
+		var oldest sql.NullInt64
+		if err := st.source.QueryRow("SELECT min(id) FROM ops_system_logs").Scan(&oldest); err != nil {
+			return fmt.Errorf("read oldest source ID: %T", err)
+		}
+		if oldest.Valid {
+			_, e = st.state.Exec("DELETE FROM delivered WHERE id < ?", oldest.Int64)
+		}
 		if e != nil {
 			return e
 		}

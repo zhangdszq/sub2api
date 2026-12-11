@@ -143,7 +143,7 @@ func main() {
 	switch os.Args[1] {
 	case "pipe":
 		e = w.pipe()
-	case "rds", "rds-verify", "rds-prune":
+	case "rds", "rds-verify", "rds-prune", "rds-stats":
 		e = w.rds(os.Args[1])
 	case "index":
 		e = w.index()

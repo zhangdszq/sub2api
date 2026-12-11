@@ -1,0 +1,9 @@
+[Unit]
+Description=Rotate local AnyToken diagnostic logs
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/logrotate --state /var/lib/anytoken-log-rotation/state /etc/anytoken-log-archive/nginx.rotate
+ExecStart=/usr/bin/python3 /opt/anytoken-log-archive/nginx-retention.py
+ExecStart=/bin/sh -c 'if systemctl is-active --quiet systemd-journald@anytoken-app.service; then journalctl --namespace=anytoken-app --rotate --vacuum-time=23h; fi'
+StateDirectory=anytoken-log-rotation
+UMask=0077

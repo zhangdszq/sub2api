@@ -1,0 +1,8 @@
+[Unit]
+Description=Enforce rolling local AnyToken log retention
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+AccuracySec=10s
+[Install]
+WantedBy=timers.target
