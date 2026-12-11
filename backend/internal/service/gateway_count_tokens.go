@@ -35,6 +35,12 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			return &gatewayRequestValidationError{err}
 		}
 	}
+	// Client classification uses the incoming metadata; forwarding uses a separate body.
+	clientMetadataUserID := parsed.MetadataUserID
+	parsed, privacyErr := s.anthropicForwardingRequest(ctx, account, parsed)
+	if privacyErr != nil {
+		return privacyErr
+	}
 	// Antigravity 账户不支持 count_tokens，返回 404 让客户端 fallback 到本地估算。
 	// 返回 nil 避免 handler 层记录为错误，也不设置 ops 上游错误上下文。
 	// 凭据只能走其他协议的 OAuth 账号同理，且必须在取 token、建请求之前拦下。
@@ -109,8 +115,8 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		}
 	}
 
-	isClaudeCodeCT := IsClaudeCodeClient(ctx) || isClaudeCodeClient(c.GetHeader("User-Agent"), parsed.MetadataUserID)
-	if !isClaudeCodeCT && parsed.MetadataUserID != "" {
+	isClaudeCodeCT := IsClaudeCodeClient(ctx) || isClaudeCodeClient(c.GetHeader("User-Agent"), clientMetadataUserID)
+	if !isClaudeCodeCT && clientMetadataUserID != "" {
 		isClaudeCodeCT = systemHasBillingAttributionBlock(body)
 	}
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT

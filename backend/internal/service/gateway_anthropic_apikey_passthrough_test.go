@@ -836,7 +836,7 @@ func TestGatewayService_AnthropicOAuthMimic_RewritesSystemWithBillingBlock(t *te
 		wantModel                  string
 		wantOriginalSystem         string
 		wantOriginalSystemCacheTTL string
-		wantMetadataUserID         string
+		wantContextManagement      bool
 	}{
 		{
 			name:               "sonnet system array",
@@ -856,7 +856,7 @@ func TestGatewayService_AnthropicOAuthMimic_RewritesSystemWithBillingBlock(t *te
 			wantModel:                  "claude-haiku-4-5-20251001",
 			wantOriginalSystem:         "Pi project instructions",
 			wantOriginalSystemCacheTTL: "1h",
-			wantMetadataUserID:         "pi-session-metadata",
+			wantContextManagement:      true,
 		},
 	}
 
@@ -960,8 +960,8 @@ func TestGatewayService_AnthropicOAuthMimic_RewritesSystemWithBillingBlock(t *te
 				require.False(t, firstMsg.Get("content.0.cache_control").Exists())
 			}
 
-			if tt.wantMetadataUserID != "" {
-				require.Equal(t, tt.wantMetadataUserID, gjson.GetBytes(upstream.lastBody, "metadata.user_id").String())
+			if tt.wantContextManagement {
+				require.False(t, gjson.GetBytes(upstream.lastBody, "metadata.user_id").Exists())
 				require.True(t, gjson.GetBytes(upstream.lastBody, "context_management").Exists())
 			}
 		})
@@ -1022,7 +1022,7 @@ func TestGatewayService_AnthropicOAuthRealClaudeCodeHaiku_PreservesClientHeaders
 	require.Empty(t, getHeaderRaw(upstream.lastReq.Header, "x-client-request-id"), "真实 CC 不应被强制写入 mimic request id")
 	require.Equal(t, gjson.GetBytes(body, "system").Raw, gjson.GetBytes(upstream.lastBody, "system").Raw)
 	require.Equal(t, gjson.GetBytes(body, "messages").Raw, gjson.GetBytes(upstream.lastBody, "messages").Raw)
-	require.Equal(t, metadataUserID, gjson.GetBytes(upstream.lastBody, "metadata.user_id").String())
+	require.False(t, gjson.GetBytes(upstream.lastBody, "metadata.user_id").Exists())
 	require.True(t, gjson.GetBytes(upstream.lastBody, "context_management").Exists())
 	require.NotContains(t, string(upstream.lastBody), "x-anthropic-billing-header:")
 }

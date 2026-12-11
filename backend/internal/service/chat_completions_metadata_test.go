@@ -112,18 +112,21 @@ func chatMetaContext(body []byte) *gin.Context {
 // The Anthropic-platform path (GatewayService.ForwardAsChatCompletions).
 func TestForwardAsChatCompletions_CarriesMetadataUserID(t *testing.T) {
 	for name, tc := range map[string]struct {
-		userID string
-		want   bool
+		userID      string
+		want        bool
+		passthrough bool
 	}{
-		"json":    {chatMetaQuote(t, chatMetaJSONUserID), true},
-		"legacy":  {chatMetaQuote(t, chatMetaLegacyUser), true},
-		"bare id": {chatMetaQuote(t, chatMetaSessionID), false},
-		"number":  {`12345`, false},
+		"json":            {chatMetaQuote(t, chatMetaJSONUserID), true, true},
+		"legacy":          {chatMetaQuote(t, chatMetaLegacyUser), true, true},
+		"bare id":         {chatMetaQuote(t, chatMetaSessionID), false, true},
+		"privacy default": {chatMetaQuote(t, chatMetaJSONUserID), false, false},
+		"number":          {`12345`, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := chatMetaRequestBody(tc.userID)
 			upstream := chatMetaStreamUpstream()
-			svc := &GatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			settings := metadataPrivacyTestSettings(t, tc.passthrough)
+			svc := &GatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream, settingService: settings}
 			account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-test"}}
 			_, err := svc.ForwardAsChatCompletions(context.Background(), chatMetaContext(body), account, body, nil)
 			require.NoError(t, err)
