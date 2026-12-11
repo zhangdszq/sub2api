@@ -4,6 +4,7 @@ package slsstore
 import (
 	"errors"
 	"net/http"
+	"os"
 	"time"
 
 	sls "github.com/aliyun/aliyun-log-go-sdk"
@@ -26,13 +27,29 @@ func (r instanceRole) GetCredentials() (sls.Credentials, error) {
 	return sls.Credentials{AccessKeyID: *c.AccessKeyId, AccessKeySecret: *c.AccessKeySecret, SecurityToken: *c.SecurityToken}, nil
 }
 
-func NewClient() (sls.ClientInterface, error) {
+func replayCredentials() (sls.CredentialsProvider, error) {
+	id, idSet := os.LookupEnv("ANYTOKEN_REPLAY_SLS_ACCESS_KEY_ID")
+	secret, secretSet := os.LookupEnv("ANYTOKEN_REPLAY_SLS_ACCESS_KEY_SECRET")
+	if idSet || secretSet {
+		if id == "" || secret == "" {
+			return nil, errors.New("both replay SLS AccessKey fields must be set")
+		}
+		return sls.NewStaticCredentialsProvider(id, secret, ""), nil
+	}
 	config := (&credentials.Config{}).SetType("ecs_ram_role").SetDisableIMDSv1(true).SetConnectTimeout(1000)
 	provider, err := credentials.NewCredential(config)
 	if err != nil {
 		return nil, err
 	}
-	client := sls.CreateNormalInterfaceV2(endpoint, instanceRole{provider})
+	return instanceRole{provider}, nil
+}
+
+func NewClient() (sls.ClientInterface, error) {
+	provider, err := replayCredentials()
+	if err != nil {
+		return nil, err
+	}
+	client := sls.CreateNormalInterfaceV2(endpoint, provider)
 	client.SetHTTPClient(&http.Client{Timeout: 3 * time.Second})
 	client.SetRetryTimeout(3 * time.Second)
 	return client, nil
