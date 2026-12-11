@@ -6,8 +6,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 )
 
-// FilterClaudeModelsForInjectionMode changes discovery only. It must not be used
-// for scheduling or model admission: explicitly requested models stay untouched.
+// FilterClaudeModelsForInjectionMode applies the enterprise visibility policy to public model IDs.
 // Filter after shared catalogue lookup so one enterprise cannot alter another's list.
 func (s *GatewayService) FilterClaudeModelsForInjectionMode(ctx context.Context, modelIDs []string) []string {
 	if ctx == nil || len(modelIDs) == 0 {

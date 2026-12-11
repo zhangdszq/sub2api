@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -85,6 +86,41 @@ func GroupModelAllowlist() gin.HandlerFunc {
 		MarkIngressRejected(c, IngressRejectModelNotAllowed)
 		groupModelAllowlistErrorWriter(c)(c, http.StatusNotFound, fmt.Sprintf("Model %q is not available for this group", blocked))
 		c.Abort()
+	}
+}
+
+// RequireListedClaudeModel checks the public model before composite routing can
+// replace it with the upstream ID. Non-inference endpoints have separate catalogs.
+func RequireListedClaudeModel(listed func(context.Context, *service.Group, string) bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		key, ok := GetAPIKeyFromContext(c)
+		if !ok || key == nil || key.Group == nil || c.Request.Method != http.MethodPost ||
+			(key.Group.Platform != service.PlatformAnthropic && key.Group.Platform != service.PlatformComposite) {
+			c.Next()
+			return
+		}
+		path := strings.TrimPrefix(c.FullPath(), "/backend-api/codex")
+		path = strings.TrimPrefix(path, "/v1")
+		switch path {
+		case "/messages", "/messages/count_tokens", "/chat/completions", "/responses", "/responses/*subpath":
+		default:
+			c.Next()
+			return
+		}
+		models, ok := groupModelAllowlistModelsFromBody(c)
+		if !ok {
+			return
+		}
+		for _, model := range models {
+			if !listed(c.Request.Context(), key.Group, model) {
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+				MarkIngressRejected(c, IngressRejectModelNotAllowed)
+				groupModelAllowlistErrorWriter(c)(c, http.StatusNotFound, fmt.Sprintf("Model %q is not in this key's model list", model))
+				c.Abort()
+				return
+			}
+		}
+		c.Next()
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -42,7 +43,7 @@ func (r *claudeMicroModelsSettingsRepo) GetMultiple(_ context.Context, keys []st
 	return values, nil
 }
 
-func TestGatewayModels_ClaudeMicroDiscoveryOnly(t *testing.T) {
+func TestGatewayModels_ClaudeCatalogAdmission(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const opus = "claude-opus-4-5-20251101"
 	const sonnet = "claude-sonnet-4-5-20250929"
@@ -82,7 +83,9 @@ func TestGatewayModels_ClaudeMicroDiscoveryOnly(t *testing.T) {
 				} else {
 					h.Models(c)
 				}
-				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				if model == "" {
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				}
 				return rec
 			}
 			for _, codex := range []bool{false, true} {
@@ -110,9 +113,40 @@ func TestGatewayModels_ClaudeMicroDiscoveryOnly(t *testing.T) {
 					}
 				}
 			}
+			require.Equal(t, http.StatusNotFound, request(11, "/v1/models/"+opus, opus, false).Code)
 			var retrieved claude.Model
-			require.NoError(t, json.Unmarshal(request(11, "/v1/models/"+opus, opus, false).Body.Bytes(), &retrieved))
-			require.Equal(t, opus, retrieved.ID, "explicit model lookup stays available in MICRO")
+			require.NoError(t, json.Unmarshal(request(22, "/v1/models/"+opus, opus, false).Body.Bytes(), &retrieved))
+			require.Equal(t, opus, retrieved.ID)
+			var upstreamCalls int
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				ctx := context.WithValue(c.Request.Context(), ctxkey.UserID, int64(11))
+				c.Request = c.Request.WithContext(ctx)
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{UserID: 11, Group: group})
+			}, middleware2.RequireListedClaudeModel(h.IsListedClaudeModel))
+			for _, path := range []string{"/v1/messages", "/messages/count_tokens", "/v1/chat/completions", "/responses"} {
+				router.POST(path, func(c *gin.Context) { upstreamCalls++; c.Status(http.StatusNoContent) })
+				for _, model := range []string{opus, "custom-unlisted", retained} {
+					before := upstreamCalls
+					req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"`+model+`","max_tokens":1,"messages":[]}`))
+					req.Header.Set("Content-Type", "application/json")
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if model == retained {
+						require.Equal(t, http.StatusNoContent, rec.Code)
+						require.Equal(t, before+1, upstreamCalls)
+					} else {
+						require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+						require.Equal(t, before, upstreamCalls)
+					}
+				}
+			}
+			for _, user := range []int64{11, 22} {
+				ctx := context.WithValue(context.Background(), ctxkey.UserID, user)
+				require.Equal(t, user == 22, h.IsListedClaudeModel(ctx, group, opus))
+				require.True(t, h.IsListedClaudeModel(ctx, group, retained))
+				require.False(t, h.IsListedClaudeModel(ctx, group, "custom-unlisted"))
+			}
 		})
 	}
 }

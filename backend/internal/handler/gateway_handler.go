@@ -1245,42 +1245,21 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
-	if platform == service.PlatformComposite {
-		availableModels := h.compositeAvailableModels(c.Request.Context(), groupID, "", true)
-		if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
-			source := availableModels
-			if len(source) == 0 {
-				source = defaultModelIDsForPlatform(service.PlatformComposite)
-			}
-			h.writeInjectionAwareModelsList(c, service.PlatformComposite, apiKey.Group.ModelAllowlist.FilterForListing(source))
-			return
-		}
-		if len(availableModels) > 0 {
-			h.writeInjectionAwareModelsList(c, service.PlatformComposite, availableModels)
-			return
-		}
-		h.writeInjectionAwareModelsList(c, service.PlatformComposite, defaultModelIDsForPlatform(service.PlatformComposite))
-		return
-	}
-
-	// Get available models from account configurations for the selected group platform.
-	availableModels := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
-	if platform == service.PlatformAnthropic {
+	if platform == service.PlatformAnthropic || platform == service.PlatformComposite {
 		var group *service.Group
 		if apiKey != nil {
 			group = apiKey.Group
 		}
-		source := availableModels
-		if group != nil && group.ModelAllowlistEnabled() {
-			source = modelListingSource(platform, availableModels, defaultModelIDsForPlatform(platform))
-		} else if len(source) == 0 {
-			source = defaultModelIDsForPlatform(platform)
+		ids, defaults := h.claudeCatalog(c.Request.Context(), groupID, group, platform, true)
+		if defaults {
+			writeClaudeDefaults(c, ids)
+		} else {
+			writeModelsList(c, platform, ids)
 		}
-		expanded := h.gatewayService.ExpandAnthropicLongContextModels(c.Request.Context(), group, source)
-		if len(availableModels) > 0 || len(expanded) > len(source) || (group != nil && group.ModelAllowlistEnabled()) {
-			availableModels = expanded
-		}
+		return
 	}
+
+	availableModels := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
 	if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
 		source := modelListingSource(platform, availableModels, defaultModelIDsForPlatform(platform))
 		h.writeInjectionAwareModelsList(c, platform, apiKey.Group.ModelAllowlist.FilterForListing(source))
@@ -1311,7 +1290,7 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
-	h.writeInjectionAwareClaudeDefaults(c)
+	writeClaudeDefaults(c, h.filterModelsForInjectionMode(c, claude.DefaultModelIDs()))
 }
 
 // CodexModels returns the effective group model list using the manifest shape
