@@ -1,0 +1,12 @@
+/var/log/syslog {
+    su root adm
+    hourly
+    rotate 25
+    missingok
+    ifempty
+    nocompress
+    create 0640 syslog adm
+    postrotate
+        /usr/lib/rsyslog/rsyslog-rotate
+    endscript
+}

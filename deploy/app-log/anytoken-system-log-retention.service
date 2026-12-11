@@ -1,0 +1,12 @@
+[Unit]
+Description=Enforce local retention of the system journal and general syslog
+After=systemd-journald.service rsyslog.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/journalctl --rotate --vacuum-time=23h30min
+ExecStart=/usr/sbin/logrotate --state /var/lib/anytoken-system-log-rotation/state /etc/anytoken-log-archive/system-syslog.rotate
+ExecStart=/usr/bin/python3 /opt/anytoken-log-archive/system-syslog-retention.py
+StateDirectory=anytoken-system-log-rotation
+StateDirectoryMode=0700
+UMask=0077
+Nice=10
