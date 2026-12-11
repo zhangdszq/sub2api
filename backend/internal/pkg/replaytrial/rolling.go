@@ -1,0 +1,130 @@
+package replaytrial
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"log/slog"
+	"os"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+)
+
+const rollingConfig = "/etc/anytoken-replay/ingress.json"
+const recordPrefix = "replay:record:"
+
+// The same atomic write checks the current switch generation and installs expiry.
+// A request started before an off/on transition can never reappear afterwards.
+var rollingWrite = redis.NewScript(`
+local now=redis.call('TIME')
+local ms=tonumber(now[1])*1000+math.floor(tonumber(now[2])/1000)
+local exp=tonumber(ARGV[2])+3600000
+if exp<=ms or tonumber(ARGV[2])>ms+1000 or redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+if redis.call('EXISTS',KEYS[2])==1 then return 0 end
+redis.call('ZREMRANGEBYSCORE',KEYS[3],'-inf',ms-3600000)
+redis.call('HSET',KEYS[2],'meta',ARGV[4],'data',ARGV[5])
+redis.call('PEXPIREAT',KEYS[2],exp)
+redis.call('ZADD',KEYS[3],ARGV[2],ARGV[3])
+redis.call('PEXPIRE',KEYS[3],3600000)
+return 1`)
+
+func armRolling() func() *Trial {
+	var cfg struct {
+		Addr, Username, Password string
+		Key                      []byte
+	}
+	data, err := os.ReadFile(rollingConfig)
+	cert, pemErr := os.ReadFile("/etc/anytoken-replay/ca.pem")
+	roots := x509.NewCertPool()
+	if err != nil || json.Unmarshal(data, &cfg) != nil || len(cfg.Key) != 32 || cfg.Password == "" || cfg.Addr == "" || pemErr != nil || !roots.AppendCertsFromPEM(cert) {
+		slog.Error("gateway replay configuration invalid")
+		return nil
+	}
+	block, _ := aes.NewCipher(cfg.Key)
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil
+	}
+	client := redis.NewClient(&redis.Options{Addr: cfg.Addr, Username: cfg.Username, Password: cfg.Password, TLSConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, PoolSize: 2, MaxActiveConns: 2, MaxRetries: -1, DialTimeout: time.Second, ReadTimeout: 500 * time.Millisecond, WriteTimeout: 500 * time.Millisecond, PoolTimeout: 100 * time.Millisecond, ContextTimeoutEnabled: true})
+	t := &Trial{rolling: true, aead: aead, permits: make(chan struct{}, slots), queue: make(chan *capture, slots)}
+	go t.pollSwitch(client)
+	go t.rollingWorker(client)
+	return func() *Trial { return t }
+}
+
+func (t *Trial) pollSwitch(client *redis.Client) {
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		g, err := client.Get(ctx, "replay:mode").Result()
+		if err != nil || uuid.Validate(g) != nil {
+			t.generation.Store(nil)
+		} else {
+			t.generation.Store(&g)
+		}
+		cancel()
+		<-tick.C
+	}
+}
+
+type recordMeta struct {
+	ID      string `json:"id"`
+	Trace   string `json:"trace"`
+	Started int64  `json:"started"`
+	Status  int    `json:"status"`
+	Model   string `json:"model"`
+	Stream  bool   `json:"stream"`
+	Partial bool   `json:"partial"`
+}
+
+func (t *Trial) rollingWorker(client *redis.Client) {
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tick.C:
+			slog.Info("gateway rolling replay", "enabled", t.Active(), "saved", t.recorded.Load(), "busy", t.busy.Load(), "failed", t.failed.Load())
+		case r := <-t.queue:
+			current := t.generation.Load()
+			if current != nil && *current == r.generation && time.Now().Before(r.Start.Add(keep)) {
+				if err := t.writeConversation(client, r); err != nil {
+					t.failed.Add(1)
+				}
+			}
+			<-t.permits
+		}
+	}
+}
+func (t *Trial) writeConversation(client *redis.Client, r *capture) error {
+	c, model := extractConversation(r)
+	id := uuid.NewString()
+	meta, err := json.Marshal(recordMeta{id, r.Trace, r.Start.UnixMilli(), r.Status, model, r.Stream, c.Partial})
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	z, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err = json.NewEncoder(z).Encode(c); err != nil {
+		return err
+	}
+	if err = z.Close(); err != nil {
+		return err
+	}
+	sealed := t.aead.Seal(nil, nil, buf.Bytes(), []byte(recordPrefix+id))
+	ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
+	defer cancel()
+	n, err := rollingWrite.Run(ctx, client, []string{"replay:mode", recordPrefix + id, "replay:index"}, r.generation, r.Start.UnixMilli(), id, meta, base64.StdEncoding.EncodeToString(sealed)).Int()
+	if n == 1 {
+		t.recorded.Add(1)
+	}
+	return err
+}

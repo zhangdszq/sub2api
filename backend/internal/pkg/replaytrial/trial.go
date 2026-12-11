@@ -51,11 +51,14 @@ type capture struct {
 	ForwardChanged         map[string]any `json:"forward_changed,omitempty"`
 	ForwardRemoved         []string       `json:"forward_removed,omitempty"`
 	input, output, forward []byte
+	generation             string
 	deadline               time.Time
 	upstreamID             string
 }
 
 type Trial struct {
+	rolling                         bool
+	generation                      atomic.Pointer[string]
 	start, stop                     time.Time
 	prefix                          string
 	aead                            cipher.AEAD
@@ -68,6 +71,9 @@ type Trial struct {
 // Arm enables dynamic activation only on selected ingress processes. Operators
 // publish the same timestamp after all nodes have drained and passed readiness.
 func Arm(client *redis.Client) func() *Trial {
+	if _, err := os.Stat(rollingConfig); err == nil {
+		return armRolling()
+	}
 	if _, err := os.Stat("/run/anytoken-replay/armed"); err != nil || client == nil {
 		return nil
 	}
@@ -135,6 +141,9 @@ func (t *Trial) Active() bool {
 	if t == nil {
 		return false
 	}
+	if t.rolling {
+		return t.generation.Load() != nil
+	}
 	now := time.Now()
 	return !now.Before(t.start) && now.Before(t.stop)
 }
@@ -173,7 +182,9 @@ func (w *replyWriter) Write(p []byte) (int, error) {
 	w.rec.mu.Lock()
 	defer w.rec.mu.Unlock()
 	k := w.remaining(n, err)
-	w.rec.output = append(w.rec.output, p[:k]...)
+	if k > 0 {
+		w.rec.output = append(w.rec.output, p[:k]...)
+	}
 	return n, err
 }
 func (w *replyWriter) WriteString(s string) (int, error) {
@@ -181,13 +192,23 @@ func (w *replyWriter) WriteString(s string) (int, error) {
 	w.rec.mu.Lock()
 	defer w.rec.mu.Unlock()
 	k := w.remaining(n, err)
-	w.rec.output = append(w.rec.output, s[:k]...)
+	if k > 0 {
+		w.rec.output = append(w.rec.output, s[:k]...)
+	}
 	return n, err
 }
 
 func (t *Trial) Observe(c *gin.Context, body []byte, trace string, start time.Time, user int64) func() {
-	if !t.Active() || start.Before(t.start) || !start.Before(t.stop) || c.Request.Method != http.MethodPost {
+	if !t.Active() || (!t.rolling && (start.Before(t.start) || !start.Before(t.stop))) || c.Request.Method != http.MethodPost {
 		return nil
+	}
+	var generation string
+	if t.rolling {
+		g := t.generation.Load()
+		if g == nil {
+			return nil
+		}
+		generation = *g
 	}
 	select {
 	case t.permits <- struct{}{}:
@@ -195,15 +216,21 @@ func (t *Trial) Observe(c *gin.Context, body []byte, trace string, start time.Ti
 		t.busy.Add(1)
 		return nil
 	}
-	r := &capture{Trace: trace, User: user, Route: c.FullPath(), Start: start.UTC(), RequestBytes: len(body)}
+	r := &capture{generation: generation, Trace: trace, User: user, Route: c.FullPath(), Start: start.UTC(), RequestBytes: len(body)}
 	if len(body) <= bodyLimit && !strings.HasPrefix(c.ContentType(), "multipart/") {
 		r.input = bytes.Clone(body)
 	}
 	orig := c.Writer
-	w := &replyWriter{ResponseWriter: orig, rec: r, deadline: minTime(start.Add(keep), t.stop)}
+	deadline := start.Add(keep)
+	if !t.rolling {
+		deadline = minTime(deadline, t.stop)
+	}
+	w := &replyWriter{ResponseWriter: orig, rec: r, deadline: deadline}
 	c.Writer = w
 	r.deadline = w.deadline
-	c.Set(forwardKey, r)
+	if !t.rolling {
+		c.Set(forwardKey, r)
+	}
 	return func() {
 		c.Writer = orig
 		c.Set(forwardKey, (*capture)(nil))
