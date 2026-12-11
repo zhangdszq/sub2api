@@ -65,7 +65,33 @@ type Trial struct {
 	recorded, busy, limited, failed atomic.Uint64
 }
 
-func Load(client *redis.Client) *Trial {
+// Arm enables dynamic activation only on selected ingress processes. Operators
+// publish the same timestamp after all nodes have drained and passed readiness.
+func Arm(client *redis.Client) func() *Trial {
+	if _, err := os.Stat("/run/anytoken-replay/armed"); err != nil || client == nil {
+		return nil
+	}
+	var active atomic.Pointer[Trial]
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		timeout := time.NewTimer(30 * time.Minute)
+		defer timeout.Stop()
+		for {
+			if _, err := os.Stat(configFile); err == nil {
+				active.Store(load(client))
+				return
+			}
+			select {
+			case <-timeout.C:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return active.Load
+}
+func load(client *redis.Client) *Trial {
 	data, err := os.ReadFile(configFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

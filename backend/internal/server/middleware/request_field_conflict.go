@@ -33,10 +33,10 @@ import (
 //     conflicting_request_fields，请求不会进入合成路由、调度和计费。
 //
 // Responses WebSocket 的帧不经过这里，由 ResponsesWebSocket 对每一帧执行同一规则。
-func RejectConflictingRequestFields(trials ...*replaytrial.Trial) gin.HandlerFunc {
-	var trial *replaytrial.Trial
+func RejectConflictingRequestFields(trials ...func() *replaytrial.Trial) gin.HandlerFunc {
+	var currentTrial func() *replaytrial.Trial
 	if len(trials) > 0 {
-		trial = trials[0]
+		currentTrial = trials[0]
 	}
 	return func(c *gin.Context) {
 		if c.Request == nil || c.Request.Body == nil || c.Request.Body == http.NoBody {
@@ -62,15 +62,18 @@ func RejectConflictingRequestFields(trials ...*replaytrial.Trial) gin.HandlerFun
 			body = doc
 		}
 		requestmodel.ResetRequestBody(c.Request, body)
-		if trial.Active() {
-			if key, ok := GetAPIKeyFromContext(c); ok && key != nil {
-				traceID, started := service.BeginAnyTokenRequestTrace(c)
-				if finish := trial.Observe(c, body, traceID, started, key.UserID); finish != nil {
-					defer finish()
+		if currentTrial != nil {
+			trial := currentTrial()
+			if trial.Active() {
+				if key, ok := GetAPIKeyFromContext(c); ok && key != nil {
+					traceID, started := service.BeginAnyTokenRequestTrace(c)
+					if finish := trial.Observe(c, body, traceID, started, key.UserID); finish != nil {
+						defer finish()
+					}
 				}
 			}
-		}
 
+		}
 		field, conflict := requestmodel.ConflictingField(c.GetHeader("Content-Type"), body)
 		if !conflict {
 			c.Next()
