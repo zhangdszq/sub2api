@@ -1,0 +1,20 @@
+[Unit]
+Description=Archive and verify AnyToken RDS operations logs
+After=network-online.target
+[Service]
+Type=oneshot
+User=sub2api
+Group=sub2api
+StateDirectory=anytoken-log-archive
+StateDirectoryMode=0700
+UMask=0077
+Environment=ANYTOKEN_REPLAY_SLS_ROLE=anytoken-ecs-sls-role
+ExecStart=/opt/anytoken-log-archive/archive rds
+ExecStart=/opt/anytoken-log-archive/archive rds-verify
+ExecStart=/bin/sh -c 'if test -e /etc/anytoken-log-archive/prune-verified; then exec /opt/anytoken-log-archive/archive rds-prune; fi'
+TimeoutStartSec=20min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+Nice=8

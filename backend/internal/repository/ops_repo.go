@@ -727,6 +727,9 @@ func (r *opsRepository) BatchInsertSystemLogs(ctx context.Context, inputs []*ser
 }
 
 func (r *opsRepository) ListSystemLogs(ctx context.Context, filter *service.OpsSystemLogFilter) (*service.OpsSystemLogList, error) {
+	if archiveEnabled() {
+		return listArchive(ctx, filter)
+	}
 	if r == nil || r.db == nil {
 		return nil, fmt.Errorf("nil ops repository")
 	}

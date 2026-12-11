@@ -1,0 +1,22 @@
+[Unit]
+Description=Archive AnyToken %i logs to SLS
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=adm systemd-journal
+StateDirectory=anytoken-log-stream-%i
+StateDirectoryMode=0700
+UMask=0077
+Environment=ANYTOKEN_REPLAY_SLS_ROLE=anytoken-ecs-sls-role
+ExecStart=/usr/bin/python3 /opt/anytoken-log-archive/stream.py %i
+Restart=always
+RestartSec=8
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+Nice=8
+[Install]
+WantedBy=multi-user.target

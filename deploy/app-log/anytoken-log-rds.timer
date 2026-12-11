@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh the AnyToken RDS log archive
+[Timer]
+OnBootSec=20s
+OnUnitInactiveSec=20s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

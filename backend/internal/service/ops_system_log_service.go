@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -50,6 +51,9 @@ func (s *OpsService) CleanupSystemLogs(ctx context.Context, filter *OpsSystemLog
 	}
 	if s.opsRepo == nil {
 		return 0, infraerrors.ServiceUnavailable("OPS_REPO_UNAVAILABLE", "Ops repository not available")
+	}
+	if os.Getenv("ANYTOKEN_OPS_LOG_SLS_READ") == "true" {
+		return 0, infraerrors.Conflict("OPS_ARCHIVE_RETENTION", "运维日志已归档，按 SLS 的 30 天保留期自动清理")
 	}
 	if operatorID <= 0 {
 		return 0, infraerrors.BadRequest("OPS_SYSTEM_LOG_CLEANUP_INVALID_OPERATOR", "invalid operator")
