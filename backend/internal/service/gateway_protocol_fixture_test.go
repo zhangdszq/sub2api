@@ -175,7 +175,8 @@ func TestProtocolPreservationMediaSchemaToolsAndRefusalFields(t *testing.T) {
 	rec, err := protocolFixtureCall(t, svc, account, body, "structured-outputs-2025-11-13")
 	require.NoError(t, err)
 	require.Len(t, upstream.bodies, 1)
-	for _, path := range []string{"messages", "tools", "metadata", "output_config", "max_tokens"} {
+	require.JSONEq(t, "{}", gjson.GetBytes(upstream.bodies[0], "metadata").Raw)
+	for _, path := range []string{"messages", "tools", "output_config", "max_tokens"} {
 		require.JSONEq(t, gjson.Get(body, path).Raw, gjson.GetBytes(upstream.bodies[0], path).Raw, path)
 	}
 	system := gjson.GetBytes(upstream.bodies[0], "system").Array()

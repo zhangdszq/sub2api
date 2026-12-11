@@ -149,6 +149,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			return nil, &gatewayRequestValidationError{err}
 		}
 	}
+	// Client classification uses the incoming metadata; forwarding uses a separate body.
+	incoming := parsed
+	parsed, privacyErr := s.anthropicForwardingRequest(ctx, account, parsed)
+	if privacyErr != nil {
+		return nil, privacyErr
+	}
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
 	validationModel := parsed.Model
 	if account != nil {
@@ -271,7 +277,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if c != nil {
 		clientUserAgent = c.GetHeader("User-Agent")
 	}
-	isClaudeCode := IsClaudeCodeClient(ctx) || isClaudeCodeClient(clientUserAgent, parsed.MetadataUserID)
+	isClaudeCode := IsClaudeCodeClient(ctx) || isClaudeCodeClient(clientUserAgent, incoming.MetadataUserID)
 
 	// 补充判定：上游 API 网关（如 new-api）转发真实 Claude Code 流量时，
 	// UA 会变成 Go-http-client 但 body 保留了完整的 Claude Code 特征
@@ -279,7 +285,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// 重写 system prompt，会破坏 Anthropic prompt cache 的前缀匹配——
 	// 导致 messages 级缓存永远 miss、cache_creation 每轮全量重写。
 	// 通过检查 body 中的 billing attribution block 来识别被代理的真实 CC 流量。
-	if !isClaudeCode && parsed.MetadataUserID != "" {
+	if !isClaudeCode && incoming.MetadataUserID != "" {
 		isClaudeCode = systemHasBillingAttributionBlock(body)
 	}
 
@@ -312,7 +318,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				fp = resolvedFP
 				// metadata 透传开启时跳过 metadata 注入
 				_, mimicMPT, _ := s.settingService.GetGatewayForwardingSettings(ctx)
-				if !mimicMPT {
+				// A removed client ID stays absent, including when its session was also sent in a header.
+				if !mimicMPT && parsed == incoming {
 					if metadataUserID := s.buildOAuthMetadataUserIDWithSessionHeader(parsed, account, fp, clientSessionHeader); metadataUserID != "" {
 						normalizeOpts.injectMetadata = true
 						normalizeOpts.metadataUserID = metadataUserID

@@ -115,6 +115,7 @@ func TestNativeAnthropicProtocolKeepsClientCacheAndMetadata(t *testing.T) {
 	t.Cleanup(func() { resetGatewayForwardingSettingsCacheForTest(t) })
 	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
 	settings := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{
+		SettingKeyEnableMetadataPassthrough:          "true",
 		SettingKeyEnableAnthropicCacheTTL1hInjection: "true",
 		SettingKeyRewriteMessageCacheControl:         "true",
 		SettingKeyEnableClientDatelineNormalization:  "true",
