@@ -1,8 +1,12 @@
 package replaytrial
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"testing"
 	"time"
 
@@ -10,6 +14,40 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSLSModeKeepsCiphertextAndHonorsSwitch(t *testing.T) {
+	for _, mode := range []string{"shadow", "primary"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := miniredis.RunT(t)
+			client := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+			defer client.Close()
+			tr := newTestTrial(t)
+			tr.slsMode = mode
+			var written map[string]string
+			tr.putReplay = func(_ time.Time, fields map[string]string) error { written = fields; return nil }
+			r := &capture{Start: time.Now(), generation: "old", Trace: "sls-test", input: []byte(`{"input":"visible-test"}`)}
+			require.NoError(t, srv.Set("replay:mode", "current"))
+			require.NoError(t, tr.writeConversation(client, r))
+			require.Nil(t, written)
+			r.generation = "current"
+			require.NoError(t, tr.writeConversation(client, r))
+			require.Equal(t, "sls-test", written["trace_id"])
+			require.NotContains(t, written["meta"], "visible-test")
+			sealed, err := base64.StdEncoding.DecodeString(written["data"])
+			require.NoError(t, err)
+			id := recordPrefix + written["replay_id"]
+			compressed, err := tr.aead.Open(nil, nil, sealed, []byte(id))
+			require.NoError(t, err)
+			gz, err := gzip.NewReader(bytes.NewReader(compressed))
+			require.NoError(t, err)
+			body, err := io.ReadAll(gz)
+			require.NoError(t, err)
+			require.NoError(t, gz.Close())
+			require.Contains(t, string(body), "visible-test")
+			require.Equal(t, mode == "shadow", srv.Exists(id))
+		})
+	}
+}
 
 func TestRollingVisibleText(t *testing.T) {
 	r := &capture{input: []byte(`{"system":"hidden-system","messages":[{"role":"user","content":[{"type":"text","text":"question"},{"type":"tool_result","content":"hidden-tool"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"hidden-reason"},{"type":"text","text":"prior answer"}]}]}`), Stream: true, output: []byte("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hidden-stream\"}}\n" + "data: {\"choices\":[{\"delta\":{\"content\":\"reply sk-abcd\"}}]}\n" + "data: {\"choices\":[{\"delta\":{\"content\":\"567890\"}}]}\n")}

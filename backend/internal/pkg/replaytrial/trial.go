@@ -58,6 +58,8 @@ type capture struct {
 
 type Trial struct {
 	rolling                         bool
+	slsMode                         string
+	putReplay                       func(time.Time, map[string]string) error
 	generation                      atomic.Pointer[string]
 	start, stop                     time.Time
 	prefix                          string

@@ -14,6 +14,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/replaytrial/slsstore"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
@@ -40,6 +41,7 @@ func armRolling() func() *Trial {
 	var cfg struct {
 		Addr, Username, Password string
 		Key                      []byte
+		SLSMode                  string
 	}
 	data, err := os.ReadFile(rollingConfig)
 	cert, pemErr := os.ReadFile("/etc/anytoken-replay/ca.pem")
@@ -55,6 +57,21 @@ func armRolling() func() *Trial {
 	}
 	client := redis.NewClient(&redis.Options{Addr: cfg.Addr, Username: cfg.Username, Password: cfg.Password, TLSConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, PoolSize: 2, MaxActiveConns: 2, MaxRetries: -1, DialTimeout: time.Second, ReadTimeout: 500 * time.Millisecond, WriteTimeout: 500 * time.Millisecond, PoolTimeout: 100 * time.Millisecond, ContextTimeoutEnabled: true})
 	t := &Trial{rolling: true, aead: aead, permits: make(chan struct{}, slots), queue: make(chan *capture, slots)}
+	if cfg.SLSMode != "" {
+		if cfg.SLSMode != "shadow" && cfg.SLSMode != "primary" {
+			slog.Error("gateway replay configuration has invalid SLS mode")
+			return nil
+		}
+		slsClient, err := slsstore.NewClient()
+		if err != nil {
+			slog.Error("gateway replay SLS client unavailable")
+			return nil
+		}
+		t.slsMode = cfg.SLSMode
+		t.putReplay = func(started time.Time, fields map[string]string) error {
+			return slsstore.Put(slsClient, started, fields)
+		}
+	}
 	go t.pollSwitch(client)
 	go t.rollingWorker(client)
 	return func() *Trial { return t }
@@ -122,9 +139,28 @@ func (t *Trial) writeConversation(client *redis.Client, r *capture) error {
 	sealed := t.aead.Seal(nil, nil, buf.Bytes(), []byte(recordPrefix+id))
 	ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
 	defer cancel()
-	n, err := rollingWrite.Run(ctx, client, []string{"replay:mode", recordPrefix + id, "replay:index"}, r.generation, r.Start.UnixMilli(), id, meta, base64.StdEncoding.EncodeToString(sealed)).Int()
-	if n == 1 {
-		t.recorded.Add(1)
+	payload := base64.StdEncoding.EncodeToString(sealed)
+	if t.slsMode == "primary" {
+		generation, err := client.Get(ctx, "replay:mode").Result()
+		if err == redis.Nil || err == nil && (generation != r.generation || time.Since(r.Start) >= keep) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		n, err := rollingWrite.Run(ctx, client, []string{"replay:mode", recordPrefix + id, "replay:index"}, r.generation, r.Start.UnixMilli(), id, meta, payload).Int()
+		if err != nil || n != 1 {
+			return err
+		}
 	}
-	return err
+	if t.putReplay != nil {
+		if err := t.putReplay(r.Start, map[string]string{
+			"trace_id": r.Trace, "replay_id": id, "meta": string(meta), "data": payload,
+		}); err != nil {
+			return err
+		}
+	}
+	t.recorded.Add(1)
+	return nil
 }
