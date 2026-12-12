@@ -30,7 +30,7 @@ func TestGeminiNativeModelsUsesAccountMappings(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			groupID := int64(45)
 			repo := &geminiAllowlistAccountRepoStub{gatewayModelsAccountRepoStub: gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{
-				groupID: {{ID: 1, Platform: service.PlatformAntigravity,
+				groupID: {{ID: 1, Platform: service.PlatformAntigravity, Status: service.StatusActive, Schedulable: true, Type: service.AccountTypeAPIKey,
 					Extra:       map[string]any{"mixed_scheduling": tt.mixed},
 					Credentials: map[string]any{"model_mapping": map[string]any{"gemini-synced-custom": "gemini-3.8-flash-high", "claude-custom": "claude-sonnet-4-6"}}}},
 			}}}
@@ -109,7 +109,7 @@ func TestGeminiNativeModelsMergesNativeUpstream(t *testing.T) {
 			id := int64(46)
 			repo := &geminiAllowlistAccountRepoStub{gatewayModelsAccountRepoStub: gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{id: {
 				{ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test"}},
-				{ID: 2, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-synced-custom": "gemini-3.8-flash-high"}}},
+				{ID: 2, Platform: service.PlatformAntigravity, Status: service.StatusActive, Schedulable: true, Type: service.AccountTypeAPIKey, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-synced-custom": "gemini-3.8-flash-high"}}},
 			}}}}
 			upstream := &geminiMixedModelsUpstream{status: tt.status, body: tt.body}
 			h := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})}
@@ -199,7 +199,7 @@ func TestGeminiNativeModelsUsesDeclaredMappings(t *testing.T) {
 	f := newGeminiDeclaredModelsFixture(t, []service.Account{
 		{ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Priority: 10, Credentials: map[string]any{"api_key": "a", "model_mapping": map[string]any{"gemini-4-argon": "gemini-4-argon"}}},
 		{ID: 2, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Priority: 11, Credentials: map[string]any{"api_key": "b", "model_mapping": map[string]any{"gemini-2.5-flash": "gemini-2.5-flash", "gemini-3.1-pro-preview": "gemini-3.1-pro-preview", "gemini-3.8-*": "gemini-3.8-flash"}}},
-		{ID: 3, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-synced-custom": "gemini-3.8-flash-high"}}},
+		{ID: 3, Platform: service.PlatformAntigravity, Status: service.StatusActive, Schedulable: true, Type: service.AccountTypeAPIKey, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-synced-custom": "gemini-3.8-flash-high"}}},
 	})
 
 	names := f.list(service.GroupModelAllowlist{})
