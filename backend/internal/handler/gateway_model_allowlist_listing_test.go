@@ -139,12 +139,17 @@ func TestGeminiV1BetaListModels_FiltersFallbackByAllowlist(t *testing.T) {
 func TestAntigravityModels_FiltersByAllowlist(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	h := &GatewayHandler{}
+	repo := &geminiAllowlistAccountRepoStub{}
+	repo.byGroup = map[int64][]service.Account{51: {{Platform: service.PlatformAntigravity, Type: service.AccountTypeOAuth, Status: "active", Schedulable: true,
+		Extra: map[string]any{service.AntigravityCatalogKey: map[string]any{"gemini-2.5-flash": true, "gemini-2.5-flash-thinking": true}}}}}
+	h := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil)}
+	groupID := int64(51)
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodGet, "/antigravity/models", nil)
 	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+		GroupID: &groupID,
 		Group: &service.Group{
 			ID:       51,
 			Platform: service.PlatformAntigravity,

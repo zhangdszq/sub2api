@@ -790,7 +790,7 @@ func TestGatewayModels_CompositeAntigravityAdvertisesAntigravityDefaults(t *test
 	groupID := int64(65)
 	h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
 		byGroup: map[int64][]service.Account{
-			groupID: {{ID: 1, Platform: service.PlatformAntigravity}},
+			groupID: {{ID: 1, Platform: service.PlatformAntigravity, Status: "active", Schedulable: true, Type: service.AccountTypeAPIKey}},
 		},
 	})
 
@@ -1503,7 +1503,7 @@ func TestGatewayModels_AntigravityExplicitMappingAppearsInBothCatalogs(t *testin
 		t.Run(platform, func(t *testing.T) {
 			h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
 				byGroup: map[int64][]service.Account{groupID: {{
-					ID: 25, Platform: service.PlatformAntigravity,
+					ID: 25, Platform: service.PlatformAntigravity, Status: "active", Schedulable: true, Type: service.AccountTypeAPIKey,
 					Extra:       map[string]any{"mixed_scheduling": true},
 					Credentials: map[string]any{"model_mapping": mapping},
 				}}},
@@ -1557,8 +1557,8 @@ func TestGatewayModels_GeminiGroupIncludesAntigravityGeminiMappings(t *testing.T
 				groupID: {
 					{
 						ID:       1,
-						Platform: service.PlatformAntigravity,
-						Extra:    map[string]any{"mixed_scheduling": true},
+						Platform: service.PlatformAntigravity, Status: "active", Schedulable: true, Type: service.AccountTypeAPIKey,
+						Extra: map[string]any{"mixed_scheduling": true},
 						Credentials: map[string]any{
 							"model_mapping": map[string]any{
 								"gemini-3.8-flash-high": "gemini-3.8-flash-high",
@@ -1568,10 +1568,10 @@ func TestGatewayModels_GeminiGroupIncludesAntigravityGeminiMappings(t *testing.T
 							},
 						},
 					},
-					{ID: 3, Platform: service.PlatformAntigravity,
+					{ID: 3, Platform: service.PlatformAntigravity, Status: "active", Schedulable: true, Type: service.AccountTypeAPIKey,
 						Extra:       map[string]any{"mixed_scheduling": false},
 						Credentials: map[string]any{"model_mapping": map[string]any{"gemini-disabled-only": "gemini-3.8-flash-high"}}},
-					{ID: 4, Platform: service.PlatformAntigravity,
+					{ID: 4, Platform: service.PlatformAntigravity, Status: "active", Schedulable: true, Type: service.AccountTypeAPIKey,
 						Credentials: map[string]any{"model_mapping": map[string]any{"gemini-unset-only": "gemini-3.8-flash-high"}}},
 					{ID: 5, Platform: service.PlatformGemini,
 						Credentials: map[string]any{"model_mapping": map[string]any{"gemini-native-only": "gemini-2.5-pro"}}},
@@ -1631,7 +1631,7 @@ func TestGatewayModels_GeminiGroupUsesAntigravityDefaultMappingWhenUnset(t *test
 		&gatewayModelsAccountRepoStub{
 			byGroup: map[int64][]service.Account{
 				groupID: {
-					{ID: 1, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{}},
+					{ID: 1, Platform: service.PlatformAntigravity, Status: "active", Schedulable: true, Type: service.AccountTypeAPIKey, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{}},
 				},
 			},
 		},
@@ -1670,8 +1670,8 @@ func TestGatewayModels_CodexGeminiGroupListsAntigravityGeminiMappings(t *testing
 				groupID: {
 					{
 						ID:       1,
-						Platform: service.PlatformAntigravity,
-						Extra:    map[string]any{"mixed_scheduling": true},
+						Platform: service.PlatformAntigravity, Status: "active", Schedulable: true, Type: service.AccountTypeAPIKey,
+						Extra: map[string]any{"mixed_scheduling": true},
 						Credentials: map[string]any{
 							"model_mapping": map[string]any{
 								"gemini-3.8-flash-high": "gemini-3.8-flash-high",
@@ -1962,6 +1962,48 @@ func TestGatewayModels_CompositeCodexRouteLookupErrorKeepsFallback(t *testing.T)
 			require.Contains(t, codexModelSlugsForTest(manifest.Models), model)
 			if allowlisted {
 				require.Len(t, manifest.Models, 1)
+			}
+		})
+	}
+}
+
+func TestGatewayModels_AntigravityOAuthCatalogDoesNotResurrectDefaults(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 38, Platform: service.PlatformAntigravity,
+		SupportedModelScopes: []string{"gemini_text"},
+		ModelAllowlist:       service.GroupModelAllowlist{Enabled: true, Models: []string{"gemini-*"}},
+	}
+	account := service.Account{
+		ID: 140, Platform: service.PlatformAntigravity, Type: service.AccountTypeOAuth,
+		Status: "active", Schedulable: true,
+		Extra: map[string]any{service.AntigravityCatalogKey: map[string]any{
+			"gemini-3-flash": true, "gemini-3.1-flash-image": true,
+		}},
+	}
+	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{group.ID: {account}}}
+	h := newGatewayModelsHandlerForTest(repo)
+	for _, state := range []string{"available", "paused", "unknown"} {
+		t.Run(state, func(t *testing.T) {
+			a := &repo.byGroup[group.ID][0]
+			a.Schedulable = state != "paused"
+			if state == "unknown" {
+				a.Extra = nil
+			}
+			for _, list := range []gin.HandlerFunc{h.Models, h.CodexModels} {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group})
+				list(c)
+				require.Equal(t, http.StatusOK, rec.Code)
+				body := rec.Body.String()
+				require.NotContains(t, body, "gemini-3.1-flash-image")
+				require.NotContains(t, body, "gemini-3.1-pro")
+				if state == "available" {
+					require.Contains(t, body, "gemini-3-flash")
+				} else {
+					require.NotContains(t, body, "gemini-")
+				}
 			}
 		})
 	}

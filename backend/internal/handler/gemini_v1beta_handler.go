@@ -62,7 +62,7 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return filtered
 	}
 
-	agModelIDs, err := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, forcePlatform != service.PlatformAntigravity)
+	agModelIDs, err := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, apiKey.Group, forcePlatform != service.PlatformAntigravity)
 	if err != nil {
 		googleError(c, http.StatusServiceUnavailable, "Unable to list Antigravity models")
 		return
@@ -274,13 +274,24 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 
 	// 强制 antigravity 模式或 composite 路由到 antigravity：返回 antigravity 模型信息
 	if forcePlatform == service.PlatformAntigravity || effectivePlatform == service.PlatformAntigravity {
+		if forcePlatform == service.PlatformAntigravity {
+			ids, err := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, apiKey.Group, false)
+			if err != nil {
+				googleError(c, http.StatusServiceUnavailable, "Unable to list Antigravity models")
+				return
+			}
+			if !slices.Contains(ids, modelName) {
+				googleError(c, http.StatusNotFound, "models/"+modelName+" is not found")
+				return
+			}
+		}
 		c.JSON(http.StatusOK, antigravity.FallbackGeminiModel(modelName))
 		return
 	}
 
 	// 分组内 Gemini 账号都声明了 model_mapping 时，按列表接口的同一来源判断模型是否存在。
 	if declared, err := h.geminiCompatService.DeclaredModelIDs(c.Request.Context(), apiKey.GroupID); err == nil && len(declared) > 0 {
-		if agModelIDs, agErr := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, true); agErr == nil {
+		if agModelIDs, agErr := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, apiKey.Group, true); agErr == nil {
 			if service.DeclaredModelsCover(declared, modelName) || service.DeclaredModelsCover(agModelIDs, modelName) {
 				c.JSON(http.StatusOK, gemini.FallbackModel(modelName))
 				return
@@ -295,7 +306,15 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 		// 没有 gemini 账户，检查是否有 antigravity 账户可用
 		hasAntigravity, _ := h.geminiCompatService.HasAntigravityAccounts(c.Request.Context(), apiKey.GroupID)
 		if hasAntigravity {
-			// antigravity 账户使用静态模型信息
+			ids, listErr := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, apiKey.Group, true)
+			if listErr != nil {
+				googleError(c, http.StatusServiceUnavailable, "Unable to list Antigravity models")
+				return
+			}
+			if !slices.Contains(ids, modelName) {
+				googleError(c, http.StatusNotFound, "models/"+modelName+" is not found")
+				return
+			}
 			c.JSON(http.StatusOK, gemini.FallbackModel(modelName))
 			return
 		}

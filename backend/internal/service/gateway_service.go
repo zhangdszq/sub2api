@@ -1891,8 +1891,19 @@ func mixedListingModelAllowed(groupPlatform, model string) bool {
 }
 
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	return s.getAvailableModels(ctx, groupID, platform, nil)
+}
+
+// Antigravity group scope applies to both public aliases and their mapped targets.
+// Never reuse an unscoped cache entry for a scoped or paused account.
+func (s *GatewayService) GetAntigravityModels(ctx context.Context, group *Group) []string {
+	return s.getAvailableModels(ctx, &group.ID, PlatformAntigravity, group)
+}
+
+func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64, platform string, group *Group) []string {
 	cacheKey := modelsListCacheKey(groupID, platform)
-	if s.modelsListCache != nil {
+	cacheable := s.modelsListCache != nil && platform != PlatformAntigravity && platform != PlatformGemini
+	if cacheable {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
 			if models, ok := cached.([]string); ok {
 				modelsListCacheHitTotal.Add(1)
@@ -1942,8 +1953,18 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 			continue
 		}
 
+		if acc.Platform == PlatformAntigravity && acc.Type == AccountTypeOAuth && !acc.IsSchedulable() {
+			continue
+		}
 		mapping := acc.GetModelMapping()
 		for model := range mapping {
+			if !group.allowsAntigravityScope(model) {
+				continue
+			}
+			if acc.Platform == PlatformAntigravity && isAntigravityGeminiModel(model) &&
+				(!acc.advertisesGeminiModel(model, group) || !acc.IsSchedulableForModelWithContext(ctx, model)) {
+				continue
+			}
 			// Accounts pulled in through mixed scheduling only contribute the
 			// models that belong to the listing platform (e.g. an antigravity
 			// account's claude-* mappings must not surface on a gemini group).
@@ -1962,8 +1983,16 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 			return models
 		}
 	}
+	if !hasAnyMapping && platform == PlatformGemini && len(accounts) > 0 {
+		for _, acc := range accounts {
+			if acc.Platform == PlatformGemini {
+				return nil
+			}
+		}
+		return []string{}
+	}
 	if !hasAnyMapping {
-		if s.modelsListCache != nil {
+		if cacheable {
 			s.modelsListCache.Set(cacheKey, []string(nil), s.modelsListCacheTTL)
 			modelsListCacheStoreTotal.Add(1)
 		}
@@ -1987,7 +2016,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		}
 	}
 
-	if s.modelsListCache != nil {
+	if cacheable {
 		s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
 		modelsListCacheStoreTotal.Add(1)
 	}

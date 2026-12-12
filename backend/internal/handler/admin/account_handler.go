@@ -200,6 +200,7 @@ type CheckMixedChannelRequest struct {
 
 // AccountWithConcurrency extends Account with real-time concurrency info
 type AccountWithConcurrency struct {
+	GatewayClient *accountGatewayClient `json:"gateway_client,omitempty"`
 	*dto.Account
 	simpleMode         bool                         `json:"-"`
 	CurrentConcurrency int                          `json:"current_concurrency"`
@@ -367,9 +368,28 @@ func (h *AccountHandler) isSimpleMode() bool {
 	return h != nil && h.cfg != nil && h.cfg.RunMode == config.RunModeSimple
 }
 
+type accountGatewayClient struct {
+	UserAgent       string `json:"user_agent,omitempty"`
+	TLSFingerprint  bool   `json:"tls_fingerprint_enabled"`
+	HeaderOverrides bool   `json:"header_overrides_enabled"`
+}
+
+// Report gateway configuration only. No browser properties, tokens or custom headers.
+func gatewayClient(ctx context.Context, a *service.Account) *accountGatewayClient {
+	if a == nil || (!a.IsAnthropicOAuthOrSetupToken() && !(a.Platform == service.PlatformAntigravity && a.Type == service.AccountTypeOAuth)) {
+		return nil
+	}
+	client := &accountGatewayClient{TLSFingerprint: a.IsTLSFingerprintEnabled(), HeaderOverrides: a.IsHeaderOverrideEnabled()}
+	if a.Platform == service.PlatformAntigravity {
+		client.UserAgent = antigravity.GetUserAgentForContext(ctx)
+	}
+	return client
+}
+
 func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, account *service.Account) AccountWithConcurrency {
 	item := AccountWithConcurrency{
 		Account:            h.accountResponseFromService(account),
+		GatewayClient:      gatewayClient(ctx, account),
 		simpleMode:         h.isSimpleMode(),
 		CurrentConcurrency: 0,
 	}
@@ -812,6 +832,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 		item := AccountWithConcurrency{
 			Account:            accountResponse,
+			GatewayClient:      gatewayClient(c.Request.Context(), acc),
 			simpleMode:         h.isSimpleMode(),
 			CurrentConcurrency: concurrencyCounts[acc.ID],
 			SchedulerScore:     schedulerScores[acc.ID],

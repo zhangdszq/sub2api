@@ -288,3 +288,36 @@ func TestGeminiV1BetaGetModel_CompositeAntigravityRoute(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	})
 }
+
+func TestGeminiV1BetaCatalogMatchesDetailAndSchedulableAccount(t *testing.T) {
+	groupID := int64(38)
+	repo := &geminiAllowlistAccountRepoStub{}
+	repo.byGroup = map[int64][]service.Account{groupID: {{ID: 140, Platform: service.PlatformAntigravity, Type: service.AccountTypeOAuth, Status: "active", Schedulable: true,
+		Extra: map[string]any{service.AntigravityCatalogKey: map[string]any{"gemini-3-flash": true, "gemini-3.1-flash-image": true}}}}}
+	h := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil)}
+	check := func(model string, code int) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/antigravity/v1beta/models/"+model, nil)
+		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{GroupID: &groupID, Group: &service.Group{ID: groupID, Platform: service.PlatformAntigravity, SupportedModelScopes: []string{"gemini_text"}, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gemini-*"}}}})
+		c.Set(string(middleware.ContextKeyForcePlatform), service.PlatformAntigravity)
+		if model == "" {
+			h.GeminiV1BetaListModels(c)
+		} else {
+			c.Params = gin.Params{{Key: "model", Value: model}}
+			h.GeminiV1BetaGetModel(c)
+		}
+		require.Equal(t, code, rec.Code, rec.Body.String())
+		return rec.Body.String()
+	}
+	body := check("", 200)
+	require.Contains(t, body, "models/gemini-3-flash")
+	require.NotContains(t, body, "gemini-3.1-pro")
+	require.NotContains(t, body, "gemini-3.1-flash-image")
+	check("gemini-3-flash", 200)
+	check("gemini-3.1-pro", 404)
+	check("gemini-3.1-flash-image", 404)
+	repo.byGroup[groupID][0].Schedulable = false
+	require.JSONEq(t, `{"models":[]}`, check("", 200))
+}

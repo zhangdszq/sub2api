@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1259,7 +1260,16 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
+	if platform == service.PlatformAntigravity && apiKey != nil && apiKey.Group != nil {
+		ids := h.gatewayService.GetAntigravityModels(c.Request.Context(), apiKey.Group)
+		h.writeInjectionAwareModelsList(c, platform, apiKey.Group.ModelAllowlist.FilterForListing(ids))
+		return
+	}
 	availableModels := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
+	if platform == service.PlatformGemini && availableModels != nil && len(availableModels) == 0 {
+		writeModelsList(c, platform, availableModels)
+		return
+	}
 	if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
 		source := modelListingSource(platform, availableModels, defaultModelIDsForPlatform(platform))
 		h.writeInjectionAwareModelsList(c, platform, apiKey.Group.ModelAllowlist.FilterForListing(source))
@@ -1356,7 +1366,13 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 		return models
 	}
 
+	if platform == service.PlatformAntigravity {
+		return group.ModelAllowlist.FilterForListing(h.gatewayService.GetAntigravityModels(ctx, group))
+	}
 	availableModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
+	if platform == service.PlatformGemini && availableModels != nil && len(availableModels) == 0 {
+		return availableModels
+	}
 	fallbackModels := defaultCodexModelIDsForPlatform(platform)
 	if group.ModelAllowlistEnabled() {
 		return group.ModelAllowlist.FilterForListing(modelListingSource(platform, availableModels, fallbackModels))
@@ -1382,7 +1398,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 			continue
 		}
 		platformModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
-		if len(platformModels) == 0 && (platform != service.PlatformOpenAI || platformModels == nil) {
+		if len(platformModels) == 0 && platform != service.PlatformAntigravity && (platform != service.PlatformOpenAI && platform != service.PlatformGemini || platformModels == nil) {
 			// CN 供应商没有静态默认模型列表（defaultModelIDsForPlatform 的
 			// default 分支是 Claude 列表），composite 下只暴露账号映射键。
 			if _, ok := schedulablePlatforms[platform]; ok && !service.IsMultiProtocolAPIKeyProvider(platform) {
@@ -1630,15 +1646,31 @@ func mergeModelIDs(primary, secondary []string) []string {
 // GET /antigravity/models
 // 分组级模型白名单开启时按白名单过滤。
 func (h *GatewayHandler) AntigravityModels(c *gin.Context) {
-	models := antigravity.DefaultModels()
-	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
-		filtered := make([]antigravity.ClaudeModel, 0, len(models))
-		for _, model := range models {
-			if apiKey.Group.ModelAllowlist.Allows(model.ID) {
-				filtered = append(filtered, model)
-			}
+	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
+	if !ok || apiKey == nil {
+		googleError(c, http.StatusUnauthorized, "Invalid API key")
+		return
+	}
+	ids, err := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, apiKey.Group, false)
+	if err != nil {
+		googleError(c, http.StatusServiceUnavailable, "Unable to list Antigravity models")
+		return
+	}
+	models := make([]antigravity.ClaudeModel, 0, len(ids))
+	for _, m := range antigravity.DefaultModels() {
+		if strings.HasPrefix(m.ID, "gemini-") {
+			continue
 		}
-		models = filtered
+		if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() && !apiKey.Group.ModelAllowlist.Allows(m.ID) {
+			continue
+		}
+		if apiKey.Group != nil && len(apiKey.Group.SupportedModelScopes) > 0 && !slices.Contains(apiKey.Group.SupportedModelScopes, "claude") {
+			continue
+		}
+		models = append(models, m)
+	}
+	for _, id := range ids {
+		models = append(models, antigravity.ClaudeModel{ID: id, Type: "model", DisplayName: id})
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"object": "list",
