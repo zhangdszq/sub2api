@@ -28,19 +28,59 @@ func GroupModelAllowlistFromDomain(cfg domain.GroupModelAllowlist) GroupModelAll
 	return GroupModelAllowlist{Enabled: cfg.Enabled, Models: cfg.Models}
 }
 
+// These ChatGPT models are selectable but are not universal OpenAI defaults.
+// Require an exact selection. A wildcard must not opt other pools into them.
+func (g *Group) selectedChatGPTModels() []string {
+	if !g.ModelAllowlistEnabled() || g.Platform != PlatformOpenAI {
+		return nil
+	}
+	var ids []string
+	for _, id := range g.ModelAllowlist.Models {
+		id = strings.ToLower(strings.TrimSpace(id))
+		switch id {
+		case "gpt-6.3-astra", "gpt-reserve":
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func usesOpenAIDefaults(a *Account) bool {
+	return a.IsOpenAI() && (len(a.GetModelMapping()) == 0 ||
+		(a.IsOpenAIPassthroughEnabled() && !a.IsOpenAIPassthroughModelFilterEnabled()))
+}
+
+func chatGPTListingDefaults(accounts []Account, group *Group) []string {
+	defaults := openai.DefaultModelIDs()
+	selected := group.selectedChatGPTModels()
+	if len(selected) == 0 {
+		return defaults
+	}
+	// An empty pool still exposes its configured catalog, like the default
+	// /v1/models fallback. Active accounts must respect their model mappings.
+	if len(accounts) == 0 {
+		return append(defaults, selected...)
+	}
+	for i := range accounts {
+		a := &accounts[i]
+		if a.IsOpenAIOAuthLike() && usesOpenAIDefaults(a) {
+			return append(defaults, selected...)
+		}
+	}
+	return defaults
+}
+
 // supplementUnmappedOpenAIModels ensures a partial mapping catalog does not
 // hide models from unmapped or unrestricted passthrough OpenAI accounts.
 // An empty catalog is left unchanged so callers retain their existing
 // discovery fallback.
-func supplementUnmappedOpenAIModels(accounts []Account, models []string) []string {
+func supplementUnmappedOpenAIModels(accounts []Account, models []string, group *Group) []string {
 	if len(models) == 0 {
 		return models
 	}
 	for i := range accounts {
-		account := &accounts[i]
-		unrestrictedPassthrough := account.IsOpenAIPassthroughEnabled() && !account.IsOpenAIPassthroughModelFilterEnabled()
-		if account.Platform == PlatformOpenAI && (unrestrictedPassthrough || len(account.GetModelMapping()) == 0) {
-			return dedupeAndSortModelIDs(slices.Concat(models, openai.DefaultModelIDs()))
+		if usesOpenAIDefaults(&accounts[i]) {
+			return dedupeAndSortModelIDs(slices.Concat(models, chatGPTListingDefaults(accounts, group)))
 		}
 	}
 	return models

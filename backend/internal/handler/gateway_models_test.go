@@ -2008,3 +2008,61 @@ func TestGatewayModels_AntigravityOAuthCatalogDoesNotResurrectDefaults(t *testin
 		})
 	}
 }
+
+func TestGatewayModels_ChatGPTSelection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const id int64 = 39
+	oauth := service.Account{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth}
+	mapped := service.Account{ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Credentials: map[string]any{"model_mapping": map[string]any{"gpt-6": "gpt-6-astra"}}}
+	key := service.Account{ID: 3, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
+	selection := []string{"gpt-6.3-astra", "gpt-reserve", "gpt-6", "gpt-image-2", "unknown"}
+	for _, tc := range []struct {
+		name     string
+		accounts []service.Account
+		want     []string
+	}{
+		{"unmapped OAuth", []service.Account{oauth}, selection[:4]},
+		{"empty configured pool", nil, selection[:4]},
+		{"mixed", []service.Account{mapped, oauth}, selection[:4]},
+		{"API key only", []service.Account{key}, selection[2:4]},
+		{"restricted mapping", []service.Account{mapped}, selection[2:3]},
+		{"restricted plus API key", []service.Account{mapped, key}, selection[2:4]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{id: tc.accounts}})
+			group := &service.Group{ID: id, Platform: service.PlatformOpenAI, AllowImageGeneration: true, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: selection}}
+			request := func(model string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+				if model != "" {
+					c.Params = gin.Params{{Key: "model", Value: model}}
+				}
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
+				h.Models(c)
+				return rec
+			}
+			list := func() []string {
+				rec := request("")
+				require.Equal(t, 200, rec.Code)
+				var got gatewayModelsResponseForTest
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+				return modelIDsForTest(got.Data)
+			}
+			require.Equal(t, tc.want, list())
+			require.Equal(t, tc.want, h.codexModelIDsForGroup(context.Background(), group, ""))
+			for _, m := range tc.want {
+				require.Equal(t, 200, request(m).Code, m)
+			}
+			for _, m := range []string{"gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark", "gpt-5.2"} {
+				require.False(t, group.ModelAllowlist.Allows(m))
+				require.Equal(t, 404, request(m).Code, m)
+			}
+			group.ModelAllowlist.Models = []string{"gpt-*"}
+			require.NotContains(t, list(), "gpt-reserve")
+			require.NotContains(t, list(), "gpt-6.3-astra")
+			group.ModelAllowlist.Models = selection
+			require.Equal(t, tc.want, list())
+		})
+	}
+}

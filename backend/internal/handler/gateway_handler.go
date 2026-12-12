@@ -1260,6 +1260,10 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
+	if platform == service.PlatformOpenAI && apiKey != nil && apiKey.Group.ModelAllowlistEnabled() {
+		h.writeInjectionAwareModelsList(c, platform, h.gatewayService.GetSelectedOpenAIModels(c.Request.Context(), apiKey.Group))
+		return
+	}
 	if platform == service.PlatformAntigravity && apiKey != nil && apiKey.Group != nil {
 		ids := h.gatewayService.GetAntigravityModels(c.Request.Context(), apiKey.Group)
 		h.writeInjectionAwareModelsList(c, platform, apiKey.Group.ModelAllowlist.FilterForListing(ids))
@@ -1366,6 +1370,9 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 		return models
 	}
 
+	if platform == service.PlatformOpenAI && group.ModelAllowlistEnabled() {
+		return h.gatewayService.GetSelectedOpenAIModels(ctx, group)
+	}
 	if platform == service.PlatformAntigravity {
 		return group.ModelAllowlist.FilterForListing(h.gatewayService.GetAntigravityModels(ctx, group))
 	}

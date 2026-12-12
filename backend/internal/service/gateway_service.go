@@ -1894,6 +1894,21 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	return s.getAvailableModels(ctx, groupID, platform, nil)
 }
 
+// GetSelectedOpenAIModels uses the current group selection for both the
+// public list and the Codex picker. Keep selection-specific results out of
+// the shared group/platform cache.
+func (s *GatewayService) GetSelectedOpenAIModels(ctx context.Context, group *Group) []string {
+	var scope *Group
+	if len(group.selectedChatGPTModels()) > 0 {
+		scope = group
+	}
+	models := s.getAvailableModels(ctx, &group.ID, PlatformOpenAI, scope)
+	if models == nil {
+		models = chatGPTListingDefaults(nil, scope)
+	}
+	return group.ModelAllowlist.FilterForListing(models)
+}
+
 // Antigravity group scope applies to both public aliases and their mapped targets.
 // Never reuse an unscoped cache entry for a scoped or paused account.
 func (s *GatewayService) GetAntigravityModels(ctx context.Context, group *Group) []string {
@@ -1902,7 +1917,7 @@ func (s *GatewayService) GetAntigravityModels(ctx context.Context, group *Group)
 
 func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64, platform string, group *Group) []string {
 	cacheKey := modelsListCacheKey(groupID, platform)
-	cacheable := s.modelsListCache != nil && platform != PlatformAntigravity && platform != PlatformGemini
+	cacheable := group == nil && s.modelsListCache != nil && platform != PlatformAntigravity && platform != PlatformGemini
 	if cacheable {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
 			if models, ok := cached.([]string); ok {
@@ -1978,8 +1993,8 @@ func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64,
 
 	// If no account has model_mapping, return nil (use default)
 	if !hasAnyMapping && platform == PlatformOpenAI {
-		models := filterRetiredOpenAIModelIDs(accounts, openai.DefaultModelIDs())
-		if len(models) != len(openai.DefaultModels) {
+		models := filterRetiredOpenAIModelIDs(accounts, chatGPTListingDefaults(accounts, group))
+		if group != nil || len(models) != len(openai.DefaultModels) {
 			return models
 		}
 	}
@@ -2007,7 +2022,7 @@ func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64,
 	sort.Strings(models)
 
 	if platform == PlatformOpenAI {
-		models = supplementUnmappedOpenAIModels(accounts, models)
+		models = supplementUnmappedOpenAIModels(accounts, models, group)
 		models = filterRetiredOpenAIModelIDs(accounts, models)
 		// nil means "use defaults" to listing callers; an empty filtered catalog
 		// must remain authoritative instead of resurrecting retired defaults.
