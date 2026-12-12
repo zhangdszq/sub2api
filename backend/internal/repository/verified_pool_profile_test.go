@@ -57,6 +57,12 @@ func TestVerifiedPoolProfileBinding(t *testing.T) {
 	require.NoError(t, repo.RecordPoolProfile(ctx, a, p))
 	require.NoError(t, repo.RecordPoolProfile(ctx, a, p))
 	get()
+	exec(`UPDATE accounts SET extra=extra || '{"anytoken_account_id":21}'::jsonb`)
+	require.ErrorIs(t, repo.RecordPoolProfile(ctx, a, p), service.ErrPoolProfileConflict)
+	a.Extra = map[string]any{"anytoken_account_id": float64(21)}
+	require.NoError(t, repo.RecordPoolProfile(ctx, a, p))
+	require.Equal(t, "21", get().PoolID)
+	a.Extra = nil
 	// A managed account's ordinary update replaces the entire extra document.
 	exec(`UPDATE accounts SET extra='{"anytoken_account_code":"TEST-009","anytoken_email":"owner@example.test","ordinary_setting":true}'`)
 	get()

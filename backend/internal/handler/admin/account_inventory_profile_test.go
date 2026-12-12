@@ -77,6 +77,42 @@ func TestInventoryProfileScopeAndReadProjection(t *testing.T) {
 	require.Equal(t, 409, call("GET", "").Code)
 }
 
+func TestInventoryProfileNewPoolBinding(t *testing.T) {
+	t.Setenv("ANYTOKEN_OAUTH_PROFILE_REMOTE_ID", "1")
+	t.Setenv("ANYTOKEN_OAUTH_PROFILE_ACCOUNT_CODE", "ACC-OLD")
+	a := &service.Account{ID: 7, Name: "ACC-A & B", Platform: "anthropic", Status: "active", Type: "oauth",
+		Extra: map[string]any{"anytoken_account_code": "ACC-A & B", "anytoken_account_id": float64(21)}}
+	stub := &inventoryAdminStub{account: a, receipt: &service.VerifiedPoolProfile{AccountID: a.ID, AccountCode: a.Name, PoolID: "21"}}
+	handler := &AccountHandler{adminService: stub}
+	router := gin.New()
+	router.GET("/accounts/:id/profile", handler.InventoryProfile)
+	router.POST("/accounts/:id/profile", handler.InventoryProfile)
+	call := func(method, query string) int {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(method, "/accounts/7/profile?"+query, nil))
+		return w.Code
+	}
+	const query = "pool_account_id=21&account_code=ACC-A+%26+B"
+	for _, invalid := range []string{"", "0", "-1", "oops", "22"} {
+		t.Setenv("ANYTOKEN_OAUTH_PROFILE_FIRST_POOL_ID", invalid)
+		require.Equal(t, 404, call("GET", query))
+	}
+	t.Setenv("ANYTOKEN_OAUTH_PROFILE_FIRST_POOL_ID", "21")
+	for _, bad := range []string{"", "pool_account_id=21", "pool_account_id=21&account_code=OTHER",
+		"pool_account_id=22&account_code=ACC-A+%26+B", "pool_account_id=20&account_code=ACC-A+%26+B"} {
+		require.Equal(t, 404, call("GET", bad))
+		require.Equal(t, 404, call("POST", bad))
+	}
+	require.Zero(t, stub.reads)
+	require.Equal(t, 200, call("GET", query))
+	stub.receipt.PoolID = "22"
+	require.Equal(t, 409, call("GET", query))
+	a.Extra["anytoken_account_id"] = 21.5
+	require.Equal(t, 404, call("GET", query))
+	a.Platform = "openai"
+	require.Equal(t, 400, call("GET", query))
+}
+
 func TestInventoryProfileValidatesOwner(t *testing.T) {
 	p := service.PoolProfileFields{Subject: "ab710e48-3a52-421f-82bd-425fb768fd2a", Organization: "4a5605d0-4003-41ab-814a-d96b85b968ff", Email: "owner@example.test"}
 	require.True(t, service.ValidPoolProfile(p, p))

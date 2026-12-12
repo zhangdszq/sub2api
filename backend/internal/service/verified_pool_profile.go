@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -20,10 +21,25 @@ type PoolProfileFields struct {
 }
 
 type VerifiedPoolProfile struct {
+	PoolID      string            `json:"-"`
 	AccountID   int64             `json:"id"`
 	AccountCode string            `json:"name"`
 	Fields      PoolProfileFields `json:"extra"`
 	VerifiedAt  time.Time         `json:"verified_at"`
+}
+
+// The bridge writes an integer. Match the exact JSON number, without rounding
+// fractional values or conflating a missing binding with zero.
+func (a *Account) PoolProfileBindingID() string {
+	value := a.Extra["anytoken_account_id"]
+	if value == nil {
+		return ""
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }
 
 type VerifiedPoolProfileStore interface {

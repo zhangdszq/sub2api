@@ -17,6 +17,28 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// A fixed pool ID boundary follows new accounts across data planes. The original
+// single-row enrollment remains pinned to its configured remote ID and code.
+func inventoryEnrollment(c *gin.Context, remoteID int64) (code, poolID string) {
+	if !c.Request.URL.Query().Has("pool_account_id") {
+		pinned, err := strconv.ParseInt(os.Getenv("ANYTOKEN_OAUTH_PROFILE_REMOTE_ID"), 10, 64)
+		if err != nil || pinned != remoteID {
+			return "", ""
+		}
+		return os.Getenv("ANYTOKEN_OAUTH_PROFILE_ACCOUNT_CODE"), ""
+	}
+	first, err := strconv.ParseInt(os.Getenv("ANYTOKEN_OAUTH_PROFILE_FIRST_POOL_ID"), 10, 64)
+	if err != nil || first <= 0 {
+		return "", ""
+	}
+	poolID = c.Query("pool_account_id")
+	id, err := strconv.ParseInt(poolID, 10, 64)
+	if err != nil || id < first || strconv.FormatInt(id, 10) != poolID {
+		return "", ""
+	}
+	return c.Query("account_code"), poolID
+}
+
 // InventoryProfile reads a verified receipt or verifies ownership using the bound credential.
 func (h *AccountHandler) InventoryProfile(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -25,8 +47,8 @@ func (h *AccountHandler) InventoryProfile(c *gin.Context) {
 		response.BadRequest(c, "Invalid account id")
 		return
 	}
-	enrolledID, parseErr := strconv.ParseInt(os.Getenv("ANYTOKEN_OAUTH_PROFILE_REMOTE_ID"), 10, 64)
-	if parseErr != nil || id != enrolledID {
+	code, poolID := inventoryEnrollment(c, id)
+	if code == "" {
 		response.Error(c, 404, "Account not enrolled")
 		return
 	}
@@ -40,8 +62,7 @@ func (h *AccountHandler) InventoryProfile(c *gin.Context) {
 		response.BadRequest(c, "Active managed OAuth account required")
 		return
 	}
-	code := os.Getenv("ANYTOKEN_OAUTH_PROFILE_ACCOUNT_CODE")
-	if code == "" || code != a.Name {
+	if a.ID != id || code != a.Name || (poolID != "" && poolID != a.PoolProfileBindingID()) {
 		response.Error(c, 404, "Account not enrolled")
 		return
 	}
@@ -61,7 +82,7 @@ func (h *AccountHandler) InventoryProfile(c *gin.Context) {
 			response.Error(c, 503, "Could not read verified profile")
 			return
 		}
-		if record.AccountCode != code {
+		if record.AccountID != id || record.AccountCode != code || (poolID != "" && record.PoolID != poolID) {
 			response.Error(c, 409, "Account binding changed")
 			return
 		}
@@ -150,7 +171,8 @@ func (h *AccountHandler) InventoryProfile(c *gin.Context) {
 		response.Error(c, 503, "Profile storage unavailable")
 		return
 	}
-	if record == nil || record.AccountCode != code || record.Fields != fields {
+	if record == nil || record.AccountID != id || record.AccountCode != code || record.Fields != fields ||
+		(poolID != "" && record.PoolID != poolID) {
 		response.Error(c, 409, "Binding changed during verification")
 		return
 	}

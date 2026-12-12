@@ -15,6 +15,7 @@ WITH bound AS (
     AND platform='anthropic' AND type IN ('oauth','setup-token') AND status='active'
     AND proxy_id IS NOT DISTINCT FROM $3::bigint
     AND extra->>'anytoken_account_code'=name AND lower(extra->>'anytoken_email')=lower($7)
+    AND coalesce(extra->>'anytoken_account_id','')=$8
     AND encode(sha256(convert_to(credentials->>'access_token','UTF8')),'hex')=$4
     FOR UPDATE
 )
@@ -26,7 +27,7 @@ account_code=EXCLUDED.account_code,source_proxy_id=EXCLUDED.source_proxy_id,
 credential_revision=EXCLUDED.credential_revision,email_address=EXCLUDED.email_address,
 verified_at=CURRENT_TIMESTAMP
 WHERE inventory.account_uuid=EXCLUDED.account_uuid AND inventory.org_uuid=EXCLUDED.org_uuid`,
-		a.ID, a.Name, a.ProxyID, service.PoolProfileRevision(a.GetCredential("access_token")), p.Subject, p.Organization, p.Email)
+		a.ID, a.Name, a.ProxyID, service.PoolProfileRevision(a.GetCredential("access_token")), p.Subject, p.Organization, p.Email, a.PoolProfileBindingID())
 	if err != nil {
 		return err
 	}
@@ -43,7 +44,8 @@ WHERE inventory.account_uuid=EXCLUDED.account_uuid AND inventory.org_uuid=EXCLUD
 // Expired attestations stay in the audit table, but are never presented as a current binding.
 func (r *accountRepository) ReadPoolProfile(ctx context.Context, id int64) (*service.VerifiedPoolProfile, error) {
 	rows, err := r.sql.QueryContext(ctx, `
-SELECT a.id,i.account_code,i.account_uuid::text,i.org_uuid::text,i.email_address,i.verified_at
+SELECT a.id,i.account_code,i.account_uuid::text,i.org_uuid::text,i.email_address,i.verified_at,
+       coalesce(a.extra->>'anytoken_account_id','')
 FROM accounts a JOIN anytoken_verified_oauth_profiles i ON i.account_id=a.id
 WHERE a.id=$1 AND a.deleted_at IS NULL AND a.platform='anthropic' AND a.type IN ('oauth','setup-token')
 AND a.status='active' AND a.name=i.account_code AND a.extra->>'anytoken_account_code'=i.account_code
@@ -61,7 +63,7 @@ AND i.credential_revision=encode(sha256(convert_to(a.credentials->>'access_token
 		return nil, sql.ErrNoRows
 	}
 	var p service.VerifiedPoolProfile
-	if err := rows.Scan(&p.AccountID, &p.AccountCode, &p.Fields.Subject, &p.Fields.Organization, &p.Fields.Email, &p.VerifiedAt); err != nil {
+	if err := rows.Scan(&p.AccountID, &p.AccountCode, &p.Fields.Subject, &p.Fields.Organization, &p.Fields.Email, &p.VerifiedAt, &p.PoolID); err != nil {
 		return nil, err
 	}
 	return &p, rows.Err()
