@@ -121,7 +121,7 @@ func TestGatewayCacheStickySessionMetaLifecycle(t *testing.T) {
 	require.True(t, refreshed, "matching accountID must refresh TTL")
 	require.LessOrEqual(t, mr.TTL(buildSessionKey(groupID, session)), 15*time.Minute)
 
-	// DeleteSessionAccountID clears both primary sticky key and sidecar meta key via separate single-key DELs.
+	// DeleteSessionAccountID clears both primary sticky key and sidecar meta key in one DEL.
 	require.NoError(t, cache.DeleteSessionAccountID(ctx, groupID, session))
 	_, err = cache.GetSessionAccountID(ctx, groupID, session)
 	require.ErrorIs(t, err, service.ErrStickySessionNotFound)

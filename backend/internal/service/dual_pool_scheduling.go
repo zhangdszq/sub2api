@@ -34,6 +34,10 @@ type StickySessionMeta struct {
 	CacheTTLSeconds int   `json:"cache_ttl_sec,omitempty"`
 	LastCacheTokens int   `json:"last_cache_tokens,omitempty"`
 	LastActiveUnix  int64 `json:"last_active_unix,omitempty"`
+	// The last turn can be an unrelated short request. Keep the long-lived prefix
+	// deadline independent of the last activity and of billing TTL overrides.
+	Cache1hUntilUnix int64 `json:"cache_1h_until_unix,omitempty"`
+	Cache1hTokens    int   `json:"cache_1h_tokens,omitempty"`
 }
 
 // StickyRequestContext carries per-request turn semantics into the scheduler so
@@ -63,40 +67,53 @@ func StickyRequestContextFromContext(ctx context.Context) (StickyRequestContext,
 	return v, ok
 }
 
-// ResolveEffectiveStickyTTL computes the sticky binding TTL and cache metadata to persist
-// after a completed turn. It never shrinks below the account's configured sticky TTL
-// (preserving Pro 30m anti-IP-drift stability), and extends to StickyExtended1hSessionTTL
-// (65m) whenever a 1-hour ephemeral cache is created or actively read.
-func ResolveEffectiveStickyTTL(account *Account, usage *ClaudeUsage, prevMeta *StickySessionMeta, now time.Time) (ttl time.Duration, cacheTTLSec int, cacheTokens int) {
-	ttl = stickySessionTTL
-	if account != nil {
-		ttl = account.GetStickySessionTTL()
+func (m *StickySessionMeta) longCacheDeadline() int64 {
+	if m == nil {
+		return 0
 	}
-	cacheTTLSec = int(StickyDefaultCacheTTL / time.Second)
-	samePrevAccount := prevMeta != nil && account != nil && prevMeta.AccountID == account.ID
-	prev1hActive := samePrevAccount &&
-		prevMeta.CacheTTLSeconds >= int(StickyExtended1hCacheTTL/time.Second) &&
-		prevMeta.LastActiveUnix > 0 &&
-		now.Sub(time.Unix(prevMeta.LastActiveUnix, 0)) < StickyExtended1hCacheTTL
+	if m.Cache1hUntilUnix > 0 {
+		return m.Cache1hUntilUnix
+	}
+	// Existing records predate the separate cache deadline.
+	if m.CacheTTLSeconds >= int(StickyExtended1hCacheTTL/time.Second) && m.LastActiveUnix > 0 {
+		return m.LastActiveUnix + int64(StickyExtended1hCacheTTL/time.Second)
+	}
+	return 0
+}
 
+func stickyTurn(account *Account, usage *ClaudeUsage, prev *StickySessionMeta, now time.Time) (*StickySessionMeta, time.Duration) {
+	next := &StickySessionMeta{LastActiveUnix: now.Unix(), CacheTTLSeconds: int(StickyDefaultCacheTTL / time.Second)}
+	if account != nil {
+		next.AccountID = account.ID
+	}
+	if prev != nil && account != nil && prev.AccountID == account.ID {
+		next.LastCacheTokens = prev.LastCacheTokens
+		if until := prev.longCacheDeadline(); until > now.Unix() {
+			next.Cache1hUntilUnix, next.Cache1hTokens = until, prev.Cache1hTokens
+		}
+	}
 	if usage != nil {
-		cacheCreation := max(usage.CacheCreationInputTokens, max(usage.CacheCreation5mTokens, 0)+max(usage.CacheCreation1hTokens, 0))
-		cacheTokens = max(usage.CacheReadInputTokens, 0) + max(cacheCreation, 0)
-		if usage.EffectiveUpstreamCacheCreation1hTokens() > 0 {
-			cacheTTLSec = int(StickyExtended1hCacheTTL / time.Second)
-		} else if prev1hActive && usage.CacheReadInputTokens > 0 {
-			cacheTTLSec = int(StickyExtended1hCacheTTL / time.Second)
-		}
-	} else if samePrevAccount {
-		cacheTokens = prevMeta.LastCacheTokens
-		if prev1hActive {
-			cacheTTLSec = int(StickyExtended1hCacheTTL / time.Second)
+		created := max(usage.CacheCreationInputTokens, max(usage.CacheCreation5mTokens, 0)+max(usage.CacheCreation1hTokens, 0))
+		next.LastCacheTokens = max(usage.CacheReadInputTokens, 0) + max(created, 0)
+		// Upstream reports aggregate reads. A smaller read cannot establish
+		// that the long prefix was reused. Don't slide its deadline on misses.
+		if long := usage.EffectiveUpstreamCacheCreation1hTokens(); long > 0 {
+			next.Cache1hTokens = long
+			next.Cache1hUntilUnix = now.Add(StickyExtended1hCacheTTL).Unix()
+		} else if next.Cache1hUntilUnix > 0 && usage.CacheReadInputTokens >= max(StickyLowCacheTokenLimit, next.Cache1hTokens) {
+			next.Cache1hUntilUnix = now.Add(StickyExtended1hCacheTTL).Unix()
 		}
 	}
-	if cacheTTLSec >= int(StickyExtended1hCacheTTL/time.Second) && ttl < StickyExtended1hSessionTTL {
-		ttl = StickyExtended1hSessionTTL
+	if next.Cache1hUntilUnix > 0 {
+		next.CacheTTLSeconds = int(StickyExtended1hCacheTTL / time.Second)
 	}
-	return ttl, cacheTTLSec, cacheTokens
+	return next, stickyRefreshTTL(account, next, now)
+}
+
+// ResolveEffectiveStickyTTL preserves the configured floor and any live 1h prefix.
+func ResolveEffectiveStickyTTL(account *Account, usage *ClaudeUsage, prevMeta *StickySessionMeta, now time.Time) (time.Duration, int, int) {
+	meta, ttl := stickyTurn(account, usage, prevMeta, now)
+	return ttl, meta.CacheTTLSeconds, meta.LastCacheTokens
 }
 
 // ShouldBackSwitchStandIn reports whether a Max stand-in binding (created via Pro->Max
@@ -110,7 +127,14 @@ func ShouldBackSwitchStandIn(meta *StickySessionMeta, boundAccountID int64, now 
 		// In-flight eager binding before the first turn completed: do not disturb.
 		return false, ""
 	}
+	if until := meta.longCacheDeadline(); until > now.Unix() {
+		return false, ""
+	}
 	cacheTTL := time.Duration(meta.CacheTTLSeconds) * time.Second
+	if meta.Cache1hUntilUnix > 0 {
+		// The long prefix expired. The latest request can still have a hot 5m prefix.
+		cacheTTL = StickyDefaultCacheTTL
+	}
 	if cacheTTL <= 0 {
 		cacheTTL = StickyDefaultCacheTTL
 	}

@@ -58,16 +58,20 @@ var (
 			score = nil
 		end
 
+        -- A score-zero token fences release of an idle Max binding. Every
+        -- successful admission invalidates it, even within the same second.
+        redis.call('ZREMRANGEBYSCORE',owners,0,0)
 		local value = now
 		local status = 1
-		if owner ~= '' and (not score or score ~= math.floor(score)) then
+        local provisional = not score or score ~= math.floor(score)
+		if owner ~= '' and (provisional or ARGV[5] == '1') then
 			-- A crashed gateway's owner expires independently even if other
 			-- requests keep refreshing this same provisional session.
 			local stale = redis.call('ZRANGEBYSCORE', owners, '-inf', now, 'LIMIT', 0, 1)
 			if #stale > 0 then redis.call('ZREM', owners, stale[1]) end
 			redis.call('ZADD', owners, now + idle, owner)
 			redis.call('EXPIRE', owners, idle + 60)
-			value = now - 0.5
+            if provisional then value = now - 0.5 end
 			status = 2
 		end
 		redis.call('ZADD', key, value, session)
@@ -89,8 +93,8 @@ var (
 		if score and score ~= math.floor(score) then
 			if ARGV[3] == '1' then
 				-- Preserve last admission time, including concurrent refreshes.
+                -- Sibling requests can still be using this Max session.
 				redis.call('ZADD', key, math.ceil(score), session)
-				redis.call('UNLINK', owners)
 			elseif redis.call('ZCOUNT', owners, '(' .. now, '+inf') == 0 then
 				redis.call('ZREM', key, session)
 				redis.call('UNLINK', owners)
@@ -117,6 +121,7 @@ var (
 		-- 仅刷新仍在活跃窗口内的会话，且保留未提交占位的 .5 标记，避免复活已过期会话或提前转正
 		local score = tonumber(redis.call('ZSCORE', key, sessionUUID))
 		if score and score > now - idleTimeout then
+            redis.call('ZREMRANGEBYSCORE',KEYS[2],0,0)
 			local value = now
 			if score ~= math.floor(score) then
 				value = now - 0.5
@@ -231,6 +236,14 @@ func sessionReservationKeys(accountID int64, session string) []string {
 }
 
 func (c *sessionLimitCache) ReserveSession(ctx context.Context, accountID int64, session string, maxSessions int, idleTimeout time.Duration, owner string) (allowed, pending bool, err error) {
+	return c.reserveSession(ctx, accountID, session, maxSessions, idleTimeout, owner, false)
+}
+
+func (c *sessionLimitCache) ReserveStandInSession(ctx context.Context, accountID int64, session string, maxSessions int, idleTimeout time.Duration, owner string) (bool, bool, error) {
+	return c.reserveSession(ctx, accountID, session, maxSessions, idleTimeout, owner, true)
+}
+
+func (c *sessionLimitCache) reserveSession(ctx context.Context, accountID int64, session string, maxSessions int, idleTimeout time.Duration, owner string, track bool) (bool, bool, error) {
 	if session == "" || maxSessions <= 0 {
 		return true, false, nil
 	}
@@ -238,7 +251,7 @@ func (c *sessionLimitCache) ReserveSession(ctx context.Context, accountID int64,
 	if seconds <= 0 {
 		seconds = int(c.defaultIdleTimeout.Seconds())
 	}
-	status, err := registerSessionScript.Run(ctx, c.rdb, sessionReservationKeys(accountID, session), maxSessions, seconds, session, owner).Int()
+	status, err := registerSessionScript.Run(ctx, c.rdb, sessionReservationKeys(accountID, session), maxSessions, seconds, session, owner, track).Int()
 	if err != nil {
 		return true, false, err
 	}
@@ -247,6 +260,36 @@ func (c *sessionLimitCache) ReserveSession(ctx context.Context, accountID int64,
 
 func (c *sessionLimitCache) FinishSession(ctx context.Context, accountID int64, session, owner string, served bool) error {
 	return finishSessionScript.Run(ctx, c.rdb, sessionReservationKeys(accountID, session), session, owner, served).Err()
+}
+
+// A Max slot and its ownership set share a Redis slot, while the sticky key
+// lives elsewhere. Fence the cleanup before forwarding, then consume the token
+// only after a successful sticky CAS. A crashed gateway leaves only a TTL.
+var prepareStandInReleaseScript = redis.NewScript(`
+    redis.replicate_commands()
+    local score=tonumber(redis.call('ZSCORE',KEYS[1],ARGV[1]))
+    if not score or score~=math.floor(score) then return '' end
+    local now=tonumber(redis.call('TIME')[1])
+    if redis.call('ZCOUNT',KEYS[2],'('..now,'+inf')>0 then return '' end
+    local existing=redis.call('ZRANGEBYSCORE',KEYS[2],0,0,'LIMIT',0,1)
+    if #existing>0 then return existing[1] end
+    redis.call('ZADD',KEYS[2],0,ARGV[2])
+    redis.call('EXPIRE',KEYS[2],ARGV[3])
+    return ARGV[2]
+`)
+
+var releaseStandInScript = redis.NewScript(`
+    if tonumber(redis.call('ZSCORE',KEYS[2],ARGV[2]))~=0 then return 0 end
+    redis.call('ZREM',KEYS[2],ARGV[2])
+    return redis.call('ZREM',KEYS[1],ARGV[1])
+`)
+
+func (c *sessionLimitCache) PrepareStandInRelease(ctx context.Context, id int64, key, token string, idle time.Duration) (string, error) {
+	return prepareStandInReleaseScript.Run(ctx, c.rdb, sessionReservationKeys(id, key), key, token, int(idle.Seconds())+60).Text()
+}
+
+func (c *sessionLimitCache) ReleaseStandIn(ctx context.Context, id int64, key, token string) error {
+	return releaseStandInScript.Run(ctx, c.rdb, sessionReservationKeys(id, key), key, token).Err()
 }
 
 // UnregisterSession 立即移除会话注册（不等待空闲超时）
@@ -264,13 +307,13 @@ func (c *sessionLimitCache) RefreshSession(ctx context.Context, accountID int64,
 		return nil
 	}
 
-	key := sessionLimitKey(accountID)
+	keys := sessionReservationKeys(accountID, sessionUUID)
 	idleTimeoutSeconds := int(idleTimeout.Seconds())
 	if idleTimeoutSeconds <= 0 {
 		idleTimeoutSeconds = int(c.defaultIdleTimeout.Seconds())
 	}
 
-	_, err := refreshSessionScript.Run(ctx, c.rdb, []string{key}, idleTimeoutSeconds, sessionUUID).Result()
+	_, err := refreshSessionScript.Run(ctx, c.rdb, keys, idleTimeoutSeconds, sessionUUID).Result()
 	return err
 }
 

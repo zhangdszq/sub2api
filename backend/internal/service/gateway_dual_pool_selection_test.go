@@ -438,6 +438,24 @@ func newStickyMetaTestCache(base *mockGatewayCacheForPlatform) *stickyMetaTestCa
 	}
 }
 
+func (c *stickyMetaTestCache) UpdateStickySession(_ context.Context, _ int64, key string, fn StickySessionUpdate) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := c.sessionBindings[key]
+	next, ttl := fn(id, c.metas[key])
+	if next == nil {
+		return false, nil
+	}
+	if id == next.AccountID {
+		c.refreshTTL = ttl
+		c.metaRefreshTTL = ttl
+	}
+	c.sessionBindings[key] = next.AccountID
+	c.metas[key] = next
+	c.lastTTL = ttl
+	return true, nil
+}
+
 func (c *stickyMetaTestCache) SetSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, ttl time.Duration) error {
 	c.mu.Lock()
 	c.lastTTL = ttl

@@ -338,9 +338,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// 查询粘性会话绑定的账号 ID
 	// 若为 message-threads 续写（thread.type=="continue"），优先按 previous_message_id
 	// 反查创建该消息的上游账号，避免跨号路由触发 404 thread_not_found。
+	stickyGroupID := h.gatewayService.StickyLookupGroupID(c.Request.Context(), apiKey.Group, apiKey.GroupID)
 	var sessionBoundAccountID int64
 	if platform != service.PlatformGemini && threadContinueKey != "" {
-		if threadBoundID, _ := h.gatewayService.GetCachedSessionAccountID(c.Request.Context(), apiKey.GroupID, threadContinueKey); threadBoundID > 0 {
+		if threadBoundID, _ := h.gatewayService.GetCachedSessionAccountID(c.Request.Context(), stickyGroupID, threadContinueKey); threadBoundID > 0 {
 			sessionKey = threadContinueKey
 			sessionBoundAccountID = threadBoundID
 			reqLog.Info("sticky.thread_continue_lookup",
@@ -350,7 +351,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		}
 	}
 	if sessionBoundAccountID == 0 && sessionKey != "" {
-		sessionBoundAccountID, _ = h.gatewayService.GetCachedSessionAccountID(c.Request.Context(), apiKey.GroupID, sessionKey)
+		sessionBoundAccountID, _ = h.gatewayService.GetCachedSessionAccountID(c.Request.Context(), stickyGroupID, sessionKey)
 		// [DEBUG-STICKY] 打印粘性会话查询结果
 		reqLog.Info("sticky.cache_lookup",
 			zap.String("session_key", sessionKey),
@@ -361,8 +362,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	if sessionBoundAccountID > 0 {
 		prefetchedGroupID := int64(0)
-		if apiKey.GroupID != nil {
-			prefetchedGroupID = *apiKey.GroupID
+		if stickyGroupID != nil {
+			prefetchedGroupID = *stickyGroupID
 		}
 		ctx := service.WithPrefetchedStickySession(c.Request.Context(), sessionBoundAccountID, prefetchedGroupID, h.metadataBridgeEnabled())
 		c.Request = c.Request.WithContext(ctx)
@@ -498,8 +499,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			selection.Account = latest
 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
-			if selection.ProfitGateActive() || !selection.Acquired {
-				if err := h.gatewayService.BindAdmittedAccountSession(admissionCtx, apiKey.GroupID, sessionKey, account); err != nil {
+			if !selection.StandInBackSwitched && (selection.ProfitGateActive() || !selection.Acquired) {
+				if err := h.gatewayService.BindAdmittedSelection(admissionCtx, selection, sessionKey); err != nil {
 					reqLog.Warn("gateway.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				}
 			}
@@ -666,9 +667,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	// 本请求在利润门下实际尝试转发的账号。终值写回只覆盖其中除最终服务账号以外的 ID；
 	// fs.FailedAccountIDs 会被退避重试重置，不能用作这个集合。
-	var attemptedAccountIDs []int64
-
 	for {
+		var attemptedAccountIDs []int64
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
 		if !fallbackUsed {
 			fs.RecordInitialStickyBoundAccountID(sessionBoundAccountID)
@@ -830,8 +830,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			selection.Account = latest
 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
-			if selection.ProfitGateActive() || !selection.Acquired {
-				if err := h.gatewayService.BindAdmittedAccountSession(admissionCtx, currentAPIKey.GroupID, sessionKey, account); err != nil {
+			if !selection.StandInBackSwitched && (selection.ProfitGateActive() || !selection.Acquired) {
+				if err := h.gatewayService.BindAdmittedSelection(admissionCtx, selection, sessionKey); err != nil {
 					reqLog.Warn("gateway.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				}
 			}
@@ -921,7 +921,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 只记利润门准入的账号：准入时本请求自己写过绑定，failover 后可能留在键里；
 			// 不开门时每次转发前选号都已把键写成当前账号，键里的失败账号只能是别的请求写的
-			if selection.ProfitGateActive() {
+			if selection.ProfitGateActive() && !selection.StandInBackSwitched {
 				attemptedAccountIDs = append(attemptedAccountIDs, account.ID)
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
@@ -1014,39 +1014,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 			// 绑定粘性会话与缓存/溢流元数据：成功路径与流中断部分 usage 路径共用。
 			commitStickyAfterForward := func(fwdResult *service.ForwardResult) {
-				failedOverAccountIDs := make([]int64, 0, len(attemptedAccountIDs))
-				for _, attemptedAccountID := range attemptedAccountIDs {
-					if attemptedAccountID != account.ID {
-						failedOverAccountIDs = append(failedOverAccountIDs, attemptedAccountID)
-					}
-				}
-				var forwardUsage *service.ClaudeUsage
-				if fwdResult != nil {
-					forwardUsage = &fwdResult.Usage
-				}
-				if sessionKey != "" {
-					forceBind := sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID || selection.StandInBackSwitched
-					replaceable := failedOverAccountIDs
-					if selection.StandInBackSwitched && sessionBoundAccountID > 0 && sessionBoundAccountID != account.ID {
-						replaceable = append(append([]int64(nil), failedOverAccountIDs...), sessionBoundAccountID)
-					}
-					// Forward has completed; finish the bounded write even if the client disconnects.
-					bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
-					bindErr := h.gatewayService.BindStickySessionAfterForward(
-						bindCtx,
-						currentAPIKey.GroupID,
-						sessionKey,
-						account,
-						replaceable,
-						forwardUsage,
-						attemptTraceMeta.IsOverflow,
-						forceBind,
-					)
-					cancelBind()
-					if bindErr != nil {
-						reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Int("failed_over_account_count", len(failedOverAccountIDs)), zap.Error(bindErr))
-					}
-				}
+				h.commitForwardSticky(c.Request.Context(), reqLog, selection, sessionKey, fs, attemptedAccountIDs, fwdResult, attemptTraceMeta.IsOverflow, err == nil)
 				if hasClaudeThread && fwdResult != nil && fwdResult.UpstreamResponseMessageID != "" {
 					var bindKeyID int64
 					if currentAPIKey != nil {
@@ -1054,7 +1022,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					}
 					if threadRespKey := service.AnthropicThreadMessageStickyKey(bindKeyID, fwdResult.UpstreamResponseMessageID); threadRespKey != "" {
 						bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
-						bindErr := h.gatewayService.BindThreadStickySessionAfterForward(bindCtx, currentAPIKey.GroupID, sessionKey, threadRespKey, account, forwardUsage)
+						bindErr := h.gatewayService.BindThreadStickySessionAfterForward(bindCtx, selection.StickyGroupID, sessionKey, threadRespKey, account, &fwdResult.Usage)
 						cancelBind()
 						if bindErr != nil {
 							reqLog.Warn("gateway.bind_thread_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
@@ -2378,7 +2346,8 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	}
 	sessionHash := h.generateMessagesSessionHash(c, apiKey, parsedReq)
 	if threadContinueKey := service.AnthropicThreadContinueStickyKey(parsedReq); threadContinueKey != "" {
-		if threadBoundID, _ := h.gatewayService.GetCachedSessionAccountID(c.Request.Context(), apiKey.GroupID, threadContinueKey); threadBoundID > 0 {
+		stickyGroupID := h.gatewayService.StickyLookupGroupID(c.Request.Context(), apiKey.Group, apiKey.GroupID)
+		if threadBoundID, _ := h.gatewayService.GetCachedSessionAccountID(c.Request.Context(), stickyGroupID, threadContinueKey); threadBoundID > 0 {
 			sessionHash = threadContinueKey
 		}
 	}

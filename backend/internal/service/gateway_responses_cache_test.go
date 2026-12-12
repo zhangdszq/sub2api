@@ -211,7 +211,6 @@ func TestApplyResponsesAutoCacheBreakpoints_SkipsThinkingAndRespectsLimit(t *tes
 func TestApplyAnyTokenRelaySessionHeader_FallsBackToResponsesPromptCacheKey(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
@@ -298,7 +297,6 @@ func TestGenerateSessionHash_ChatCompletionsCacheablePrefixAndPromptCacheKey(t *
 
 func TestForwardAsCompat_OmitsDefaultThinkingAndInjectsAutoCache(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 	longSys := strings.Repeat("Long shared system context for auto caching. ", 40)
 
 	for _, isChat := range []bool{false, true} {

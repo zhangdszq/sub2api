@@ -69,6 +69,12 @@ func anthropicIterationUsage(usageNode gjson.Result) (total, compaction ClaudeUs
 	if !hasCompaction {
 		return ClaudeUsage{}, ClaudeUsage{}, false
 	}
+	// Some snapshots report the TTL breakdown only at the top level.
+	// Carry that evidence separately, without adding the same tokens to billing twice.
+	if long := usageNode.Get("cache_creation.ephemeral_1h_input_tokens").Int(); long > int64(total.CacheCreation1hTokens) && long <= math.MaxInt {
+		total.UpstreamCacheTTLObserved = true
+		total.UpstreamCacheCreation1hTokens = int(long)
+	}
 	return total, compaction, true
 }
 

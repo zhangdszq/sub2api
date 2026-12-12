@@ -198,6 +198,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	if groupPlatform == service.PlatformGemini && selectionSessionHash != "" {
 		selectionSessionHash = "gemini:" + selectionSessionHash
 	}
+	var attemptedAccountIDs []int64
+	allowBackSwitch := groupPlatform != service.PlatformGemini && service.IsRealUserMessage(parsedReq) && !service.HasAnthropicThread(parsedReq)
 	var pendingSession *service.AccountSelectionResult
 	defer func() { pendingSession.FinishSession(false) }()
 	// 3. Account selection + failover loop
@@ -211,7 +213,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			return
 		}
 		pendingSession.FinishSession(false)
-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(fs.SelectionContext(c.Request.Context()), apiKey.GroupID, selectionSessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
+		selectionCtx := service.WithStickyRequestContext(fs.SelectionContext(c.Request.Context()), service.StickyRequestContext{AllowStandInBackSwitch: allowBackSwitch})
+		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectionCtx, apiKey.GroupID, selectionSessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
 		pendingSession = selection
 		if errors.Is(err, service.ErrAccountWaitQueueFull) {
 			h.handleConcurrencyError(c, err, "account", streamStarted)
@@ -297,8 +300,11 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		account = latest
 		selection.Account = latest
-		if selection.ProfitGateActive() {
-			if err := h.gatewayService.BindAdmittedAccountSession(admissionCtx, apiKey.GroupID, selectionSessionHash, account); err != nil {
+		if !selection.StandInBackSwitched && (selection.ProfitGateActive() || (!selection.Acquired && account.IsAnthropic())) {
+			if selection.ProfitGateActive() {
+				attemptedAccountIDs = append(attemptedAccountIDs, account.ID)
+			}
+			if err := h.gatewayService.BindAdmittedSelection(admissionCtx, selection, selectionSessionHash); err != nil {
 				reqLog.Warn("gateway.cc.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			}
 		}
@@ -353,6 +359,9 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		// 提交 usage 记录。成功路径与"流中断但 Forward 已观测到 usage 的部分结果"
 		// 错误路径共用；failover 错误恒定 result=nil，不会重复计费。
 		submitForwardUsage := func(result *service.ForwardResult) {
+			if account.IsAnthropic() {
+				h.commitForwardSticky(c.Request.Context(), reqLog, selection, selectionSessionHash, fs, attemptedAccountIDs, result, attemptTraceMeta.IsOverflow, err == nil)
+			}
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
 			requestPayloadHash := service.HashUsageRequestPayload(body)
@@ -432,7 +441,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
 				zap.Error(err),
 			)
-			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(c.Request.Context()), apiKey.GroupID, selectionSessionHash, account.ID, err)
+			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(c.Request.Context()), selection.StickyGroupID, selectionSessionHash, account.ID, err)
 			if result != nil {
 				submitForwardUsage(result)
 			}

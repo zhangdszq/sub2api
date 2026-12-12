@@ -201,6 +201,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 	service.SetResolvedTraceSessionID(c, sessionHash)
 
+	var attemptedAccountIDs []int64
+	allowBackSwitch := responsesUserTurn(parsedReq, body)
 	var pendingSession *service.AccountSelectionResult
 	defer func() { pendingSession.FinishSession(false) }()
 	// 3. Account selection + failover loop
@@ -211,7 +213,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 		pendingSession.FinishSession(false)
-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(fs.SelectionContext(requestCtx), apiKey.GroupID, sessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
+		selectionCtx := service.WithStickyRequestContext(fs.SelectionContext(requestCtx), service.StickyRequestContext{AllowStandInBackSwitch: allowBackSwitch})
+		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectionCtx, apiKey.GroupID, sessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
 		pendingSession = selection
 		if errors.Is(err, service.ErrAccountWaitQueueFull) {
 			h.handleConcurrencyError(c, err, "account", streamStarted)
@@ -299,8 +302,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 		account = latest
 		selection.Account = latest
-		if selection.ProfitGateActive() {
-			if err := h.gatewayService.BindAdmittedAccountSession(admissionCtx, apiKey.GroupID, sessionHash, account); err != nil {
+		if !selection.StandInBackSwitched && (selection.ProfitGateActive() || (!selection.Acquired && account.IsAnthropic())) {
+			if selection.ProfitGateActive() {
+				attemptedAccountIDs = append(attemptedAccountIDs, account.ID)
+			}
+			if err := h.gatewayService.BindAdmittedSelection(admissionCtx, selection, sessionHash); err != nil {
 				reqLog.Warn("gateway.responses.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			}
 		}
@@ -338,6 +344,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		// 提交 usage 记录。成功路径与"流中断但 Forward 已观测到 usage 的部分结果"
 		// 错误路径共用；failover 错误恒定 result=nil，不会重复计费。
 		submitForwardUsage := func(result *service.ForwardResult) {
+			if account.IsAnthropic() {
+				h.commitForwardSticky(c.Request.Context(), reqLog, selection, sessionHash, fs, attemptedAccountIDs, result, attemptTraceMeta.IsOverflow, err == nil)
+			}
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
 			requestPayloadHash := service.HashUsageRequestPayload(body)
@@ -420,7 +429,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			)
 			// The response is already committed, so the client retries; send that
 			// retry through scheduling again instead of back to this account.
-			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(requestCtx), apiKey.GroupID, sessionHash, account.ID, err)
+			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(requestCtx), selection.StickyGroupID, sessionHash, account.ID, err)
 			if result != nil {
 				submitForwardUsage(result)
 			}

@@ -61,7 +61,7 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 		} else {
 			s.recordLocalSelection(account.ID)
 		}
-		if !sticky && (admit == nil || selection.Acquired) && sessionHash != "" && s.cache != nil {
+		if !sticky && admit == nil && sessionHash != "" && s.cache != nil {
 			if err := s.bindGatewayStickySessionForAccountDuringSelection(ctx, groupID, sessionHash, selection.Account); err != nil {
 				logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, account.ID, err)
 			}
@@ -74,6 +74,7 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 		stickyID, _ = s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 	}
 	_, stickyRouted := routed[stickyID]
+	forcePlatform, _ := ctx.Value(ctxkey.ForcePlatform).(string)
 	var triedSticky int64
 	trySticky := func() (*legacyAccountChoice, error) {
 		if _, skip := excluded[stickyID]; stickyID <= 0 || skip {
@@ -84,7 +85,7 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 			return nil, nil
 		}
 		if shouldClearStickySession(a, model) {
-			_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
+			_, _ = s.deleteStickyIfBound(ctx, derefGroupID(groupID), sessionHash, stickyID)
 			return nil, nil
 		}
 		if !s.isGatewayAccountProfitEligible(ctx, a) || !s.isAccountInGroup(a, groupID) ||
@@ -95,6 +96,36 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 			isRestricted(a) {
 			return nil, nil
 		}
+		// Non-batch selection keeps its usual traversal. Only a real, eligible
+		// standby turn needs the extra candidate and live headroom lookup.
+		if admit != nil {
+			candidates := func() []*Account {
+				accounts, _, err := s.listSchedulableAccounts(ctx, groupID, platform, !mixed && forcePlatform != "")
+				if err != nil {
+					return nil
+				}
+				var pool []*Account
+				for i := range accounts {
+					acc := &accounts[i]
+					if _, inRoute := routed[acc.ID]; inRoute != stickyRouted {
+						continue
+					}
+					if group != nil && group.RequirePrivacySet && !acc.IsPrivacySet() {
+						continue
+					}
+					pool = append(pool, acc)
+				}
+				return pool
+			}
+			skip := func(id int64) bool { _, excluded := diagnosticExcluded[id]; return excluded }
+			sel, switched, err := s.tryBackSwitchStandInToPrimary(ctx, groupID, sessionHash, model, a, candidates, skip, isRestricted, nil, platform, mixed, schedulingOrderOptions{})
+			if err != nil {
+				return nil, err
+			}
+			if switched {
+				return &legacyAccountChoice{Account: sel.Account, selection: sel}, nil
+			}
+		}
 		triedSticky = a.ID
 		return try(a, true, nil)
 	}
@@ -104,7 +135,6 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 		}
 	}
 
-	forcePlatform, _ := ctx.Value(ctxkey.ForcePlatform).(string)
 	accounts, _, err := s.listSchedulableAccounts(ctx, groupID, platform, !mixed && forcePlatform != "")
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)

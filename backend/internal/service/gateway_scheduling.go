@@ -150,6 +150,10 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		if stickyAccountID == 0 && stickyHit {
 			stickyAccountID = selection.Account.ID
 		}
+		selection.StickyGroupID = groupID
+		if selection.StandInBackSwitched && selection.standInMeta != nil {
+			stickyAccountID = selection.standInMeta.AccountID
+		}
 		selection.StickyBoundAccountID = stickyAccountID
 		selection.StickyHonored = stickyAccountID > 0 && selection.Account.ID == stickyAccountID
 		if !stickyHit {
@@ -170,16 +174,12 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			return
 		}
 		if refreshSticky {
-			ttl, meta := s.resolveStickyRefreshTTL(ctx, groupID, sessionHash, selection.Account)
-			_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), sessionHash, ttl)
-			if meta != nil && meta.AccountID == selection.Account.ID {
-				s.refreshStickySessionMetaTTL(ctx, groupID, sessionHash, ttl)
-			}
-		} else if !stickyHit && !selection.StandInBackSwitched {
+			_ = s.prepareSticky(ctx, groupID, sessionHash, selection.Account, false, true, stickyAccountID)
+		} else if !stickyHit && !selection.StandInBackSwitched && !gatewayProfitControlGateActive(ctx) {
 			// Skip eager overwrite on stand-in back-switch so a retryable Pro failure
 			// never clobbers the Max stand-in binding before upstream succeeds;
 			// BindStickySessionAfterForward commits the Pro swap via CAS post-forward.
-			_ = s.bindGatewayStickySessionDuringSelectionWithOverflow(ctx, groupID, sessionHash, selection.Account, selection.ProCapacityFallback)
+			_ = s.prepareSticky(ctx, groupID, sessionHash, selection.Account, selection.ProCapacityFallback, false, stickyAccountID)
 		}
 	}()
 
@@ -290,7 +290,12 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			}
 			return nil, err
 		}
+		loadAwareBinding = true
 		stickyHit, legacyFallback = choice.sticky, choice.capacityFallback
+		refreshSticky = stickyHit
+		if stickyHit {
+			stickyAccountID = choice.Account.ID
+		}
 		if choice.model != "" {
 			requestedModel = choice.model
 		}
@@ -501,7 +506,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					if stickyAccount, ok := accountByID[stickyAccountID]; ok {
 						// Pro->Max 溢流备池会话：若新用户轮次缓存已冷/低缓存价值且 Pro 池恢复有余量，主动回切 Pro
 						if backSwitched, switched, bsErr := s.tryBackSwitchStandInToPrimary(
-							ctx, groupID, sessionHash, requestedModel, stickyAccount, routingCandidates,
+							ctx, groupID, sessionHash, requestedModel, stickyAccount, func() []*Account { return routingCandidates },
 							isExcluded, isChannelRestricted, markHydratedRestricted, platform, useMixed,
 							schedulingOrderOptions{preferOAuth: preferOAuth, soonestReset: cfg.PreferSoonestReset},
 						); bsErr != nil {
@@ -589,7 +594,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 								stickyCacheMissReason, stickyAccountID, shortSessionHash(sessionHash), currentRPM, baseRPM)
 						}
 					} else {
-						_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
+						_, _ = s.deleteStickyIfBound(ctx, derefGroupID(groupID), sessionHash, stickyAccountID)
 						logger.LegacyPrintf("service.gateway", "[StickyCacheMiss] reason=account_cleared account_id=%d session=%s current_rpm=0 base_rpm=0",
 							stickyAccountID, shortSessionHash(sessionHash))
 					}
@@ -707,13 +712,16 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 						"reason", "should_clear_sticky_session",
 						"session", shortSessionHash(sessionHash),
 					)
-					_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
+					_, _ = s.deleteStickyIfBound(ctx, derefGroupID(groupID), sessionHash, stickyAccountID)
 				} else if account.IsDualPoolEnabled() && account.GetPoolTier() == "MAX" && !account.IsModelDedicatedLane(requestedModel) {
 					// Pro->Max 溢流备池会话：新用户轮次（非 tool_result）且缓存已冷/低缓存价值，
 					// 当 Pro 主池已恢复健康且有负载余量时，主动切回 Pro 释放 Max 槽位。
-					allCandidates := make([]*Account, len(accounts))
-					for i := range accounts {
-						allCandidates[i] = &accounts[i]
+					allCandidates := func() []*Account {
+						pool := make([]*Account, len(accounts))
+						for i := range accounts {
+							pool[i] = &accounts[i]
+						}
+						return pool
 					}
 					if backSwitched, switched, bsErr := s.tryBackSwitchStandInToPrimary(
 						ctx, groupID, sessionHash, requestedModel, account, allCandidates,
@@ -1286,6 +1294,16 @@ func (s *GatewayService) resolveGatewayGroup(ctx context.Context, groupID *int64
 	}
 }
 
+// StickyLookupGroupID resolves the same namespace for ingress and thread lookups as selection.
+func (s *GatewayService) StickyLookupGroupID(ctx context.Context, group *Group, id *int64) *int64 {
+	if group != nil && group.ClaudeCodeOnly && !IsClaudeCodeClient(ctx) {
+		if _, resolved, err := s.checkClaudeCodeRestriction(ctx, id); err == nil {
+			return resolved
+		}
+	}
+	return id
+}
+
 // checkClaudeCodeRestriction 检查分组的 Claude Code 客户端限制
 // 如果分组启用了 claude_code_only 且请求不是来自 Claude Code 客户端：
 //   - 有降级分组：返回降级分组的 ID
@@ -1496,7 +1514,7 @@ func (s *GatewayService) tryBackSwitchStandInToPrimary(
 	sessionHash string,
 	requestedModel string,
 	stickyAccount *Account,
-	candidatePool []*Account,
+	candidatePool func() []*Account,
 	isExcluded func(int64) bool,
 	isChannelRestricted func(*Account) bool,
 	markHydratedRestricted func(int64),
@@ -1522,7 +1540,7 @@ func (s *GatewayService) tryBackSwitchStandInToPrimary(
 
 	stickyPriority := stickyAccount.GetEffectivePriorityForModel(requestedModel)
 	var proCandidates []*Account
-	for _, acc := range candidatePool {
+	for _, acc := range candidatePool() {
 		if acc == nil || acc.ID == stickyAccount.ID || isExcluded(acc.ID) {
 			continue
 		}
@@ -1557,7 +1575,7 @@ func (s *GatewayService) tryBackSwitchStandInToPrimary(
 			MaxConcurrency: acc.loadFactorForModel(requestedModel),
 		})
 	}
-	loadMap, err := s.concurrencyService.GetAccountsLoadBatch(ctx, proLoads)
+	loadMap, err := s.concurrencyService.GetAccountsLoadBatchFresh(ctx, proLoads)
 	if err != nil {
 		return nil, false, nil
 	}
@@ -1565,7 +1583,11 @@ func (s *GatewayService) tryBackSwitchStandInToPrimary(
 	for _, acc := range proCandidates {
 		loadInfo := loadMap[acc.ID]
 		if loadInfo == nil {
-			loadInfo = &AccountLoadInfo{AccountID: acc.ID}
+			continue
+		}
+		limit := acc.GetEffectiveConcurrencyForModel(requestedModel)
+		if limit > 0 && (loadInfo.CurrentConcurrency+loadInfo.WaitingCount)*100 >= limit*StandInBackSwitchMaxLoad {
+			continue
 		}
 		if loadInfo.LoadRate < StandInBackSwitchMaxLoad {
 			healthyPro = append(healthyPro, accountWithLoad{account: acc, loadInfo: loadInfo})
@@ -1600,6 +1622,8 @@ func (s *GatewayService) tryBackSwitchStandInToPrimary(
 		if selErr != nil || selected == nil {
 			continue
 		}
+		selected.standInMeta = meta
+		selected.standInReleaseToken = s.prepareStandInRelease(ctx, stickyAccount, sessionHash)
 		selected.StandInBackSwitched = true
 		slog.Info("sticky.standin_back_switch",
 			"group_id", derefGroupID(groupID),
@@ -2111,12 +2135,38 @@ func (r *sessionReservation) finish(served bool) {
 }
 
 // FinishSession settles this selection once. A partial upstream result with
-// metered usage counts as served. An established session has no reservation.
+// metered usage counts as served. Max tracks established sessions too so a back-switch cannot evict a live owner.
 func (r *AccountSelectionResult) FinishSession(served bool) {
 	if r != nil && r.sessionReservation != nil {
 		r.sessionReservation.finish(served)
 		r.sessionReservation = nil
 	}
+}
+
+type standInSessionCache interface {
+	ReserveStandInSession(context.Context, int64, string, int, time.Duration, string) (bool, bool, error)
+	PrepareStandInRelease(context.Context, int64, string, string, time.Duration) (string, error)
+	ReleaseStandIn(context.Context, int64, string, string) error
+}
+
+func (s *GatewayService) prepareStandInRelease(ctx context.Context, a *Account, key string) string {
+	cache, ok := s.sessionLimitCache.(standInSessionCache)
+	if !ok || !a.IsAnthropicOAuthOrSetupToken() || a.GetMaxSessions() <= 0 {
+		return ""
+	}
+	token, err := cache.PrepareStandInRelease(ctx, a.ID, key, uuid.NewString(), time.Duration(a.GetSessionIdleTimeoutMinutes())*time.Minute)
+	if err != nil {
+		slog.Warn("session_limit.prepare_standin_release_failed", "account_id", a.ID, "error", err)
+		return ""
+	}
+	return token
+}
+
+func (s *GatewayService) releaseStandIn(ctx context.Context, sel *AccountSelectionResult, key string) error {
+	if cache, ok := s.sessionLimitCache.(standInSessionCache); ok {
+		return cache.ReleaseStandIn(ctx, sel.StickyBoundAccountID, key, sel.standInReleaseToken)
+	}
+	return nil
 }
 
 // checkAndRegisterSession 检查并注册会话，用于会话数量限制
@@ -2151,7 +2201,11 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 		return allowed || err != nil
 	}
 	lease := &sessionReservation{cache: s.sessionLimitCache, accountID: account.ID, session: sessionID, owner: uuid.NewString()}
-	allowed, pending, err := s.sessionLimitCache.ReserveSession(ctx, account.ID, sessionID, maxSessions, idleTimeout, lease.owner)
+	reserve := s.sessionLimitCache.ReserveSession
+	if cache, ok := s.sessionLimitCache.(standInSessionCache); ok && account.IsDualPoolEnabled() && account.GetPoolTier() == "MAX" {
+		reserve = cache.ReserveStandInSession
+	}
+	allowed, pending, err := reserve(ctx, account.ID, sessionID, maxSessions, idleTimeout, lease.owner)
 	if err != nil {
 		// An interrupted Redis response may already have acquired the slot.
 		// Release asynchronously so fail-open requests never stall inline during Redis outages.

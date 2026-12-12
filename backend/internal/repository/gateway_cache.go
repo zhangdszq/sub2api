@@ -36,7 +36,18 @@ func buildSessionKey(groupID int64, sessionHash string) string {
 }
 
 func buildSessionMetaKey(groupID int64, sessionHash string) string {
-	return fmt.Sprintf("%s%d:%s", stickySessionMetaPrefix, groupID, sessionHash)
+	// Hash the sidecar into the existing decimal binding's Redis Cluster slot.
+	key := buildSessionKey(groupID, sessionHash)
+	if i := strings.IndexByte(key, '{'); i >= 0 && strings.IndexByte(key[i+1:], '}') > 0 {
+		return stickySessionMetaPrefix + "v2:" + key
+	}
+	if strings.Contains(key, "}") {
+		// Malformed or empty tags hash the whole key. A leading zero byte
+		// leaves Redis CRC16 (initial value zero) unchanged, whereas wrapping
+		// the key in braces would truncate it at the first closing brace.
+		return "\x00" + key
+	}
+	return stickySessionMetaPrefix + "{" + key + "}"
 }
 
 func buildOpenAIResponsesSessionWindowKey(groupID int64, sessionHash string) string {
@@ -76,40 +87,104 @@ func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64
 	if c == nil || c.rdb == nil {
 		return errors.New("gateway cache unavailable")
 	}
-	key := buildSessionKey(groupID, sessionHash)
-	err := c.rdb.Del(ctx, key).Err()
-	// Delete sidecar meta in a separate single-key command to stay Redis Cluster CROSSSLOT-safe.
-	_ = c.rdb.Del(ctx, buildSessionMetaKey(groupID, sessionHash)).Err()
-	return err
+	return c.rdb.Del(ctx, buildSessionKey(groupID, sessionHash), buildSessionMetaKey(groupID, sessionHash)).Err()
+}
+
+var deleteCurrentStickySession = redis.NewScript(`
+if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('DEL',KEYS[1],KEYS[2])
+return 1
+`)
+
+func (c *gatewayCache) DeleteStickySessionIfBound(ctx context.Context, gid int64, key string, account int64) (bool, error) {
+	n, err := deleteCurrentStickySession.Run(ctx, c.rdb, []string{buildSessionKey(gid, key), buildSessionMetaKey(gid, key)}, account).Int()
+	return n == 1, err
 }
 
 func (c *gatewayCache) GetStickySessionMeta(ctx context.Context, groupID int64, sessionHash string) (*service.StickySessionMeta, error) {
 	if c == nil || c.rdb == nil || strings.TrimSpace(sessionHash) == "" {
 		return nil, nil
 	}
-	raw, err := c.rdb.Get(ctx, buildSessionMetaKey(groupID, sessionHash)).Bytes()
+	_, _, meta, err := c.stickySnapshot(ctx, groupID, sessionHash)
+	return meta, err
+}
+
+// Read both values in one command. Only consult a legacy, differently slotted
+// sidecar for a live binding with no v2 record. Old entries expire naturally.
+func (c *gatewayCache) stickySnapshot(ctx context.Context, gid int64, key string) (int64, string, *service.StickySessionMeta, error) {
+	pair, err := c.rdb.MGet(ctx, buildSessionKey(gid, key), buildSessionMetaKey(gid, key)).Result()
 	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil, nil
+		return 0, "", nil, err
+	}
+	raw, _ := pair[1].(string)
+	if pair[0] == nil {
+		return 0, raw, nil, nil
+	}
+	id, err := strconv.ParseInt(pair[0].(string), 10, 64)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	data := raw
+	if pair[1] == nil {
+		data, err = c.rdb.Get(ctx, fmt.Sprintf("%s%d:%s", stickySessionMetaPrefix, gid, key)).Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return 0, "", nil, err
 		}
-		return nil, err
 	}
 	var meta service.StickySessionMeta
-	if err := json.Unmarshal(raw, &meta); err != nil {
-		return nil, nil
+	if json.Unmarshal([]byte(data), &meta) != nil || meta.AccountID != id {
+		return id, raw, nil, nil
 	}
-	return &meta, nil
+	return id, raw, &meta, nil
+}
+
+// Compare the previous metadata too. A concurrent turn on the same account
+// may just have created a long-lived prefix. Do not round int64 IDs in Lua.
+var commitStickySession = redis.NewScript(`
+if (redis.call('GET',KEYS[1]) or '0') ~= ARGV[1] or
+   (redis.call('GET',KEYS[2]) or '') ~= ARGV[2] then return 0 end
+redis.call('SET',KEYS[1],ARGV[3],'PX',ARGV[5])
+redis.call('SET',KEYS[2],ARGV[4],'PX',ARGV[5])
+return 1
+`)
+
+func (c *gatewayCache) UpdateStickySession(ctx context.Context, gid int64, key string, update service.StickySessionUpdate) (bool, error) {
+	keys := []string{buildSessionKey(gid, key), buildSessionMetaKey(gid, key)}
+	for range 3 {
+		current, raw, prev, err := c.stickySnapshot(ctx, gid, key)
+		if err != nil {
+			return false, err
+		}
+		next, ttl := update(current, prev)
+		if next == nil {
+			return false, nil
+		}
+		if next.AccountID <= 0 || ttl.Milliseconds() <= 0 {
+			return false, errors.New("invalid sticky session update")
+		}
+		data, err := json.Marshal(next)
+		if err != nil {
+			return false, err
+		}
+		ok, err := commitStickySession.Run(ctx, c.rdb, keys, current, raw, next.AccountID, data, ttl.Milliseconds()).Int()
+		if err != nil || ok == 1 {
+			return ok == 1, err
+		}
+	}
+	return false, redis.TxFailedErr
 }
 
 func (c *gatewayCache) SetStickySessionMeta(ctx context.Context, groupID int64, sessionHash string, meta *service.StickySessionMeta, ttl time.Duration) error {
 	if c == nil || c.rdb == nil || strings.TrimSpace(sessionHash) == "" || meta == nil || ttl <= 0 {
 		return nil
 	}
-	raw, err := json.Marshal(meta)
-	if err != nil {
-		return err
-	}
-	return c.rdb.Set(ctx, buildSessionMetaKey(groupID, sessionHash), raw, ttl).Err()
+	_, err := c.UpdateStickySession(ctx, groupID, sessionHash, func(id int64, _ *service.StickySessionMeta) (*service.StickySessionMeta, time.Duration) {
+		if id != meta.AccountID {
+			return nil, 0
+		}
+		return meta, ttl
+	})
+	return err
 }
 
 func (c *gatewayCache) RefreshStickySessionMetaTTL(ctx context.Context, groupID int64, sessionHash string, ttl time.Duration) error {
