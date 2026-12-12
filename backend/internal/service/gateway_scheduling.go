@@ -363,9 +363,13 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 	// 获取模型路由配置（anthropic / openai 目标平台；composite 分组按目标平台判断）
 	var routingAccountIDs []int64
+	var strictRoute bool
 	if group != nil && requestedModel != "" &&
 		modelRoutingAppliesToPlatform(platform, group.Platform) {
-		routingAccountIDs = group.GetRoutingAccountIDs(requestedModel)
+		routingAccountIDs, strictRoute = group.schedulingModelRoute(requestedModel)
+		if strictRoute && len(routingAccountIDs) == 0 {
+			return nil, ErrNoAvailableAccounts
+		}
 		selectedRouteIDs = routingAccountIDs
 		if s.debugModelRoutingEnabled() {
 			logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] context group routing: group_id=%d model=%s enabled=%v rules=%d matched_ids=%v session=%s sticky_account=%d",
@@ -694,7 +698,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				// 所有路由账号会话限制都已满，继续到 Layer 2 回退
 			}
 			// 路由列表中的账号都不可用（负载率 >= 100），继续到 Layer 2 回退
-			logger.LegacyPrintf("service.gateway", "[ModelRouting] All routed accounts unavailable for model=%s, falling back to normal selection", requestedModel)
+			if !strictRoute {
+				logger.LegacyPrintf("service.gateway", "[ModelRouting] All routed accounts unavailable for model=%s, falling back to normal selection", requestedModel)
+			}
 		}
 	}
 
@@ -852,8 +858,12 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	}
 
 	// ============ Layer 2: 负载感知选择 ============
-	selectedRouteIDs = nil // All group accounts participate after routed selection falls through.
-	recordThresholdBlockedFallback(nil)
+	// Only preference routes may widen the pool. The same candidates feed
+	// legacy ordering on a load-cache error and the final queue reservation.
+	if !strictRoute {
+		selectedRouteIDs = nil
+		recordThresholdBlockedFallback(nil)
+	}
 	slog.Debug("sticky.layer2_fallback",
 		"session", shortSessionHash(sessionHash),
 		"sticky_account_id", stickyAccountID,
@@ -864,6 +874,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	channelRestrictedCount := 0
 	for i := range accounts {
 		acc := &accounts[i]
+		if _, allowed := routingSet[acc.ID]; strictRoute && !allowed {
+			continue
+		}
 		if isExcluded(acc.ID) || isHydratedRestricted(acc.ID) {
 			continue
 		}
@@ -1238,31 +1251,38 @@ func modelRoutingAppliesToTargetPlatform(targetPlatform string) bool {
 	}
 }
 
-func (s *GatewayService) routingAccountIDsForRequest(ctx context.Context, groupID *int64, requestedModel string, platform string) []int64 {
-	if groupID == nil || requestedModel == "" || !modelRoutingAppliesToTargetPlatform(platform) {
-		return nil
+// AnyToken's syncDepartmentCompositeGroup emits routes only for models
+// permitted by a subset of the department's pools. A matched empty list
+// therefore denies selection. Native Sub2API routes remain preferences.
+func (g *Group) schedulingModelRoute(model string) (ids []int64, strict bool) {
+	if !g.ModelRoutingEnabled || len(g.ModelRouting) == 0 || model == "" {
+		return nil, false
 	}
-	group, err := s.resolveGroupByID(ctx, *groupID)
-	if err != nil || group == nil {
-		if s.debugModelRoutingEnabled() {
-			logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] resolve group failed: group_id=%v model=%s platform=%s err=%v", derefGroupID(groupID), requestedModel, platform, err)
+	if g.Platform != PlatformAnthropic || !strings.HasPrefix(g.Name, "dept-mix-") {
+		return g.GetRoutingAccountIDs(model), false
+	}
+
+	// Match the same spellings accepted at ingress. Prefer exact names over
+	// the generated dated snapshot patterns, even when the list is empty.
+	model = normalizeClaudeCodeLongContextModel(strings.ToLower(strings.TrimSpace(model)))
+	candidates := groupModelAllowlistCandidates(strings.TrimPrefix(model, "models/"))
+	for _, candidate := range candidates {
+		if route, found := g.ModelRouting[candidate]; found {
+			return route, true
 		}
-		return nil
 	}
-	// 路由规则适用于解析到 Anthropic 或 OpenAI 的请求；composite 分组在其模型解析到
-	// 上述平台后同样可以复用这些规则。
-	if !modelRoutingAppliesToPlatform(platform, group.Platform) {
-		if s.debugModelRoutingEnabled() {
-			logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] skip: group platform not eligible: group_id=%d group_platform=%s target_platform=%s model=%s", group.ID, group.Platform, platform, requestedModel)
+	for _, candidate := range candidates {
+		var best string
+		for pattern := range g.ModelRouting {
+			if len(pattern) > len(best) && matchModelPattern(pattern, candidate) {
+				best = pattern
+			}
 		}
-		return nil
+		if best != "" {
+			return g.ModelRouting[best], true
+		}
 	}
-	ids := group.GetRoutingAccountIDs(requestedModel)
-	if s.debugModelRoutingEnabled() {
-		logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routing lookup: group_id=%d model=%s enabled=%v rules=%d matched_ids=%v",
-			group.ID, requestedModel, group.ModelRoutingEnabled, len(group.ModelRouting), ids)
-	}
-	return ids
+	return nil, false
 }
 
 func (s *GatewayService) resolveGatewayGroup(ctx context.Context, groupID *int64) (*Group, *int64, error) {

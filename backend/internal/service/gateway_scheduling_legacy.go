@@ -15,12 +15,29 @@ type legacyAccountAdmission func(context.Context, *Account, string) (*AccountSel
 // selectLegacyFromPool keeps routed and general candidates disjoint. Each candidate
 // is admitted at most once, including a sticky account encountered in either tier.
 func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int64, sessionHash, model string, excluded map[int64]struct{}, platform string, mixed bool, admit legacyAccountAdmission) (*legacyAccountChoice, error) {
-	routeIDs := s.routingAccountIDsForRequest(ctx, groupID, model, platform)
-	routed := accountIDSet(routeIDs)
 	var group *Group
 	if groupID != nil && s.groupRepo != nil {
 		group, _ = s.groupRepo.GetByIDLite(ctx, *groupID)
 	}
+
+	var routeIDs []int64
+	var strictRoute bool
+	if groupID != nil && model != "" && modelRoutingAppliesToTargetPlatform(platform) {
+		routeGroup := s.groupFromContext(ctx, *groupID)
+		if routeGroup == nil {
+			routeGroup = group
+		}
+		if routeGroup == nil {
+			return nil, ErrGroupNotFound
+		}
+		if modelRoutingAppliesToPlatform(platform, routeGroup.Platform) {
+			routeIDs, strictRoute = routeGroup.schedulingModelRoute(model)
+			if strictRoute && len(routeIDs) == 0 {
+				return nil, ErrNoAvailableAccounts
+			}
+		}
+	}
+	routed := accountIDSet(routeIDs)
 
 	restrictUpstream := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
 	isRestricted := func(a *Account) bool {
@@ -185,6 +202,10 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 	if len(routeIDs) > 0 {
 		if choice, err := tryTier(routeIDs); choice != nil || err != nil {
 			return choice, err
+		}
+		// Never retry a sticky account or admit a queue outside a department route.
+		if strictRoute {
+			return nil, ErrNoAvailableAccounts
 		}
 	}
 	if len(routeIDs) > 0 && !stickyRouted {
