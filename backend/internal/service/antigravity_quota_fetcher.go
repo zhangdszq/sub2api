@@ -97,6 +97,9 @@ func (f *AntigravityQuotaFetcher) FetchQuota(ctx context.Context, account *Accou
 	// per-model figures above are shown as before.
 	if summary, err := client.RetrieveUserQuotaSummaryFromURL(ctx, baseURL, accessToken, projectID); err != nil {
 		slog.Warn("failed to fetch antigravity quota summary", "account_id", account.ID, "error", err)
+		// 显式标记部分成功：否则调用方只看到 updated_at 而缺少分组，会把周用量误读为 0%。
+		usageInfo.AntigravityQuotaPartial = true
+		usageInfo.ErrorCode = errorCodeQuotaSummaryFailed
 	} else {
 		usageInfo.AntigravityQuotaGroups = buildAntigravityQuotaGroups(summary)
 	}

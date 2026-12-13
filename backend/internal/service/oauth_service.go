@@ -151,13 +151,10 @@ func (s *OAuthService) ExchangeCode(ctx context.Context, input *ExchangeCodeInpu
 		return nil, fmt.Errorf("session not found or expired")
 	}
 
-	// Get proxy URL
-	proxyURL := session.ProxyURL
-	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	// Get proxy URL: an unknown proxy_id fails the exchange instead of silently going direct.
+	proxyURL, err := resolveOAuthExchangeProxyURL(ctx, s.proxyRepo, input.ProxyID, session.ProxyURL)
+	if err != nil {
+		return nil, err
 	}
 
 	// Determine if this is a setup token (scope is inference only)

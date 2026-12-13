@@ -12,6 +12,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/google/wire"
 	"github.com/redis/go-redis/v9"
@@ -111,14 +112,29 @@ func ProvideBatchImageCleanupService(repo BatchImageRepository, accountRepo Acco
 	return svc
 }
 
-// ProvideOpenAIOAuthService creates OpenAIOAuthService with privacy/account enrichment support.
+// ProvideOpenAIOAuthService creates OpenAIOAuthService with privacy/account enrichment support
+// and Redis-backed OAuth sessions (process-local fallback when Redis is unavailable).
 func ProvideOpenAIOAuthService(
 	proxyRepo ProxyRepository,
 	oauthClient OpenAIOAuthClient,
 	privacyClientFactory PrivacyClientFactory,
+	redisClient *redis.Client,
 ) *OpenAIOAuthService {
 	svc := NewOpenAIOAuthService(proxyRepo, oauthClient)
 	svc.SetPrivacyClientFactory(privacyClientFactory)
+	if redisClient != nil {
+		svc.WithSessionStore(openai.NewRedisSessionStore(redisClient))
+	}
+	return svc
+}
+
+// ProvideAntigravityOAuthService creates AntigravityOAuthService with Redis-backed OAuth sessions
+// (process-local fallback when Redis is unavailable).
+func ProvideAntigravityOAuthService(proxyRepo ProxyRepository, redisClient *redis.Client) *AntigravityOAuthService {
+	svc := NewAntigravityOAuthService(proxyRepo)
+	if redisClient != nil {
+		svc.WithSessionStore(antigravity.NewRedisSessionStore(redisClient))
+	}
 	return svc
 }
 
@@ -909,7 +925,7 @@ var ProviderSet = wire.NewSet(
 	NewGeminiQuotaService,
 	NewCompositeTokenCacheInvalidator,
 	wire.Bind(new(TokenCacheInvalidator), new(*CompositeTokenCacheInvalidator)),
-	NewAntigravityOAuthService,
+	ProvideAntigravityOAuthService,
 	ProvideOAuthRefreshAPI,
 	ProvideGeminiTokenProvider,
 	NewGeminiMessagesCompatService,

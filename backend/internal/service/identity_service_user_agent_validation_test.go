@@ -92,7 +92,7 @@ func TestGetOrCreateFingerprintRejectsMalformedUserAgentOnCreate(t *testing.T) {
 	svc := NewIdentityService(cache)
 
 	fp, err := svc.GetOrCreateFingerprint(
-		context.Background(), 1,
+		context.Background(), &Account{ID: 1},
 		headersWithUA("claude-cli/999.0.0-local (undefined, cli)"),
 	)
 
@@ -115,7 +115,7 @@ func TestGetOrCreateFingerprintRejectsSentinelVersionOnUpgrade(t *testing.T) {
 	svc := NewIdentityService(cache)
 
 	fp, err := svc.GetOrCreateFingerprint(
-		context.Background(), 1,
+		context.Background(), &Account{ID: 1},
 		headersWithUA("claude-cli/999.0.0-local (undefined, cli)"),
 	)
 
@@ -137,7 +137,7 @@ func TestGetOrCreateFingerprintStillUpgradesOnValidNewerVersion(t *testing.T) {
 	// 客户端版本取高于 CLICurrentVersion 的合法值，使本用例只验证常规升级，
 	// 不与版本下限抬升耦合（低于下限的客户端升级由 version_floor 测试覆盖）。
 	newUA := "claude-cli/2.9.0 (external, cli)"
-	fp, err := svc.GetOrCreateFingerprint(context.Background(), 1, headersWithUA(newUA))
+	fp, err := svc.GetOrCreateFingerprint(context.Background(), &Account{ID: 1}, headersWithUA(newUA))
 
 	require.NoError(t, err)
 	require.Equal(t, newUA, fp.UserAgent)
@@ -150,7 +150,7 @@ func TestGetOrCreateFingerprintAcceptsValidUserAgentOnCreate(t *testing.T) {
 	svc := NewIdentityService(cache)
 
 	ua := "claude-cli/" + claude.CLICurrentVersion + " (external, cli)"
-	fp, err := svc.GetOrCreateFingerprint(context.Background(), 1, headersWithUA(ua))
+	fp, err := svc.GetOrCreateFingerprint(context.Background(), &Account{ID: 1}, headersWithUA(ua))
 
 	require.NoError(t, err)
 	require.Equal(t, ua, fp.UserAgent)
@@ -176,7 +176,7 @@ func TestGetOrCreateFingerprintHealsPoisonedCacheUsingValidClientUA(t *testing.T
 	svc := NewIdentityService(cache)
 
 	realUA := "claude-cli/2.1.22 (external, cli)"
-	fp, err := svc.GetOrCreateFingerprint(context.Background(), 1, headersWithUA(realUA))
+	fp, err := svc.GetOrCreateFingerprint(context.Background(), &Account{ID: 1}, headersWithUA(realUA))
 
 	require.NoError(t, err)
 	// 真实客户端从被毒化的指纹手中夺回账号身份，但版本下限在自愈的同一读取内生效：
@@ -198,7 +198,7 @@ func TestGetOrCreateFingerprintHealsPoisonedCacheWithoutValidClientUA(t *testing
 	svc := NewIdentityService(cache)
 
 	fp, err := svc.GetOrCreateFingerprint(
-		context.Background(), 1,
+		context.Background(), &Account{ID: 1},
 		headersWithUA("claude-cli/999.0.0-local (undefined, cli)"),
 	)
 
@@ -218,7 +218,7 @@ func TestGetOrCreateFingerprintDoesNotRewriteHealthyCache(t *testing.T) {
 	svc := NewIdentityService(cache)
 
 	fp, err := svc.GetOrCreateFingerprint(
-		context.Background(), 1,
+		context.Background(), &Account{ID: 1},
 		headersWithUA("claude-cli/2.1.22 (external, cli)"),
 	)
 
@@ -232,7 +232,7 @@ func TestGetOrCreateFingerprintMissingUserAgentKeepsDefault(t *testing.T) {
 	cache := &stubIdentityCache{}
 	svc := NewIdentityService(cache)
 
-	fp, err := svc.GetOrCreateFingerprint(context.Background(), 1, http.Header{})
+	fp, err := svc.GetOrCreateFingerprint(context.Background(), &Account{ID: 1}, http.Header{})
 
 	require.NoError(t, err)
 	require.Equal(t, defaultFingerprint().UserAgent, fp.UserAgent)

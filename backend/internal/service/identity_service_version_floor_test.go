@@ -61,7 +61,7 @@ func TestGetOrCreateFingerprintFloorsStaleCachedUserAgent(t *testing.T) {
 	svc := NewIdentityService(cache)
 
 	fp, err := svc.GetOrCreateFingerprint(
-		context.Background(), 147,
+		context.Background(), &Account{ID: 147},
 		headersWithUA("claude-cli/2.1.75 (external, cli)"),
 	)
 
@@ -87,7 +87,7 @@ func TestGetOrCreateFingerprintDoesNotTouchCacheAboveFloor(t *testing.T) {
 	svc := NewIdentityService(cache)
 
 	fp, err := svc.GetOrCreateFingerprint(
-		context.Background(), 1,
+		context.Background(), &Account{ID: 1},
 		headersWithUA("claude-cli/2.1.75 (external, cli)"),
 	)
 
@@ -108,7 +108,7 @@ func TestGetOrCreateFingerprintClientNewerThanFloorStillWins(t *testing.T) {
 	}}
 	svc := NewIdentityService(cache)
 
-	fp, err := svc.GetOrCreateFingerprint(context.Background(), 1, headersWithUA(newUA))
+	fp, err := svc.GetOrCreateFingerprint(context.Background(), &Account{ID: 1}, headersWithUA(newUA))
 
 	require.NoError(t, err)
 	require.Equal(t, newUA, fp.UserAgent, "客户端更新版本优先于下限，不得被压回")
@@ -125,7 +125,7 @@ func TestGetOrCreateFingerprintFloorWinsOverStaleClientUpgrade(t *testing.T) {
 	svc := NewIdentityService(cache)
 
 	fp, err := svc.GetOrCreateFingerprint(
-		context.Background(), 1,
+		context.Background(), &Account{ID: 1},
 		headersWithUA("claude-cli/2.1.223 (external, cli)"),
 	)
 
@@ -140,7 +140,7 @@ func TestCreateFingerprintFromHeadersFloorsOldClientUserAgent(t *testing.T) {
 	svc := NewIdentityService(cache)
 
 	fp, err := svc.GetOrCreateFingerprint(
-		context.Background(), 1,
+		context.Background(), &Account{ID: 1},
 		headersWithUA("claude-cli/2.1.75 (external, claude-desktop-3p)"),
 	)
 

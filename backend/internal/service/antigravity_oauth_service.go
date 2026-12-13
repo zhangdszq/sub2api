@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,18 @@ func NewAntigravityOAuthService(proxyRepo ProxyRepository) *AntigravityOAuthServ
 		sessionStore: antigravity.NewSessionStore(),
 		proxyRepo:    proxyRepo,
 	}
+}
+
+// WithSessionStore 替换授权会话存储（如 Redis 共享存储，使生成链接与换码可落在不同实例、
+// 重启后仍可换码）。Redis 装配留在 Wire provider 中，本包不直接依赖 go-redis（depguard）。
+func (s *AntigravityOAuthService) WithSessionStore(store *antigravity.SessionStore) *AntigravityOAuthService {
+	if s != nil && store != nil {
+		if s.sessionStore != nil {
+			s.sessionStore.Stop()
+		}
+		s.sessionStore = store
+	}
+	return s
 }
 
 // AntigravityAuthURLResult is the result of generating an authorization URL
@@ -82,17 +95,25 @@ type AntigravityExchangeCodeInput struct {
 
 // AntigravityTokenInfo token 信息
 type AntigravityTokenInfo struct {
-	AccessToken      string `json:"access_token"`
-	RefreshToken     string `json:"refresh_token"`
-	ExpiresIn        int64  `json:"expires_in"`
-	ExpiresAt        int64  `json:"expires_at"`
-	TokenType        string `json:"token_type"`
-	Email            string `json:"email,omitempty"`
-	ProjectID        string `json:"project_id,omitempty"`
-	ProjectIDMissing bool   `json:"-"`
-	PlanType         string `json:"plan_type,omitempty"`
-	PrivacyMode      string `json:"-"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int64  `json:"expires_in"`
+	ExpiresAt    int64  `json:"expires_at"`
+	TokenType    string `json:"token_type"`
+	Email        string `json:"email,omitempty"`
+	ProjectID    string `json:"project_id,omitempty"`
+	PlanType     string `json:"plan_type,omitempty"`
+	PrivacyMode  string `json:"-"`
+
+	// 换码后补全身份信息的结果（跨系统契约字段）。补全失败不阻塞令牌返回，
+	// 但失败原因要带回调用方，让它区分"代理抖动"与"该号确实没有 project"。
+	ProjectIDMissing bool   `json:"project_id_missing"`
+	UserInfoError    string `json:"userinfo_error"`
+	ProjectError     string `json:"project_error"`
 }
+
+// antigravityIdentityErrorMaxLen 限制回传的子调用错误长度（上游错误体可能很长）。
+const antigravityIdentityErrorMaxLen = 1024
 
 // ExchangeCode 用 authorization code 交换 token
 func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *AntigravityExchangeCodeInput) (*AntigravityTokenInfo, error) {
@@ -105,13 +126,10 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 		return nil, fmt.Errorf("state 无效")
 	}
 
-	// 确定代理 URL
-	proxyURL := session.ProxyURL
-	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	// 确定代理 URL：指定的 proxy_id 查不到时直接失败，不静默直连。
+	proxyURL, err := resolveOAuthExchangeProxyURL(ctx, s.proxyRepo, input.ProxyID, session.ProxyURL)
+	if err != nil {
+		return nil, err
 	}
 
 	client, err := antigravity.NewClient(proxyURL)
@@ -138,32 +156,40 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 		ExpiresAt:    expiresAt,
 		TokenType:    tokenResp.TokenType,
 	}
+	s.fillAccountIdentity(ctx, client, result, proxyURL)
+	return result, nil
+}
 
-	// 获取用户信息
-	userInfo, err := client.GetUserInfo(ctx, tokenResp.AccessToken)
-	if err != nil {
-		fmt.Printf("[AntigravityOAuth] 警告: 获取用户信息失败: %v\n", err)
+// fillAccountIdentity 为刚拿到的令牌补全 email、project_id、plan_type，并立即设置隐私
+// （不依赖后续账号创建流程）。userinfo 或 project 获取失败都不阻塞返回，
+// 失败原因写入 UserInfoError / ProjectError / ProjectIDMissing 回传给调用方。
+func (s *AntigravityOAuthService) fillAccountIdentity(ctx context.Context, client *antigravity.Client, info *AntigravityTokenInfo, proxyURL string) {
+	if userInfo, err := client.GetUserInfo(ctx, info.AccessToken); err != nil {
+		slog.Warn("antigravity_oauth_userinfo_failed", "error", err)
+		info.UserInfoError = antigravityIdentityErrorText(err)
 	} else {
-		result.Email = userInfo.Email
+		info.Email = userInfo.Email
 	}
 
-	// 获取 project_id + plan_type（部分账户类型可能没有），失败时重试
-	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, tokenResp.AccessToken, proxyURL, 3)
+	// project_id + plan_type（部分账户类型可能没有），失败时重试
+	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, info.AccessToken, proxyURL, 3)
 	if loadErr != nil {
-		fmt.Printf("[AntigravityOAuth] 警告: 获取 project_id 失败（重试后）: %v\n", loadErr)
-		result.ProjectIDMissing = true
+		slog.Warn("antigravity_oauth_project_id_failed", "error", loadErr)
+		info.ProjectIDMissing = true
+		info.ProjectError = antigravityIdentityErrorText(loadErr)
 	}
 	if loadResult != nil {
-		result.ProjectID = loadResult.ProjectID
+		info.ProjectID = loadResult.ProjectID
 		if loadResult.Subscription != nil {
-			result.PlanType = loadResult.Subscription.PlanType
+			info.PlanType = loadResult.Subscription.PlanType
 		}
 	}
 
-	// 令牌刚获取，立即设置隐私（不依赖后续账号创建流程）
-	result.PrivacyMode = setAntigravityPrivacy(ctx, result.AccessToken, result.ProjectID, proxyURL)
+	info.PrivacyMode = setAntigravityPrivacy(ctx, info.AccessToken, info.ProjectID, proxyURL)
+}
 
-	return result, nil
+func antigravityIdentityErrorText(err error) string {
+	return truncateString(sanitizeUpstreamErrorMessage(err.Error()), antigravityIdentityErrorMaxLen)
 }
 
 // RefreshToken 刷新 token
@@ -227,34 +253,12 @@ func (s *AntigravityOAuthService) ValidateRefreshToken(ctx context.Context, refr
 		return nil, err
 	}
 
-	// 获取用户信息（email）
+	// 补全 email / project_id / plan_type（容错，失败不阻塞）并立即设置隐私
 	client, err := antigravity.NewClient(proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("create antigravity client failed: %w", err)
 	}
-	userInfo, err := client.GetUserInfo(ctx, tokenInfo.AccessToken)
-	if err != nil {
-		fmt.Printf("[AntigravityOAuth] 警告: 获取用户信息失败: %v\n", err)
-	} else {
-		tokenInfo.Email = userInfo.Email
-	}
-
-	// 获取 project_id + plan_type（容错，失败不阻塞）
-	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, tokenInfo.AccessToken, proxyURL, 3)
-	if loadErr != nil {
-		fmt.Printf("[AntigravityOAuth] 警告: 获取 project_id 失败（重试后）: %v\n", loadErr)
-		tokenInfo.ProjectIDMissing = true
-	}
-	if loadResult != nil {
-		tokenInfo.ProjectID = loadResult.ProjectID
-		if loadResult.Subscription != nil {
-			tokenInfo.PlanType = loadResult.Subscription.PlanType
-		}
-	}
-
-	// 令牌刚获取，立即设置隐私
-	tokenInfo.PrivacyMode = setAntigravityPrivacy(ctx, tokenInfo.AccessToken, tokenInfo.ProjectID, proxyURL)
-
+	s.fillAccountIdentity(ctx, client, tokenInfo, proxyURL)
 	return tokenInfo, nil
 }
 

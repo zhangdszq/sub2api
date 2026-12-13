@@ -16,6 +16,8 @@ import (
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/redissession"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -281,11 +283,12 @@ type OAuthSession struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-// SessionStore OAuth session 存储
+// SessionStore OAuth session 存储：进程内存 + 可选的 Redis 共享副本（见 NewRedisSessionStore）。
 type SessionStore struct {
 	mu       sync.RWMutex
 	sessions map[string]*OAuthSession
 	stopCh   chan struct{}
+	remote   *redissession.Mirror[OAuthSession]
 }
 
 func NewSessionStore() *SessionStore {
@@ -297,13 +300,28 @@ func NewSessionStore() *SessionStore {
 	return store
 }
 
+// NewRedisSessionStore 创建以 Redis 为准的会话存储（key 前缀 oauth:session:antigravity:，TTL 30 分钟），
+// 多实例与重启后都能换码；Redis 不可用时退回进程内存并打 warn。rdb 为 nil 时等同 NewSessionStore。
+func NewRedisSessionStore(rdb *redis.Client) *SessionStore {
+	store := NewSessionStore()
+	store.remote = redissession.NewMirror[OAuthSession](rdb, "oauth:session:antigravity", SessionTTL, "antigravity")
+	return store
+}
+
 func (s *SessionStore) Set(sessionID string, session *OAuthSession) {
+	s.remote.Save(sessionID, session)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessions[sessionID] = session
 }
 
 func (s *SessionStore) Get(sessionID string) (*OAuthSession, bool) {
+	if session, found, useLocal := s.remote.Load(sessionID); !useLocal {
+		if !found || time.Since(session.CreatedAt) > SessionTTL {
+			return nil, false
+		}
+		return session, true
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	session, ok := s.sessions[sessionID]
@@ -317,6 +335,7 @@ func (s *SessionStore) Get(sessionID string) (*OAuthSession, bool) {
 }
 
 func (s *SessionStore) Delete(sessionID string) {
+	s.remote.Delete(sessionID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sessions, sessionID)

@@ -239,6 +239,10 @@ type UsageInfo struct {
 	// Antigravity per-group 5-hour and weekly windows (retrieveUserQuotaSummary). Within a group
 	// every model shares both windows; fetchAvailableModels cannot tell the two apart.
 	AntigravityQuotaGroups []*AntigravityQuotaGroup `json:"antigravity_quota_groups,omitempty"`
+	// AntigravityQuotaPartial 表示配额汇总子调用（retrieveUserQuotaSummary）失败：逐模型额度仍有效，
+	// 但 antigravity_quota_groups（含周窗口）缺失，调用方不能把"缺分组"读成"周用量 0%"。
+	// 此时 error_code=quota_summary_failed，且不设置 error。
+	AntigravityQuotaPartial bool `json:"antigravity_quota_partial,omitempty"`
 
 	// Grok / xAI 被动额度快照
 	GrokRequestQuota       *xai.QuotaWindow `json:"grok_request_quota,omitempty"`
@@ -397,6 +401,10 @@ func supportsAnthropicPassiveUsage(account *Account) bool {
 func batchUsageErrorMessage(err error) string {
 	if err == nil {
 		return ""
+	}
+	// 传输层失败与单账号接口使用同一文案（固定前缀 + 原始错误），便于控制面统一识别代理故障。
+	if msg, ok := usageTransportErrorMessage(err); ok {
+		return msg
 	}
 	return err.Error()
 }
@@ -730,6 +738,10 @@ func applySyntheticWindowStats(info *UsageInfo, extra map[string]any) {
 
 // buildPassiveUsageWindow 从 Extra 中的被动采样数据（utilization 为 0-1 小数、reset 为 Unix 秒）
 // 构建用量窗口，无数据时返回 nil。
+//
+// 窗口已过重置时间时额度已经重置：utilization 归零、resets_at 置空、remaining_seconds 为 0，
+// 与 5h 窗口（estimateSetupTokenUsage）一致。被动采样只在有新流量时刷新，闲置账号的旧读数
+// 不能在重置后继续当作当前用量返回。
 func buildPassiveUsageWindow(extra map[string]any, utilKey, resetKey string) *UsageProgress {
 	util := parseExtraFloat64(extra[utilKey])
 	resetRaw := parseExtraFloat64(extra[resetKey])
@@ -740,6 +752,9 @@ func buildPassiveUsageWindow(extra map[string]any, utilKey, resetKey string) *Us
 	var remaining int
 	if resetRaw > 0 {
 		t := time.Unix(int64(resetRaw), 0)
+		if !time.Now().Before(t) {
+			return &UsageProgress{Utilization: 0, ResetsAt: nil, RemainingSeconds: 0}
+		}
 		resetAt = &t
 		remaining = int(time.Until(t).Seconds())
 		if remaining < 0 {
@@ -848,10 +863,14 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 				}
 			}
 		} else {
-			if updates, err := s.probeOpenAICodexSnapshot(ctx, account); err == nil && hasOpenAIQuotaObservation(updates) {
+			updates, err := s.probeOpenAICodexSnapshot(ctx, account)
+			if err == nil && hasOpenAIQuotaObservation(updates) {
 				mergeAccountExtra(account, updates)
 				applyExtraToUsage(usage, account.Extra, now)
 				usage.Source = "active"
+			} else if _, isTransport := usageTransportErrorMessage(err); isTransport {
+				// 代理/网络失败不能伪装成"额度刷新失败"的软错误：按用量接口契约返回 502。
+				return nil, err
 			}
 		}
 		if usage.Source != "active" {
@@ -1010,6 +1029,9 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if IsUpstreamTransportFailure(err) {
+			return nil, NewUsageTransportError(err)
+		}
 		return nil, fmt.Errorf("openai codex probe request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -1100,6 +1122,10 @@ func applyExtraToUsage(usage *UsageInfo, extra map[string]any, now time.Time) {
 // errorCodeQuotaRefreshFailed 标记 OpenAI OAuth 额度主动刷新失败：返回值仍是上次
 // 观测（或未知），只说明额度数据可能陈旧，不代表账号不可用。
 const errorCodeQuotaRefreshFailed = "quota_refresh_failed"
+
+// errorCodeQuotaSummaryFailed 标记 Antigravity 配额汇总子调用失败（部分成功）：
+// 逐模型额度与模型目录有效，只是分组 5h/周窗口缺失，同样不代表账号不可用。
+const errorCodeQuotaSummaryFailed = "quota_summary_failed"
 
 func hasOpenAIQuotaObservation(updates map[string]any) bool {
 	_, has5h := updates["codex_5h_used_percent"]

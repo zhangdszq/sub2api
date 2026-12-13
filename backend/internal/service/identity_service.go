@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+	"golang.org/x/net/http/httpguts"
 )
 
 // 预编译正则表达式（避免每次调用重新编译）
@@ -231,9 +232,13 @@ func NewIdentityService(cache IdentityCache) *IdentityService {
 }
 
 // GetOrCreateFingerprint 获取或创建账号的指纹
-// 如果缓存存在，检测user-agent版本，新版本则更新
-// 如果缓存不存在，生成随机ClientID并从请求头创建指纹，然后缓存
-func (s *IdentityService) GetOrCreateFingerprint(ctx context.Context, accountID int64, headers http.Header) (*Fingerprint, error) {
+// 如果缓存存在，检测user-agent版本，新版本则更新（OS/Arch 不随客户端改写）
+// 如果缓存不存在，生成随机ClientID并从请求头创建指纹（OS/Arch 优先取控制面下发的来源系统），然后缓存
+func (s *IdentityService) GetOrCreateFingerprint(ctx context.Context, account *Account, headers http.Header) (*Fingerprint, error) {
+	if account == nil {
+		return nil, fmt.Errorf("account is required for fingerprint")
+	}
+	accountID := account.ID
 	// 入口统一校验：创建与升级两条路径共用，任一路径漏掉都会让畸形 UA 被持久化。
 	clientUA := strings.TrimSpace(headers.Get("User-Agent"))
 	uaAcceptable := isAcceptableFingerprintUserAgent(clientUA)
@@ -318,6 +323,7 @@ func (s *IdentityService) GetOrCreateFingerprint(ctx context.Context, accountID 
 			accountID, clientUA)
 	}
 	fp := s.createFingerprintFromHeaders(headers)
+	applySourceOSToNewFingerprint(fp, account)
 
 	// 生成随机ClientID
 	fp.ClientID = generateClientID()
@@ -359,20 +365,61 @@ func (s *IdentityService) createFingerprintFromHeaders(headers http.Header) *Fin
 	return fp
 }
 
+// applySourceOSToNewFingerprint 在新建指纹时，用控制面按账号来源系统写入的
+// extra.header_overrides（x-stainless-os / x-stainless-arch）覆盖从客户端请求头取到的 OS/Arch。
+// 仅对 Anthropic OAuth / setup-token 账号生效；已有缓存指纹的账号不走这里（存量不迁移）。
+func applySourceOSToNewFingerprint(fp *Fingerprint, account *Account) {
+	if fp == nil {
+		return
+	}
+	osName, arch := fingerprintSourceOSArch(account)
+	if osName != "" {
+		fp.StainlessOS = osName
+	}
+	if arch != "" {
+		fp.StainlessArch = arch
+	}
+}
+
+// maxSourceOSHeaderValueLength 限制控制面下发的 OS/Arch 取值长度（真实值形如 MacOS / arm64）。
+const maxSourceOSHeaderValueLength = 64
+
+// fingerprintSourceOSArch 读取账号 extra.header_overrides 中的 x-stainless-os / x-stainless-arch
+// （键名不区分大小写）。非 Anthropic OAuth / setup-token 账号、缺失或取值非法时返回空串。
+func fingerprintSourceOSArch(account *Account) (osName, arch string) {
+	if account == nil || !account.IsAnthropicOAuthOrSetupToken() || account.Extra == nil {
+		return "", ""
+	}
+	for key, value := range stringMappingFromRaw(account.Extra[credKeyHeaderOverrides]) {
+		value = strings.TrimSpace(value)
+		if value == "" || len(value) > maxSourceOSHeaderValueLength || !httpguts.ValidHeaderFieldValue(value) {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "x-stainless-os":
+			osName = value
+		case "x-stainless-arch":
+			arch = value
+		}
+	}
+	return osName, arch
+}
+
 // mergeHeadersIntoFingerprint 将请求头中实际存在的字段合并到现有指纹中（用于版本升级场景）
 // 关键语义：请求中有的字段 → 用新值覆盖；缺失的头 → 保留缓存中的已有值
 // 与 createFingerprintFromHeaders 的区别：后者用于首次创建，缺失头回退到 defaultFingerprint；
 // 本函数用于升级更新，缺失头保留缓存值，避免将已知的真实值退化为硬编码默认值
+//
+// X-Stainless-OS / X-Stainless-Arch 不参与合并：来源系统是账号的持久身份，写入缓存后不能被
+// 某个客户端的请求头改写（不同员工的 Windows / macOS 客户端会让同一账号在上游看来频繁换机器）。
 func mergeHeadersIntoFingerprint(fp *Fingerprint, headers http.Header) {
 	// User-Agent：版本升级的触发条件，一定存在
 	if ua := headers.Get("User-Agent"); ua != "" {
 		fp.UserAgent = ua
 	}
-	// X-Stainless-* 头：仅在请求中实际携带时才更新，否则保留缓存值
+	// X-Stainless-* 版本类头：仅在请求中实际携带时才更新，否则保留缓存值
 	mergeHeader(headers, "X-Stainless-Lang", &fp.StainlessLang)
 	mergeHeader(headers, "X-Stainless-Package-Version", &fp.StainlessPackageVersion)
-	mergeHeader(headers, "X-Stainless-OS", &fp.StainlessOS)
-	mergeHeader(headers, "X-Stainless-Arch", &fp.StainlessArch)
 	mergeHeader(headers, "X-Stainless-Runtime", &fp.StainlessRuntime)
 	mergeHeader(headers, "X-Stainless-Runtime-Version", &fp.StainlessRuntimeVersion)
 }
