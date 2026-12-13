@@ -740,6 +740,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				normalizedExtra[key] = v
 			}
 		}
+		// Must run before the Antigravity overages handling below, which may
+		// intentionally drop model rate limits from the mirrored value.
+		mirrorGatewayRuntimeExtra(normalizedExtra, account.Extra)
 		if account.Platform == PlatformAnthropic {
 			PreserveAnthropicUsageObservations(normalizedExtra, account.Extra)
 			// Preserve per-account TLS fingerprint opt-in across routine control-plane PUT syncs
@@ -985,8 +988,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	return updated, nil
 }
 
-// PreserveAnthropicUsageObservations keeps the gateway's latest samples, including
-// deletions, when an administrator replaces account settings.
+// PreserveAnthropicUsageObservations keeps the gateway's latest samples and
+// runtime holds (model rate limits), including deletions, when an administrator
+// or the control plane replaces account settings. The repository calls it again
+// under the row lock so a hold written during the update is not lost.
 func PreserveAnthropicUsageObservations(dst, latest map[string]any) {
 	isObservation := func(key string) bool {
 		return key == "session_window_utilization" || strings.HasPrefix(key, "passive_usage_")
@@ -1001,6 +1006,7 @@ func PreserveAnthropicUsageObservations(dst, latest map[string]any) {
 			dst[key] = value
 		}
 	}
+	mirrorGatewayRuntimeExtra(dst, latest)
 }
 
 // UpdateAccountExtra 仅对 Extra JSONB 做 key 级合并，避免覆盖其它运行态键
