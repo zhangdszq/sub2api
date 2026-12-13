@@ -3152,8 +3152,27 @@ func (h *AccountHandler) RelayStatus(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 	limit, err := h.accountTestService.ProbeRelayModels(ctx, account)
+	eligible := account.IsSchedulable()
 	response.Success(c, gin.H{"reachable": err == nil, "relayUserLimit": limit,
-		"ingressLimit": account.Concurrency, "schedulable": account.IsSchedulable()})
+		"ingressLimit": account.Concurrency, "schedulable": eligible,
+		"relayState": relaySchedulingState(account, eligible)})
+}
+
+// Keep the operator switch distinct from the effective scheduling decision.
+func relaySchedulingState(account *service.Account, eligible bool) string {
+	switch {
+	case eligible:
+		return "READY"
+	case !account.IsActive():
+		return "INACTIVE"
+	case !account.Schedulable:
+		return "DISABLED"
+	case account.IsRateLimited() || account.IsOverloaded() ||
+		(account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil)):
+		return "COOLDOWN"
+	default:
+		return "BLOCKED"
+	}
 }
 
 // SyncUpstreamModels handles syncing live supported models from an account's upstream.

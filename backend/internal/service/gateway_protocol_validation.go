@@ -62,6 +62,53 @@ var anthropicMessagesAllowedTopLevelFields = map[string]struct{}{
 	"provider":              {},
 }
 
+// StripEnterpriseMessagesMetadata runs only after enterprise authentication.
+// Use the same field allowlist as validation. Copy retained raw JSON values once,
+// without decoding messages, changing numbers or touching the replay snapshot.
+func StripEnterpriseMessagesMetadata(body []byte) []byte {
+	root := parseRawJSONView(body)
+	if !root.IsObject() || !root.Get("shared_space_id").Exists() || !gjson.ValidBytes(body) {
+		return nil
+	}
+	seen := make(map[string]bool)
+	out := make([]byte, 0, len(body))
+	out = append(out, '{')
+	valid := true
+	root.ForEach(func(k, v gjson.Result) bool {
+		if seen[k.Str] {
+			valid = false
+			return false
+		}
+		seen[k.Str] = true
+		switch k.Str {
+		case "shared_space_id", "version":
+			return true
+		case "uid":
+			valid = v.Type == gjson.String && v.Str == ""
+			return valid
+		case "model":
+			valid = v.Type == gjson.String && v.Str == "claude-opus-5-5"
+		case "max_tokens":
+			valid = v.Type == gjson.Number && v.Num >= 1 && v.Num <= 32000 && math.Trunc(v.Num) == v.Num
+		}
+		if !valid || validateAnthropicMessageFieldName(k.Str) != nil {
+			valid = false
+			return false
+		}
+		if len(out) > 1 {
+			out = append(out, ',')
+		}
+		out = append(out, k.Raw...)
+		out = append(out, ':')
+		out = append(out, v.Raw...)
+		return true
+	})
+	if !valid || !seen["model"] || !seen["max_tokens"] || !seen["shared_space_id"] {
+		return nil
+	}
+	return append(out, '}')
+}
+
 // ValidateAnthropicMessagesTopLevelFields rejects unknown top-level JSON keys
 // on Anthropic /v1/messages (and count_tokens) ingress before touching any
 // upstream account or proxy, returning Anthropic's exact error phrasing.

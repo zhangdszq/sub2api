@@ -2005,9 +2005,10 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
 	setNoRetryHeaderIfApplicable(c, statusCode, streamStarted, failoverErr.Reason == service.AnthropicRetryStoppedReason)
-	// Keep normal account failover, but return the final upstream error without
-	// changing its status or fields for authenticated MICRO native requests.
-	if platform == service.PlatformAnthropic && service.IsAnthropicProtocolPreserved(c.Request.Context()) && len(responseBody) > 0 {
+	// Internal auth failures must be masked before any passthrough rule,
+	// even if the upstream response body was empty.
+	if platform == service.PlatformAnthropic && (statusCode == http.StatusUnauthorized ||
+		(service.IsAnthropicProtocolPreserved(c.Request.Context()) && len(responseBody) > 0)) {
 		service.SetOpsUpstreamError(c, statusCode, service.ExtractUpstreamErrorMessage(responseBody), "")
 		respHeaders := failoverErr.ResponseHeaders
 		if !streamStarted && (statusCode == 529 || statusCode == http.StatusServiceUnavailable || statusCode == http.StatusTooManyRequests || c.Writer.Header().Get("X-Should-Retry") == "false") {

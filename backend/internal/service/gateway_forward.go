@@ -35,9 +35,13 @@ const (
 )
 
 func anthropicRequestsBackoff(account *Account, resp *http.Response) bool {
-	return account.Platform == PlatformAnthropic && resp.StatusCode == http.StatusTooManyRequests &&
-		(strings.TrimSpace(resp.Header.Get("Retry-After")) != "" ||
-			strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-Should-Retry")), "false"))
+	if account.Platform != PlatformAnthropic {
+		return false
+	}
+	noRetry := strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-Should-Retry")), "false")
+	// A regional relay may have already exhausted an upstream credential failure.
+	return (resp.StatusCode == http.StatusBadGateway && noRetry) ||
+		(resp.StatusCode == http.StatusTooManyRequests && (strings.TrimSpace(resp.Header.Get("Retry-After")) != "" || noRetry))
 }
 
 func (s *GatewayService) shouldRetryAnthropicResponse(account *Account, resp *http.Response) bool {

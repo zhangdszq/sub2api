@@ -6,11 +6,11 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
+	"go.uber.org/zap"
 )
 
 // The control plane provisions one restricted identity per enterprise via
@@ -33,21 +33,37 @@ func EnterpriseMessagesCompatibility() gin.HandlerFunc {
 		key, _ := GetAPIKeyFromContext(c)
 		body, ok := c.Request.Body.(*httputil.PrereadBody)
 		if ok && enterpriseMessagesKey(key) {
-			if clean := compatibleMessagesBody(body.Bytes()); clean != nil {
+			raw := body.Bytes()
+			if clean := compatibleMessagesBody(raw); clean != nil {
+				c.Set(originalMessagesBytes, len(raw))
 				requestmodel.ResetRequestBody(c.Request, clean)
+				c.Next()
+				logger.FromContext(c.Request.Context()).Info("gateway.messages_enterprise_metadata_applied",
+					zap.Int64("api_key_id", key.ID), zap.Int("body_bytes", len(raw)), zap.Int("status", c.Writer.Status()))
+				return
 			}
 		}
 		c.Next()
 	}
 }
 
-const enterpriseMessagesMaxBytes = 512 * 1024
+const (
+	enterpriseAliasesMaxBytes  = 512 << 10
+	enterpriseMetadataMaxBytes = 8 << 20
+	originalMessagesBytes      = "enterprise_original_messages_bytes"
+)
+
+// EnterpriseAliasesOversize keeps the original request limit even when stripping
+// a large metadata field made the remaining request small.
+func EnterpriseAliasesOversize(c *gin.Context) bool {
+	return c.GetInt(originalMessagesBytes) > enterpriseAliasesMaxBytes
+}
 
 // RectifyEnterpriseMessagesAliases is called after platform resolution, on a
 // parsed request that already passed RejectConflictingRequestFields. Keep the
 // original enterprise metadata rule independent of the opt-in alias rollout.
 func RectifyEnterpriseMessagesAliases(key *service.APIKey, raw []byte, headers http.Header) ([]byte, []string, error) {
-	if len(raw) > enterpriseMessagesMaxBytes || !enterpriseMessagesKey(key) {
+	if len(raw) > enterpriseAliasesMaxBytes || !enterpriseMessagesKey(key) {
 		return nil, nil, nil
 	}
 	clean, fields, err := apicompat.RectifyAnthropicMessageAliases(raw, service.HasLegacyStructuredOutputBeta(headers))
@@ -66,27 +82,8 @@ func RectifyEnterpriseMessagesAliases(key *service.APIKey, raw []byte, headers h
 }
 
 func compatibleMessagesBody(raw []byte) []byte {
-	if len(raw) > enterpriseMessagesMaxBytes || !gjson.GetBytes(raw, "shared_space_id").Exists() ||
-		gjson.GetBytes(raw, "model").Str != "claude-opus-5-5" || !gjson.ValidBytes(raw) {
+	if len(raw) > enterpriseMetadataMaxBytes {
 		return nil
 	}
-	max := gjson.GetBytes(raw, "max_tokens")
-	if max.Type != gjson.Number || max.Int() < 1 || max.Int() > 32000 || max.Float() != float64(max.Int()) {
-		return nil
-	}
-	uid := gjson.GetBytes(raw, "uid")
-	if uid.Exists() && (uid.Type != gjson.String || uid.Str != "") {
-		return nil
-	}
-	clean, err := sjson.DeleteBytes(raw, "shared_space_id")
-	if err == nil && uid.Exists() {
-		clean, err = sjson.DeleteBytes(clean, "uid")
-	}
-	if err == nil && gjson.GetBytes(clean, "version").Exists() {
-		clean, err = sjson.DeleteBytes(clean, "version")
-	}
-	if err != nil || service.ValidateAnthropicMessagesTopLevelFields(clean) != nil {
-		return nil
-	}
-	return clean
+	return service.StripEnterpriseMessagesMetadata(raw)
 }

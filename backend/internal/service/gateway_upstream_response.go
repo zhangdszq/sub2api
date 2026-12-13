@@ -489,7 +489,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		)
 	}
 
-	if preserveAnthropicClientSemantics(ctx) {
+	if (account.Platform == PlatformAnthropic && resp.StatusCode == http.StatusUnauthorized) || preserveAnthropicClientSemantics(ctx) {
 		s.WritePreservedAnthropicErrorResponse(c, resp, body)
 		return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
 	}
@@ -680,7 +680,7 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 		)
 	}
 
-	if preserveAnthropicClientSemantics(ctx) {
+	if (account.Platform == PlatformAnthropic && resp.StatusCode == http.StatusUnauthorized) || preserveAnthropicClientSemantics(ctx) {
 		s.WritePreservedAnthropicErrorResponse(c, resp, respBody)
 		return nil, fmt.Errorf("upstream error: %d (retries exhausted)", resp.StatusCode)
 	}
@@ -724,6 +724,10 @@ func anthropicStopMessage(account *Account, resp *http.Response, body []byte) st
 		return ""
 	}
 	switch resp.StatusCode {
+	case http.StatusBadGateway:
+		if anthropicRequestsBackoff(account, resp) {
+			return "Upstream request failed"
+		}
 	case http.StatusForbidden:
 		if isAccountSpecificForbiddenBody(body) {
 			return "Upstream access forbidden. Contact your administrator."
@@ -767,13 +771,25 @@ func (s *GatewayService) writeAnthropicRetryAfter(c *gin.Context, headers http.H
 	}
 }
 
-// WritePreservedAnthropicErrorResponse forwards a final upstream error without
-// narrowing its JSON shape or changing its HTTP status. Once SSE has started,
+// WritePreservedAnthropicErrorResponse forwards a final upstream error, except
+// for credential failures on our hop. Once SSE has started,
 // its status is fixed, so deliver the complete error object as an error event.
 // Authentication and other sensitive headers still use the normal response filter.
 func (s *GatewayService) WritePreservedAnthropicErrorResponse(c *gin.Context, resp *http.Response, body []byte) {
 	streamStarted := gatewaySSEStarted(c)
 	MarkResponseCommitted(c)
+	// Our caller already recorded the actual upstream status for operations.
+	// Never forward the challenge, provider details or a client auth failure.
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+		if !c.Writer.Written() {
+			c.Header("Content-Type", "application/json")
+		}
+		resp = &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}}
+		body = []byte(`{"type":"error","error":{"type":"upstream_error","message":"Upstream request failed"}}`)
+	}
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	s.writeAnthropicRetryAfter(c, resp.Header)
 	if streamStarted {

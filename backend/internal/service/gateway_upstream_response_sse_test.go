@@ -36,7 +36,8 @@ func TestGatewayUpstreamErrorAfterKeepalive(t *testing.T) {
 		{"empty bad request", 400, "", false, false, 400, "invalid_request_error", "Upstream rejected the request"},
 		{"HTML bad request", 400, "<html>upstream error</html>", false, false, 400, "invalid_request_error", "Upstream rejected the request"},
 		{"sanitized bad request", 400, `{"error":{"message":"invalid endpoint https://example.test/?key=synthetic&access_token=synthetic"}}`, false, false, 400, "invalid_request_error", "invalid endpoint https://example.test/?key=***&access_token=***"},
-		{"authentication", 401, rejected, false, false, 502, "upstream_error", "Upstream authentication failed, please contact administrator"},
+		{"authentication", 401, rejected, false, false, 502, "upstream_error", "Upstream request failed"},
+		{"authentication after retries", 401, rejected, true, false, 502, "upstream_error", "Upstream request failed"},
 		{"forbidden", 403, rejected, false, false, 502, "upstream_error", "Upstream access forbidden, please contact administrator"},
 		{"rate limit", 429, rejected, false, false, 429, "rate_limit_error", "Upstream rate limit exceeded, please retry later"},
 		{"overloaded", 529, rejected, false, false, 503, "overloaded_error", "Upstream service overloaded, please retry later"},
@@ -100,6 +101,14 @@ func TestGatewayUpstreamErrorAfterKeepalive(t *testing.T) {
 					wantHTTPStatus = http.StatusOK
 				}
 				require.Equal(t, wantHTTPStatus, rec.Code)
+				if tt.status == http.StatusUnauthorized {
+					require.Equal(t, http.StatusUnauthorized, c.GetInt(OpsUpstreamStatusCodeKey))
+					require.NotContains(t, rec.Body.String(), "Invalid schema")
+					if state.prefix == "" {
+						require.Equal(t, "false", rec.Result().Header.Get("X-Should-Retry"))
+						require.Equal(t, "application/json", rec.Result().Header.Get("Content-Type"))
+					}
+				}
 				if tt.rule {
 					require.True(t, c.GetBool(OpsSkipPassthroughKey))
 				}

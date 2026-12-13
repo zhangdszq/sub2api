@@ -122,3 +122,18 @@ func TestAnthropicRetryAfterReachesClient(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeProtocolUpstreamUnauthorized(t *testing.T) {
+	h := &GatewayHandler{gatewayService: &service.GatewayService{}}
+	for _, body := range []string{"", `{"error":{"message":"sensitive"}}`} {
+		c, rec := nativeProtocolHandlerContext(t, true)
+		h.handleFailoverExhausted(c, &service.UpstreamFailoverError{StatusCode: 401, ResponseBody: []byte(body)}, service.PlatformAnthropic, false)
+		require.Equal(t, 502, rec.Code)
+		require.Equal(t, 401, c.GetInt(service.OpsUpstreamStatusCodeKey))
+		require.NotContains(t, rec.Body.String(), "sensitive")
+		require.Contains(t, rec.Body.String(), "upstream_error")
+	}
+	c, rec := nativeProtocolHandlerContext(t, false)
+	h.Messages(c)
+	require.Equal(t, 401, rec.Code)
+}

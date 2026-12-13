@@ -345,7 +345,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			)
 		}
 
-		if preserveProtocol {
+		if resp.StatusCode == http.StatusUnauthorized || preserveProtocol {
 			s.WritePreservedAnthropicErrorResponse(c, resp, respBody)
 			return fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
@@ -477,7 +477,7 @@ func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx contex
 			Detail:             upstreamDetail,
 		})
 
-		if preserveAnthropicClientSemantics(ctx) {
+		if resp.StatusCode == http.StatusUnauthorized || preserveAnthropicClientSemantics(ctx) {
 			s.WritePreservedAnthropicErrorResponse(c, resp, respBody)
 			if upstreamMsg == "" {
 				return fmt.Errorf("upstream error: %d", resp.StatusCode)

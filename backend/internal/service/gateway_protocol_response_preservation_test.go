@@ -57,7 +57,7 @@ func TestProtocolPreservationPassthroughWireBodyAndBeta(t *testing.T) {
 }
 
 func TestProtocolPreservationHTTPErrorRetainsFieldsAndStatus(t *testing.T) {
-	for _, status := range []int{400, 401, 403, 429, 500, 529} {
+	for _, status := range []int{400, 403, 429, 500, 529} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			ctx, c, rec := protocolResponseContext(t)
 			body := `{"type":"error","request_id":"req_original","error":{"type":"custom_upstream_error","message":"precise validation failure","details":{"path":"messages.0.content.1"}},"future_field":[1,2]}`
@@ -207,4 +207,40 @@ func TestProtocolPreservationNativeStreamReadErrorRetainsRecovery(t *testing.T) 
 			}
 		})
 	}
+}
+
+func TestProtocolPreservationUpstreamUnauthorized(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		ctx, c, rec := protocolResponseContext(t)
+		if started {
+			c.Header("Content-Type", "text/event-stream")
+			c.Writer.WriteHeaderNow()
+		}
+		resp := &http.Response{StatusCode: 401, Header: http.Header{"Www-Authenticate": {"Bearer private"}, "Retry-After": {"7"}, "Request-Id": {"private"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"authentication_error","message":"private"}}`))}
+		svc := &GatewayService{cfg: &config.Config{}}
+		_, err := svc.handleErrorResponse(ctx, resp, c, &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth})
+		require.Error(t, err)
+		require.Equal(t, 401, c.GetInt(OpsUpstreamStatusCodeKey))
+		require.Empty(t, rec.Header().Get("WWW-Authenticate"))
+		require.Empty(t, rec.Header().Get("Retry-After"))
+		require.Empty(t, rec.Header().Get("Request-Id"))
+		require.NotContains(t, rec.Body.String(), "private")
+		require.Contains(t, rec.Body.String(), "upstream_error")
+		if started {
+			require.Equal(t, 200, rec.Code)
+			require.Equal(t, 1, strings.Count(rec.Body.String(), "event: error"))
+		} else {
+			require.Equal(t, 502, rec.Code)
+			require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+		}
+	}
+}
+func TestMaskedRelayFailureStopsAtIngress(t *testing.T) {
+	svc := &GatewayService{}
+	acct := &Account{Platform: PlatformAnthropic, Type: AccountTypeAPIKey}
+	resp := &http.Response{StatusCode: 502, Header: http.Header{"X-Should-Retry": {"false"}}}
+	require.False(t, svc.shouldRetryAnthropicResponse(acct, resp))
+	require.Equal(t, NextAccountStop, svc.anthropicForwardError(acct, resp, nil, false).NextAccountAction)
+	resp.Header.Del("X-Should-Retry")
+	require.NotEqual(t, NextAccountStop, svc.anthropicForwardError(acct, resp, nil, false).NextAccountAction)
 }

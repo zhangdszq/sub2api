@@ -30,7 +30,7 @@ func resolveMessagesTargetPlatform(c *gin.Context, key *service.APIKey) string {
 // Only the native Anthropic path preserves client fields and skips budget
 // and signature retries. Keep the account's normal transport unchanged.
 func (h *GatewayHandler) rectifyEnterpriseMessageAliases(c *gin.Context, key *service.APIKey, parsed *service.ParsedRequest) ([]string, error) {
-	if h.cfg == nil || !h.cfg.Gateway.EnterpriseMessagesAliases || h.settingService == nil || !parsed.HasAnthropicMessageAliases() ||
+	if h.cfg == nil || !h.cfg.Gateway.EnterpriseMessagesAliases || h.settingService == nil || !parsed.HasAnthropicMessageAliases() || middleware2.EnterpriseAliasesOversize(c) ||
 		c.Request.Method != http.MethodPost || c.Request.URL.EscapedPath() != "/v1/messages" ||
 		(!claude.IsOpus55(parsed.Model) && !claude.IsSonnet55(parsed.Model)) ||
 		resolveMessagesTargetPlatform(c, key) != service.PlatformAnthropic {

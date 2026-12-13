@@ -75,7 +75,7 @@ func TestEnterpriseCompatibilityNormalScheduling(t *testing.T) {
 func TestEnterpriseCompatibilityPreservesStrictBoundaries(t *testing.T) {
 	replace := func(a, b string) string { return strings.Replace(enterpriseBody, a, b, 1) }
 	require.Equal(t, cleanedEnterpriseBody, string(compatibleMessagesBody([]byte(replace(`"uid":"","version":"1.0",`, "")))))
-	large := replace("test", strings.Repeat("x", 512*1024-len(enterpriseBody)+4))
+	large := replace("test", strings.Repeat("x", enterpriseMetadataMaxBytes-len(enterpriseBody)+4))
 	require.NotNil(t, compatibleMessagesBody([]byte(large)))
 	for _, input := range []string{
 		large + " ", enterpriseBody[:len(enterpriseBody)-1],
@@ -85,5 +85,41 @@ func TestEnterpriseCompatibilityPreservesStrictBoundaries(t *testing.T) {
 		replace(`"version":`, `"unknown":1,"version":`), replace(`"uid":`, `"uid":"","uid":`),
 	} {
 		require.Nil(t, compatibleMessagesBody([]byte(input)))
+	}
+}
+func TestEnterpriseMetadataDoesNotExpandAliasScope(t *testing.T) {
+	key := &service.APIKey{UserID: 4, User: &service.User{ID: 4, Email: "org-c@enterprise.anytoken.internal", RestrictPublicGroups: true}}
+	large := strings.Repeat("x", enterpriseAliasesMaxBytes)
+	mixed := strings.Replace(strings.Replace(enterpriseBody, "max_tokens", "max_completion_tokens", 1), "test", large, 1)
+	require.Nil(t, compatibleMessagesBody([]byte(mixed)))
+	clean, fields, err := RectifyEnterpriseMessagesAliases(key, []byte(mixed), nil)
+	require.NoError(t, err)
+	require.Nil(t, clean)
+	require.Empty(t, fields)
+	r := gin.New()
+	r.Use(func(c *gin.Context) { c.Set(string(ContextKeyAPIKey), key); c.Next() }, RejectConflictingRequestFields(), EnterpriseMessagesCompatibility())
+	r.POST("/v1/messages", func(c *gin.Context) {
+		require.True(t, EnterpriseAliasesOversize(c))
+		got, err := io.ReadAll(c.Request.Body)
+		require.NoError(t, err)
+		require.Equal(t, cleanedEnterpriseBody, string(got))
+	})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(strings.Replace(enterpriseBody, "scope", large, 1))))
+	require.Equal(t, 200, w.Code)
+}
+func TestEnterpriseMetadataPreservesRawValues(t *testing.T) {
+	input := `{ "shared_space_id":null,"max_tokens": 3.2e4, "model":"claude-opus-5-5", "u\u0069d":"", "messages": [ {"content":"\u0041","version":"inner","shared_space_id":123456789012345678901} ] }`
+	require.Equal(t, `{"max_tokens":3.2e4,"model":"claude-opus-5-5","messages":[ {"content":"\u0041","version":"inner","shared_space_id":123456789012345678901} ]}`, string(compatibleMessagesBody([]byte(input))))
+}
+func BenchmarkEnterpriseMetadata8MiB(b *testing.B) {
+	body := []byte(strings.Replace(enterpriseBody, "test", strings.Repeat("A", enterpriseMetadataMaxBytes-len(enterpriseBody)+4), 1))
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if compatibleMessagesBody(body) == nil {
+			b.Fatal("metadata not stripped")
+		}
 	}
 }
