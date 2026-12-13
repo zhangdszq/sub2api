@@ -1,13 +1,10 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -18,9 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 )
 
 const (
@@ -79,6 +74,9 @@ type AnyTokenRelaySourceMeta struct {
 	Sub2ApiAccountID           int64  `json:"sub2api_account_id,omitempty"`
 	StickyBoundSourceAccountID *int64 `json:"sticky_bound_source_account_id,omitempty"`
 	StickyHonored              *bool  `json:"sticky_honored,omitempty"`
+	// IsOverflow reports a regional Pro->Max overflow; FailoverCount the regional account switches.
+	IsOverflow    bool `json:"is_overflow,omitempty"`
+	FailoverCount int  `json:"failover_count,omitempty"`
 }
 
 type anyTokenStickyTraceMeta struct {
@@ -188,26 +186,31 @@ func WriteAnyTokenUpstreamProofHeaders(ctx context.Context, c *gin.Context, acco
 }
 
 // WriteAnyTokenRelaySourceHeaders emits internal source-account attribution headers ONLY
-// on responses to HMAC-verified internal AnyToken relay requests (e.g. SG -> US Worker).
+// on responses to verified internal AnyToken relay requests (e.g. SG -> US Worker): an
+// HMAC-verified relay envelope or a control-plane relay key, for every protocol.
 // For all non-relay requests it strips the header so nothing leaks to external callers.
 func WriteAnyTokenRelaySourceHeaders(ctx context.Context, c *gin.Context, account *Account) {
 	if c == nil || c.Writer == nil {
 		return
 	}
 	StripAnyTokenRelaySourceHeaders(c.Writer.Header())
-	if _, verifiedRelay := TrustedClaudeInjectionModeFromContext(ctx); !verifiedRelay || account == nil {
+	if account == nil || !resolveAnyTokenRelayHop(ctx, anyTokenAPIKeyFromGin(c)) {
 		return
 	}
 	meta := buildAnyTokenRelaySourceMeta(account)
 	if meta == nil {
 		return
 	}
-	if dualMeta, ok := DualPoolTraceMetaFromContext(ctx); ok && dualMeta.StickyHonored != nil {
-		honored := *dualMeta.StickyHonored
-		meta.StickyHonored = &honored
-		if honored && meta.AccountID != nil && *meta.AccountID > 0 {
-			srcBoundID := *meta.AccountID
-			meta.StickyBoundSourceAccountID = &srcBoundID
+	if dualMeta, ok := DualPoolTraceMetaFromContext(ctx); ok {
+		meta.IsOverflow = dualMeta.IsOverflow
+		meta.FailoverCount = dualMeta.FailoverCount
+		if dualMeta.StickyHonored != nil {
+			honored := *dualMeta.StickyHonored
+			meta.StickyHonored = &honored
+			if honored && meta.AccountID != nil && *meta.AccountID > 0 {
+				srcBoundID := *meta.AccountID
+				meta.StickyBoundSourceAccountID = &srcBoundID
+			}
 		}
 	}
 	encodedJSON, err := json.Marshal(meta)
@@ -363,6 +366,12 @@ func applyRelaySourceToTracePayload(payload *AnyTokenTracePayload, src *AnyToken
 	}
 	if src.PoolTier != "" {
 		payload.PoolTier = src.PoolTier
+	}
+	// A regional overflow is an overflow of this request even when the gateway's relay
+	// account itself was a first choice; failovers add up across both hops.
+	payload.IsOverflow = payload.IsOverflow || src.IsOverflow
+	if src.FailoverCount > 0 {
+		payload.FailoverCount += src.FailoverCount
 	}
 	if src.StickyHonored != nil {
 		// Keep a gateway-level sticky miss (false) intact even if the new relay worker
@@ -556,6 +565,22 @@ type AnyTokenTracePayload struct {
 	GatewayValidationRejected bool   `json:"gateway_validation_rejected,omitempty"`
 	RequestKind               string `json:"request_kind,omitempty"`
 
+	// ClientTraceID equals the X-AnyToken-Trace-Id response header returned to the client.
+	ClientTraceID string `json:"client_trace_id,omitempty"`
+	// IsStream is nil only when the stream flag was never resolved (pre-parse rejection).
+	IsStream           *bool `json:"is_stream,omitempty"`
+	StreamInterrupted  bool  `json:"stream_interrupted,omitempty"`
+	ClientDisconnected bool  `json:"client_disconnected,omitempty"`
+	BillingFailed      bool  `json:"billing_failed,omitempty"`
+	// RateMultiplier is the effective per-request rate (peak factor included); usage traces only.
+	RateMultiplier        *float64 `json:"rate_multiplier,omitempty"`
+	CacheCreation5mTokens int      `json:"cache_creation_5m_tokens"`
+	CacheCreation1hTokens int      `json:"cache_creation_1h_tokens"`
+	UpstreamRateLimitTier string   `json:"upstream_rate_limit_tier,omitempty"`
+	// RelayHop marks a trace reported by the regional hop of an AnyToken relay; the control
+	// plane drops it because the primary gateway reports the same request.
+	RelayHop bool `json:"relay_hop,omitempty"`
+
 	// CrossPoolOverflow 表示服务账号来自 Key 的溢出分组（OverflowGroupID），见 applyCrossPoolOverflow。
 	CrossPoolOverflow bool  `json:"cross_pool_overflow"`
 	OverflowGroupID   int64 `json:"overflow_group_id,omitempty"`
@@ -572,6 +597,13 @@ type anyTokenTraceEmitter struct {
 	drainCancel context.CancelFunc
 	stopOnce    sync.Once
 	wg          sync.WaitGroup
+
+	// Background redelivery of transiently failed traces (see anytoken_trace_delivery.go).
+	retryCh       chan *anyTokenTraceRetry
+	retryBackoffs []time.Duration
+	retryMu       sync.Mutex
+	retryTimers   map[*anyTokenTraceRetry]*time.Timer
+	stopping      bool
 }
 
 var (
@@ -671,6 +703,10 @@ func newAnyTokenTraceEmitterWithSink(endpoint, token string, client *http.Client
 		stopCh:      make(chan struct{}),
 		drainCtx:    drainCtx,
 		drainCancel: drainCancel,
+
+		retryCh:       make(chan *anyTokenTraceRetry, anyTokenQueueSize),
+		retryBackoffs: anyTokenTraceRetryBackoffs,
+		retryTimers:   make(map[*anyTokenTraceRetry]*time.Timer),
 	}
 	for range anyTokenWorkerCount {
 		e.wg.Add(1)
@@ -703,224 +739,6 @@ func EmitAnyTokenTraceWithContext(ctx context.Context, log *UsageLog) {
 	}
 }
 
-// gatewayRequestValidationError identifies a request rejected before contacting an upstream.
-type gatewayRequestValidationError struct{ error }
-
-func (e *gatewayRequestValidationError) Unwrap() error { return e.error }
-
-func IsGatewayRequestValidationError(err error) bool {
-	var local *gatewayRequestValidationError
-	return errors.As(err, &local)
-}
-
-type anyTokenIngressTrace struct {
-	id        string
-	startedAt time.Time
-}
-
-// BeginAnyTokenRequestTrace assigns the public correlation ID once, before authentication,
-// body processing or any response write. Only the server's context may supply an ID.
-func BeginAnyTokenRequestTrace(c *gin.Context) (string, time.Time) {
-	if value, exists := c.Get(anyTokenIngressTraceKey); exists {
-		trace := value.(anyTokenIngressTrace)
-		return trace.id, trace.startedAt
-	}
-	startedAt := time.Now()
-	var clientID string
-	if c.Request != nil {
-		clientID, _ = c.Request.Context().Value(ctxkey.ClientRequestID).(string)
-	}
-	id, err := uuid.Parse(clientID)
-	if err != nil {
-		id = uuid.New()
-	}
-	traceID := id.String()
-	c.Set(anyTokenIngressTraceKey, anyTokenIngressTrace{id: traceID, startedAt: startedAt})
-	c.Header(AnyTokenTraceIDHeader, traceID)
-	return traceID, startedAt
-}
-
-// EmitAnyTokenLocalValidationError reports a request rejected locally at gateway
-// ingress (e.g., unknown top-level field) before selecting any upstream account.
-func EmitAnyTokenLocalValidationError(c *gin.Context, apiKey *APIKey, model, requestKind string) {
-	emitAnyTokenLocalValidationError(c, apiKey, model, requestKind, 0)
-}
-
-func emitAnyTokenLocalValidationError(c *gin.Context, apiKey *APIKey, model, requestKind string, failoverCount int) {
-	if c == nil || c.Request == nil || apiKey == nil {
-		return
-	}
-	id, startedAt := BeginAnyTokenRequestTrace(c)
-	latency := time.Since(startedAt)
-	e := getAnyTokenEmitter()
-	if e == nil {
-		return
-	}
-	payload := AnyTokenTracePayload{
-		TraceID:                   id,
-		GatewayValidationRejected: true,
-		RequestKind:               requestKind,
-		SessionID:                 ResolveTraceSessionID(c, ""),
-		Model:                     strings.TrimSpace(model),
-		ClientIP:                  c.ClientIP(),
-		FailoverCount:             failoverCount,
-		StatusCode:                http.StatusBadRequest,
-		StatusText:                "400 LOCAL_VALIDATION",
-		TotalLatencyMs:            int(latency.Milliseconds()),
-		CalledAt:                  startedAt.UTC().Format(time.RFC3339Nano),
-	}
-	payload.setErrorAPIKey(apiKey)
-	e.enqueueErrorTrace(payload)
-}
-
-// EmitAnyTokenForwardError reports a terminal forwarding error with no billable result.
-func EmitAnyTokenForwardError(c *gin.Context, apiKey *APIKey, account *Account, model string, failoverCount int, err error) {
-	if IsGatewayRequestValidationError(err) {
-		emitAnyTokenLocalValidationError(c, apiKey, model, AnyTokenRequestMessages, failoverCount)
-		return
-	}
-
-	upstreamID := ExtractResponseUpstreamRequestID(c)
-	if upstreamID != "" {
-		status := c.Writer.Status()
-		if status < http.StatusBadRequest {
-			status = http.StatusBadGateway
-		}
-		stickyBoundID, stickyHonored := AnyTokenStickyTraceFromGinContext(c)
-		EmitAnyTokenErrorTraceWithSticky(apiKey, account, AnyTokenRelaySourceFromGinContext(c), model, c.ClientIP(), status, upstreamID, ResolveTraceSessionID(c, ""), failoverCount, "", false, stickyBoundID, stickyHonored)
-	}
-}
-
-// EmitAnyTokenBlockedTrace asynchronously reports a terminally blocked request
-// prevented by the dual-pool risk/compliance gate.
-func EmitAnyTokenBlockedTrace(apiKey *APIKey, account *Account, model string, clientIP string, statusCode int, failoverCount int, blockReason string) {
-	EmitAnyTokenErrorTrace(apiKey, account, model, clientIP, statusCode, "", "", failoverCount, blockReason, true)
-}
-
-// EmitAnyTokenErrorTrace asynchronously reports a terminally failed or risk-gate-blocked
-// upstream request to AnyToken Control Plane so operators and customers can correlate
-// returned upstream request-id values against gateway logs even on non-200 responses.
-func EmitAnyTokenErrorTrace(
-	apiKey *APIKey,
-	account *Account,
-	model string,
-	clientIP string,
-	statusCode int,
-	upstreamRequestID string,
-	sessionID string,
-	failoverCount int,
-	blockReason string,
-	riskGateBlocked bool,
-) {
-	EmitAnyTokenErrorTraceWithSource(apiKey, account, nil, model, clientIP, statusCode, upstreamRequestID, sessionID, failoverCount, blockReason, riskGateBlocked)
-}
-
-// EmitAnyTokenErrorTraceWithSource is like EmitAnyTokenErrorTrace and additionally overrides
-// source account attribution with downstream worker metadata when relayed through a trusted worker.
-func EmitAnyTokenErrorTraceWithSource(
-	apiKey *APIKey,
-	account *Account,
-	relaySource *AnyTokenRelaySourceMeta,
-	model string,
-	clientIP string,
-	statusCode int,
-	upstreamRequestID string,
-	sessionID string,
-	failoverCount int,
-	blockReason string,
-	riskGateBlocked bool,
-) {
-	EmitAnyTokenErrorTraceWithSticky(apiKey, account, relaySource, model, clientIP, statusCode, upstreamRequestID, sessionID, failoverCount, blockReason, riskGateBlocked, 0, nil)
-}
-
-// EmitAnyTokenErrorTraceWithSticky is like EmitAnyTokenErrorTraceWithSource and additionally
-// attaches sticky-session routing telemetry (sticky_bound_account_id / sticky_honored).
-func EmitAnyTokenErrorTraceWithSticky(
-	apiKey *APIKey,
-	account *Account,
-	relaySource *AnyTokenRelaySourceMeta,
-	model string,
-	clientIP string,
-	statusCode int,
-	upstreamRequestID string,
-	sessionID string,
-	failoverCount int,
-	blockReason string,
-	riskGateBlocked bool,
-	stickyBoundAccountID int64,
-	stickyHonored *bool,
-) {
-	e := getAnyTokenEmitter()
-	if e == nil {
-		return
-	}
-	upstreamRequestID = truncateUTF8Bytes(strings.TrimSpace(upstreamRequestID), maxAnyTokenUpstreamID)
-	sessionID = sanitizeSessionID(sessionID)
-
-	tracePrefix := "err"
-	statusText := formatAnyTokenErrorStatusText(statusCode)
-	poolTier := ""
-	if riskGateBlocked {
-		tracePrefix = "gate"
-		statusText = fmt.Sprintf("%d RISK_GATE_BLOCKED", statusCode)
-		poolTier = "PRO"
-	}
-	traceID := fmt.Sprintf("%s-%d-%d", tracePrefix, time.Now().UnixNano(), failoverCount)
-	payload := AnyTokenTracePayload{
-		TraceID:           traceID,
-		UpstreamRequestID: upstreamRequestID,
-		SessionID:         sessionID,
-		Model:             strings.TrimSpace(model),
-		ClientIP:          strings.TrimSpace(clientIP),
-		StatusCode:        statusCode,
-		StatusText:        statusText,
-		PoolTier:          poolTier,
-		FailoverCount:     failoverCount,
-		RiskGateBlocked:   riskGateBlocked,
-		BlockReason:       strings.TrimSpace(blockReason),
-		CalledAt:          time.Now().UTC().Format(time.RFC3339),
-	}
-	payload.setErrorAPIKey(apiKey)
-	if account != nil {
-		payload.Sub2ApiAccountID = account.ID
-		payload.SourceAccountCode = strings.TrimSpace(account.Name)
-		payload.SourceAccountEmail = strings.TrimSpace(account.Name)
-		if tier := account.GetPoolTier(); tier != "" {
-			payload.PoolTier = tier
-		}
-		if account.Proxy != nil {
-			payload.SourceEgressIP = strings.TrimSpace(account.Proxy.Host)
-		}
-		if account.Extra != nil {
-			if id, ok := anyTokenExtraInt64(account.Extra, "anytoken_account_id"); ok {
-				payload.SourceAccountID = &id
-			}
-			if v := anyTokenExtraStr(account.Extra, "anytoken_account_code"); v != "" {
-				payload.SourceAccountCode = v
-			}
-			if v := anyTokenExtraStr(account.Extra, "anytoken_email"); v != "" {
-				payload.SourceAccountEmail = v
-			}
-			if v := anyTokenExtraStr(account.Extra, "anytoken_plan"); v != "" {
-				payload.SourceAccountPlan = v
-			}
-			if v := anyTokenExtraStr(account.Extra, "anytoken_egress_ip"); v != "" {
-				payload.SourceEgressIP = v
-			}
-			if v := anyTokenExtraStr(account.Extra, "anytoken_region"); v != "" {
-				payload.SourceRegion = v
-			}
-			if v := anyTokenExtraStr(account.Extra, "anytoken_cluster_code"); v != "" && payload.ClusterCode == "" {
-				payload.ClusterCode = v
-			}
-		}
-	}
-	applyStickyTraceMetaToPayload(&payload, stickyBoundAccountID, stickyHonored)
-	applyRelaySourceToTracePayload(&payload, relaySource)
-	payload.applyCrossPoolOverflow(apiKey, account)
-	e.enqueueErrorTrace(payload)
-}
-
 func applyStickyTraceMetaToPayload(payload *AnyTokenTracePayload, boundAccountID int64, honored *bool) {
 	if payload == nil {
 		return
@@ -936,199 +754,6 @@ func applyStickyTraceMetaToPayload(payload *AnyTokenTracePayload, boundAccountID
 			srcID := *payload.SourceAccountID
 			payload.StickyBoundSourceAccountID = &srcID
 		}
-	}
-}
-
-func (p *AnyTokenTracePayload) setErrorAPIKey(key *APIKey) {
-	if key == nil {
-		return
-	}
-	p.Sub2ApiAPIKeyID = key.ID
-	p.Sub2ApiUserID = key.UserID
-	p.APIKeyName = strings.TrimSpace(key.Name)
-	p.APIKeyPrefix = maskAnyTokenAPIKey(key.Key)
-	p.Sub2ApiGroupID = key.GroupID
-	if key.Group != nil {
-		p.ClusterCode = strings.TrimSpace(key.Group.Name)
-	}
-}
-
-func (e *anyTokenTraceEmitter) enqueueErrorTrace(payload AnyTokenTracePayload) {
-	select {
-	case e.ch <- payload:
-	default:
-		slog.Warn("anytoken trace queue full, dropping error trace", "trace_id", payload.TraceID, "risk_gate_blocked", payload.RiskGateBlocked)
-	}
-}
-
-func (e *anyTokenTraceEmitter) worker() {
-	defer e.wg.Done()
-	ctx := e.drainCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	for {
-		select {
-		case payload := <-e.ch:
-			e.deliverWithRetry(ctx, payload)
-		case <-e.stopCh:
-			for {
-				if ctx.Err() != nil {
-					return
-				}
-				select {
-				case payload := <-e.ch:
-					e.deliverWithRetry(ctx, payload)
-				default:
-					return
-				}
-			}
-		}
-	}
-}
-
-func (e *anyTokenTraceEmitter) shutdown(ctx context.Context) {
-	e.stopOnce.Do(func() {
-		if e.stopCh != nil {
-			close(e.stopCh)
-		}
-	})
-	done := make(chan struct{})
-	go func() {
-		e.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		// Cancel in-flight worker sleeps/sends so they exit promptly before closing the sink.
-		if e.drainCancel != nil {
-			e.drainCancel()
-		}
-		select {
-		case <-done:
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-	if e.drainCancel != nil {
-		e.drainCancel()
-	}
-	if e.rmqSink != nil {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := e.rmqSink.Close(closeCtx); err != nil {
-			slog.Warn("anytoken rocketmq trace sink close failed", "error", err)
-		}
-	}
-}
-
-func (e *anyTokenTraceEmitter) deliverWithRetry(ctx context.Context, payload AnyTokenTracePayload) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		slog.Warn("anytoken trace marshal failed", "trace_id", payload.TraceID, "error", err)
-		return
-	}
-
-	if e.rmqSink != nil {
-		if err := e.deliverViaRocketMQ(ctx, payload, body); err == nil {
-			return
-		} else if e.endpoint == "" {
-			slog.Warn("anytoken rocketmq trace delivery failed", "trace_id", payload.TraceID, "error", err)
-			return
-		} else {
-			slog.Warn("anytoken rocketmq trace delivery failed, falling back to http bridge", "trace_id", payload.TraceID, "error", err)
-		}
-	}
-
-	if e.endpoint == "" || ctx.Err() != nil {
-		return
-	}
-	e.deliverViaHTTP(ctx, payload, body)
-}
-
-func (e *anyTokenTraceEmitter) deliverViaRocketMQ(ctx context.Context, payload AnyTokenTracePayload, body []byte) error {
-	// Keep retry budget tight when HTTP fallback is configured so transient broker hiccups
-	// never starve HTTP delivery throughput.
-	backoffs := []time.Duration{0, 200 * time.Millisecond, 800 * time.Millisecond, 2000 * time.Millisecond}
-	if e.endpoint != "" {
-		backoffs = []time.Duration{0, 250 * time.Millisecond}
-	}
-	var lastErr error
-	for _, wait := range backoffs {
-		if wait > 0 && !anyTokenSleepWithContext(ctx, wait) {
-			return ctx.Err()
-		}
-		if err := e.rmqSink.Send(ctx, payload, body); err == nil {
-			return nil
-		} else {
-			lastErr = err
-			// Fast-fail immediately if HTTP fallback is available and producer is still cold-starting;
-			// in RocketMQ-only mode allow retries to ride out the brief startup handshake.
-			if errors.Is(err, errRocketMQStarting) {
-				if e.endpoint != "" {
-					return err
-				}
-				continue
-			}
-			if isNonRetryableRocketMQError(err) {
-				return err
-			}
-		}
-	}
-	return lastErr
-}
-
-func (e *anyTokenTraceEmitter) deliverViaHTTP(parentCtx context.Context, payload AnyTokenTracePayload, body []byte) {
-	backoffs := []time.Duration{0, 300 * time.Millisecond, 1200 * time.Millisecond}
-	var lastErr error
-	for attempt, wait := range backoffs {
-		if wait > 0 && !anyTokenSleepWithContext(parentCtx, wait) {
-			return
-		}
-		ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, bytes.NewReader(body))
-		if err != nil {
-			cancel()
-			slog.Warn("anytoken trace request build failed", "trace_id", payload.TraceID, "error", err)
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if e.token != "" {
-			req.Header.Set(anyTokenBridgeHeader, e.token)
-		}
-
-		resp, err := e.client.Do(req)
-		if err != nil {
-			cancel()
-			lastErr = err
-			if parentCtx.Err() != nil {
-				return
-			}
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		cancel()
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return
-		}
-		lastErr = fmt.Errorf("status %d on attempt %d", resp.StatusCode, attempt+1)
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
-			break
-		}
-	}
-	slog.Warn("anytoken trace delivery failed", "trace_id", payload.TraceID, "error", lastErr)
-}
-
-func anyTokenSleepWithContext(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
 	}
 }
 
@@ -1337,13 +962,14 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 		RiskGateBlocked:       false,
 		BackupRestricted:      backupRestricted,
 		BlockReason:           "",
-		CalledAt:              calledAt.UTC().Format(time.RFC3339),
+		CalledAt:              calledAt.UTC().Format(time.RFC3339Nano),
 	}
 	if hasMeta {
 		applyStickyTraceMetaToPayload(&payload, meta.StickyBoundAccountID, meta.StickyHonored)
 	}
 	applyRelaySourceToTracePayload(&payload, AnyTokenTraceRelaySourceFromContext(ctx))
 	payload.applyCrossPoolOverflow(u.APIKey, u.Account)
+	applyAnyTokenUsageOutcome(ctx, &payload, u)
 	return payload
 }
 
@@ -1416,16 +1042,6 @@ func isSyntheticAnyTokenRequestID(requestID string) bool {
 		strings.HasPrefix(id, "local:") ||
 		strings.HasPrefix(id, "generated:") ||
 		isForcedUsageBillingRequestID(id)
-}
-
-func formatAnyTokenErrorStatusText(statusCode int) string {
-	if statusCode == 529 {
-		return "529 OVERLOADED"
-	}
-	if text := strings.TrimSpace(http.StatusText(statusCode)); text != "" {
-		return fmt.Sprintf("%d %s", statusCode, strings.ToUpper(strings.ReplaceAll(text, " ", "_")))
-	}
-	return fmt.Sprintf("%d UPSTREAM_ERROR", statusCode)
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
