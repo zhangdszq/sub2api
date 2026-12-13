@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
@@ -245,7 +246,7 @@ func scanGatewayRequestRoot(body []byte, protocol string) gatewayRequestRootFiel
 		case "max_completion_tokens", "max_output_tokens", "stop", "reasoning_effort", "response_format", "output_format":
 			f.anthropicAliasCandidate = checkAnthropicFields
 		case "tool_choice":
-			if checkAnthropicFields && value.Type == gjson.String {
+			if checkAnthropicFields && (value.Type == gjson.String || apicompat.IsForcedAnthropicToolChoice(value)) {
 				f.anthropicAliasCandidate = true
 			}
 		case "model":
@@ -843,14 +844,8 @@ func validateClaude55Request(body []byte, model string) error {
 	}
 	// haiku-5-5 接受强制 tool_choice（响应以 tool call 开头、无 thinking 块），
 	// 与 opus/sonnet-5-5 不同，不拦截。见官方 migration guide。
-	if !isHaiku55 {
-		if gjson.GetBytes(body, "tool_choice").String() == "required" {
-			return fmt.Errorf("%s does not support forced tool_choice; use auto or none", modelName)
-		}
-		switch gjson.GetBytes(body, "tool_choice.type").String() {
-		case "any", "tool", "function", "custom", "namespace":
-			return fmt.Errorf("%s does not support forced tool_choice; use auto or none", modelName)
-		}
+	if !isHaiku55 && apicompat.IsForcedAnthropicToolChoice(gjson.GetBytes(body, "tool_choice")) {
+		return fmt.Errorf("%s does not support forced tool_choice; use auto or none", modelName)
 	}
 	if isSonnet55 || isHaiku55 || isClaude52 {
 		if temperature := gjson.GetBytes(body, "temperature"); temperature.Exists() && (temperature.Type != gjson.Number || temperature.Float() != 1) {

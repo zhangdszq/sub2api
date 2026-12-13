@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkgerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -32,6 +33,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -186,9 +188,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 	if len(aliasFields) != 0 {
+		forcedAuto := slices.Contains(aliasFields, "tool_choice") && apicompat.IsForcedAnthropicToolChoice(gjson.GetBytes(body, "tool_choice"))
 		body = parsedReq.Body.Bytes()
 		defer func() {
-			reqLog.Info("gateway.messages_alias_applied", zap.Strings("fields", aliasFields), zap.Int("status", c.Writer.Status()))
+			reqLog.Info("gateway.messages_alias_applied", zap.Strings("fields", aliasFields), zap.Bool("forced_tool_auto", forcedAuto), zap.Int("status", c.Writer.Status()))
 		}()
 	}
 	bindRequestedReasoningEffort(c, body, reqModel)

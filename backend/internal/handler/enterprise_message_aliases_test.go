@@ -139,3 +139,59 @@ func TestEnterpriseAliasesConflictHTTP400(t *testing.T) {
 		require.Equal(t, "invalid_request_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").Str)
 	}
 }
+
+func TestEnterpriseAliasesForcedChoiceScope(t *testing.T) {
+	for _, scenario := range []string{"opus", "sonnet", "required", "personal", "haiku", "disabled", "native auto", "oversize", "count", "other platform", "over budget"} {
+		t.Run(scenario, func(t *testing.T) {
+			h, key, repo := enterpriseAliasFixture()
+			c, _ := nativeProtocolHandlerContext(t, true)
+			model, choice := "claude-opus-5-5", `{"type":"tool","name":"lookup","disable_parallel_tool_use":true}`
+			switch scenario {
+			case "sonnet":
+				model = "claude-sonnet-5-5"
+			case "required":
+				choice = `"required"`
+			case "personal":
+				key.User.RestrictPublicGroups = false
+			case "haiku":
+				model = "claude-haiku-5-5"
+			case "disabled":
+				repo.values[service.SettingKeyRectifierSettings] = `{"enabled":false}`
+			case "native auto":
+				choice = `{"type":"auto"}`
+			case "count":
+				c.Request.URL.Path += "/count_tokens"
+			case "other platform":
+				key.Group.Platform = service.PlatformOpenAI
+			}
+			raw := `{"model":"` + model + `","max_tokens":32000,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choic\u0065":` + choice + `,"messages":[{"role":"user","content":"test"}]}`
+			if scenario == "oversize" {
+				raw = strings.Replace(raw, "test", strings.Repeat("x", 512*1024), 1)
+			}
+			if scenario == "over budget" {
+				raw = strings.Replace(raw, "32000", "32001", 1)
+			}
+			parsed, err := service.ParseGatewayRequest(service.NewRequestBodyRef([]byte(raw)), service.PlatformAnthropic)
+			require.NoError(t, err)
+			ensureCompositeTargetPlatform(c, key, parsed.Model)
+			fields, err := h.rectifyEnterpriseMessageAliases(c, key, parsed)
+			if scenario == "over budget" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			if scenario != "opus" && scenario != "sonnet" && scenario != "required" {
+				require.Empty(t, fields)
+				require.Equal(t, raw, string(parsed.Body.Bytes()))
+				return
+			}
+			require.Equal(t, []string{"tool_choice"}, fields)
+			require.Equal(t, 32000, parsed.MaxTokens)
+			require.Equal(t, "auto", gjson.GetBytes(parsed.Body.Bytes(), "tool_choice.type").Str)
+			require.False(t, gjson.GetBytes(parsed.Body.Bytes(), "tool_choice.name").Exists())
+			require.Equal(t, scenario != "required", gjson.GetBytes(parsed.Body.Bytes(), "tool_choice.disable_parallel_tool_use").Bool())
+			require.Equal(t, gjson.Get(raw, "tools").Raw, gjson.GetBytes(parsed.Body.Bytes(), "tools").Raw)
+			require.False(t, parsed.HasAnthropicMessageAliases())
+		})
+	}
+}

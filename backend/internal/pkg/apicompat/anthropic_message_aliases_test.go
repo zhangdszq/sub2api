@@ -73,3 +73,40 @@ func TestMessageAliasesAtomic(t *testing.T) {
 		require.Empty(t, fields)
 	}
 }
+
+func TestMessageAliasesForcedToolAuto(t *testing.T) {
+	const prefix = `{"model":"claude-opus-5-5","max_tokens":32000,"thinking":{"type":"adaptive"},"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"test"}],"tool_choice":`
+	for _, tc := range []struct{ choice, want string }{
+		{`"required"`, `{"type":"auto"}`},
+		{`{"type":"any"}`, `{"type":"auto"}`},
+		{`{"type":"tool","name":"lookup","disable_parallel_tool_use":true}`, `{"type":"auto","disable_parallel_tool_use":true}`},
+		{`{"type":"any","disable_parallel_tool_use":false}`, `{"type":"auto","disable_parallel_tool_use":false}`},
+		{`{"type":"function","name":"lookup"}`, `{"type":"auto"}`},
+		{`{"type":"function","function":{"name":"lookup"}}`, `{"type":"auto"}`},
+		{`{"type":"custom","name":"lookup"}`, `{"type":"auto"}`},
+		{`{"type":"namespace","name":"lookup"}`, `{"type":"auto"}`},
+	} {
+		t.Run(tc.choice, func(t *testing.T) {
+			raw := []byte(prefix + tc.choice + "}")
+			out, fields, err := RectifyAnthropicMessageAliases(raw, false)
+			require.NoError(t, err)
+			require.Equal(t, []string{"tool_choice"}, fields)
+			require.JSONEq(t, prefix+tc.want+"}", string(out))
+			require.Equal(t, prefix+tc.choice+"}", string(raw))
+			again, changed, err := RectifyAnthropicMessageAliases(out, false)
+			require.NoError(t, err)
+			require.Empty(t, changed)
+			require.Nil(t, again)
+		})
+	}
+	for _, invalid := range []string{
+		`{"type":"tool"}`, `{"type":"any","disable_parallel_tool_use":"false"}`,
+		`{"type":"tool","name":"lookup","max_uses":1}`, `{"type":"any","type":"none"}`,
+		`{"type":"function","function":{"name":"lookup","strict":true}}`,
+		`{"type":"function","function":{"name":"lookup","name":"other"}}`,
+	} {
+		out, _, err := RectifyAnthropicMessageAliases([]byte(prefix+invalid+"}"), false)
+		require.Error(t, err, invalid)
+		require.Nil(t, out)
+	}
+}

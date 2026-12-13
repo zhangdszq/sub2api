@@ -38,7 +38,8 @@ func RectifyAnthropicMessageAliases(body []byte, legacySchema bool) ([]byte, []s
 	effort := gjson.GetBytes(body, "reasoning_effort")
 	old := gjson.GetBytes(body, "output_format")
 	format := gjson.GetBytes(body, "response_format")
-	nativeOnly := len(fields) == 0 && !stop.Exists() && choice.Type != gjson.String && !effort.Exists() && !format.Exists()
+	forced := IsForcedAnthropicToolChoice(choice)
+	nativeOnly := !forced && len(fields) == 0 && !stop.Exists() && choice.Type != gjson.String && !effort.Exists() && !format.Exists()
 	if nativeOnly && (!legacySchema || !old.Exists() || old.Get("type").Str != "json_schema" || !old.Get("schema").IsObject()) {
 		return nil, nil, nil
 	}
@@ -72,11 +73,8 @@ func RectifyAnthropicMessageAliases(body []byte, legacySchema bool) ([]byte, []s
 		}
 		fields = append(fields, "stop")
 	}
-	if choice.Type == gjson.String {
-		if choice.Str != "auto" && choice.Str != "none" {
-			return nil, nil, errors.New("unsupported string tool_choice; use auto or none")
-		}
-		converted, err := convertResponsesToAnthropicToolChoice([]byte(choice.Raw))
+	if choice.Type == gjson.String || forced {
+		converted, err := enterpriseToolChoice(body, choice, forced)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -185,4 +183,70 @@ func wrapStopSequences(stop gjson.Result) ([]byte, error) {
 		}
 	}
 	return nil, errors.New("stop must be a nonempty string or an array of nonempty strings")
+}
+
+// IsForcedAnthropicToolChoice is shared by native validation and the enterprise
+// compatibility path. Outside the opted-in route the original 400 still applies.
+func IsForcedAnthropicToolChoice(choice gjson.Result) bool {
+	if choice.Type == gjson.String {
+		return choice.Str == "required"
+	}
+	switch choice.Get("type").Str {
+	case "any", "tool", "function", "custom", "namespace":
+		return true
+	}
+	return false
+}
+
+// Only change the selection policy. Don't erase unknown constraints or modify
+// the available tools, their schemas or the client's parallelism preference.
+func enterpriseToolChoice(body []byte, choice gjson.Result, forced bool) ([]byte, error) {
+	if !forced {
+		if choice.Str != "auto" && choice.Str != "none" {
+			return nil, errors.New("unsupported string tool_choice; use auto or none")
+		}
+		return convertResponsesToAnthropicToolChoice([]byte(choice.Raw))
+	}
+	if tools := gjson.GetBytes(body, "tools"); !tools.IsArray() || !tools.Get("0").IsObject() {
+		return nil, errors.New("forced tool_choice requires a nonempty tools array")
+	}
+	auto, err := convertResponsesToAnthropicToolChoice([]byte(`"auto"`))
+	if err != nil || choice.Type == gjson.String {
+		return auto, err
+	}
+	kind := choice.Get("type").Str
+	seen := make(map[string]bool)
+	valid := true
+	choice.ForEach(func(k, v gjson.Result) bool {
+		if seen[k.Str] {
+			valid = false
+			return false
+		}
+		seen[k.Str] = true
+		switch k.Str {
+		case "type":
+		case "name":
+			valid = kind != "any" && v.Str != ""
+		case "function":
+			valid = kind == "function" && v.IsObject() && v.Get("name").Str != ""
+			count := 0
+			v.ForEach(func(_, _ gjson.Result) bool {
+				count++
+				return count == 1
+			})
+			valid = valid && count == 1
+		case "disable_parallel_tool_use":
+			valid = v.Type == gjson.True || v.Type == gjson.False
+		default:
+			valid = false
+		}
+		return valid
+	})
+	if !valid || (kind != "any" && seen["name"] == seen["function"]) {
+		return nil, errors.New("invalid or unsupported forced tool_choice options")
+	}
+	if parallel := choice.Get("disable_parallel_tool_use"); parallel.Exists() {
+		return sjson.SetRawBytes(auto, "disable_parallel_tool_use", []byte(parallel.Raw))
+	}
+	return auto, nil
 }

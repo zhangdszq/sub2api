@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"net/http"
 	"testing"
 
@@ -16,6 +17,7 @@ func TestMessageAliasesNativeWire(t *testing.T) {
 		name, model, response string
 		status                int
 	}{
+		{"forced success", "claude-opus-5-5", `{"id":"msg_fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":1}}`, 200},
 		{"success", "claude-opus-5-5", `{"id":"msg_fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":1}}`, 200},
 		{"budget", "claude-sonnet-5-5", `{"type":"error","error":{"type":"invalid_request_error","message":"thinking budget_tokens must be >= 1024"}}`, 400},
 		{"signature", "claude-opus-5-5", `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid signature in thinking block"}}`, 400},
@@ -26,8 +28,13 @@ func TestMessageAliasesNativeWire(t *testing.T) {
 			}}
 			svc, account := newProtocolFixtureService(t, upstream)
 			raw := []byte(`{"model":"` + tc.model + `","max_completion_tokens":64,"system":[{"type":"text","text":"original","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}],"tool_choice":"auto","stop":"END"}`)
+			if tc.name != "success" {
+				raw = bytes.Replace(raw, []byte(`"tool_choice":"auto"`), []byte(`"tool_choice":{"type":"tool","name":"lookup"}`), 1)
+				require.ErrorContains(t, validateClaude55Request(raw, tc.model), "forced tool_choice")
+			}
 			clean, _, err := apicompat.RectifyAnthropicMessageAliases(raw, false)
 			require.NoError(t, err)
+			require.NoError(t, validateClaude55Request(clean, tc.model))
 			canonical := `{"model":"` + tc.model + `","max_tokens":64,"system":[{"type":"text","text":"original","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}],"tool_choice":{"type":"auto"},"stop_sequences":["END"]}`
 			require.JSONEq(t, canonical, string(clean))
 			// Compare to an ordinary request through the same MICRO account.
