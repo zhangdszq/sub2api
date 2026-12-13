@@ -174,6 +174,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		ctx := context.WithValue(c.Request.Context(), ctxkey.UserID, apiKey.User.ID)
 		// 请求头覆写变量（{{user_id}} 等）的取值来源：只在此处由已认证的 Key 建立。
 		ctx = service.WithHeaderOverrideRequestScope(ctx, apiKey.User.ID, apiKey.ID, apiKey.GroupID)
+		ctx = service.WithAPIKeyOverflowScope(ctx, apiKey)
 		hasInjectionRelayEnvelope := service.HasClaudeInjectionRelayHeaders(c.Request.Header)
 		ctx = service.WithVerifiedClaudeInjectionModeFromRelay(ctx, c.Request.Header, c.Request.URL.Path)
 		service.StripClaudeInjectionRelayHeaders(c.Request.Header)
@@ -281,6 +282,11 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 					AbortWithError(c, 403, "INSUFFICIENT_BALANCE", "Insufficient account balance")
 					return
 				}
+			}
+
+			// Key 级 RPM/TPM：放在其余计费准入之后，避免为注定失败的请求占用分钟名额。
+			if abortIfAPIKeyMinuteLimited(c, apiKeyService, apiKey, false) {
+				return
 			}
 		}
 

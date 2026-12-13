@@ -26,6 +26,11 @@ type APIKeyAuthSnapshot struct {
 	RateLimit5h float64 `json:"rate_limit_5h"`
 	RateLimit1d float64 `json:"rate_limit_1d"`
 	RateLimit7d float64 `json:"rate_limit_7d"`
+
+	// Per-minute limits (usage lives in Redis) and the one-hop overflow group.
+	RPMLimit        int    `json:"rpm_limit"`
+	TPMLimit        int    `json:"tpm_limit"`
+	OverflowGroupID *int64 `json:"overflow_group_id,omitempty"`
 }
 
 // APIKeyAuthUserSnapshot 用户快照

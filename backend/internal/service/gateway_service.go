@@ -698,6 +698,10 @@ type AccountSelectionResult struct {
 	WaitPlan             *AccountWaitPlan // nil means no wait allowed
 	StickyBoundAccountID int64            // Sub2API account ID bound in sticky cache before selection (0 if cold start)
 	StickyHonored        bool             // True when StickyBoundAccountID > 0 && Account.ID == StickyBoundAccountID
+	// CrossPoolOverflow 标记账号来自 Key 的溢出分组（自身分组选不到可用账号后再选一次）；
+	// 此时 OverflowGroupID 为溢出分组 ID，且不会为该账号建立粘性会话绑定。
+	CrossPoolOverflow bool
+	OverflowGroupID   int64
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
@@ -713,10 +717,10 @@ func (r *AccountSelectionResult) ProfitGateActive() bool {
 
 // ClaudeUsage 表示Claude API返回的usage信息
 type ClaudeUsage struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	InputTokens                   int  `json:"input_tokens"`
+	OutputTokens                  int  `json:"output_tokens"`
+	CacheCreationInputTokens      int  `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens          int  `json:"cache_read_input_tokens"`
 	CacheCreation5mTokens         int  // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
 	CacheCreation1hTokens         int  // 1小时缓存创建token（来自嵌套 cache_creation 对象）
 	UpstreamCacheCreation1hTokens int  `json:"-"` // 上游原始 1h 缓存创建 token（在计费 TTL 改写前采集，供粘性寿命判断）
@@ -773,11 +777,11 @@ type ForwardResult struct {
 	// observed from the upstream body or SSE message_start event, used to pin
 	// subsequent message-threads continue turns onto the owning upstream account.
 	UpstreamResponseMessageID string
-	Stream                      bool
-	Duration                    time.Duration
-	FirstTokenMs                *int // 首字时间（流式请求）
-	ClientDisconnect            bool // 客户端是否在流式传输过程中断开
-	ReasoningEffort             *string
+	Stream                    bool
+	Duration                  time.Duration
+	FirstTokenMs              *int // 首字时间（流式请求）
+	ClientDisconnect          bool // 客户端是否在流式传输过程中断开
+	ReasoningEffort           *string
 	// RequestedReasoningEffort is the client-requested effort before mapping.
 	RequestedReasoningEffort *string
 	// ServiceTier records the tier requested by the client. OpenAI uses
@@ -933,40 +937,40 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 
 // GatewayService handles API gateway operations
 type GatewayService struct {
-	accountRepo           AccountRepository
-	groupRepo             GroupRepository
-	usageLogRepo          UsageLogRepository
-	usageBillingRepo      UsageBillingRepository
-	userRepo              UserRepository
-	userSubRepo           UserSubscriptionRepository
-	userGroupRateRepo     UserGroupRateRepository
-	cache                 GatewayCache
-	digestStore           *DigestSessionStore
-	cfg                   *config.Config
-	schedulerSnapshot     *SchedulerSnapshotService
-	billingService        *BillingService
-	rateLimitService      *RateLimitService
-	billingCacheService   *BillingCacheService
-	identityService       *IdentityService
-	httpUpstream          HTTPUpstream
-	deferredService       *DeferredService
-	concurrencyService    *ConcurrencyService
-	claudeTokenProvider   *ClaudeTokenProvider
-	sessionLimitCache     SessionLimitCache // 会话数量限制缓存（仅 Anthropic OAuth/SetupToken）
-	rpmCache              RPMCache          // RPM 计数缓存（仅 Anthropic OAuth/SetupToken）
-	userGroupRateResolver *userGroupRateResolver
-	userGroupRateCache    *gocache.Cache
-	userGroupRateSF       singleflight.Group
-	modelsListCache       *gocache.Cache
-	modelsListCacheTTL    time.Duration
-	settingService        *SettingService
-	responseHeaderFilter  *responseheaders.CompiledHeaderFilter
-	debugModelRouting     atomic.Bool
-	debugClaudeMimic      atomic.Bool
-	channelService        *ChannelService
-	resolver              *ModelPricingResolver
-	compositeResolver     *CompositeRouteResolver
-	debugGatewayBodyFile  atomic.Pointer[os.File] // non-nil when SUB2API_DEBUG_GATEWAY_BODY is set
+	accountRepo                AccountRepository
+	groupRepo                  GroupRepository
+	usageLogRepo               UsageLogRepository
+	usageBillingRepo           UsageBillingRepository
+	userRepo                   UserRepository
+	userSubRepo                UserSubscriptionRepository
+	userGroupRateRepo          UserGroupRateRepository
+	cache                      GatewayCache
+	digestStore                *DigestSessionStore
+	cfg                        *config.Config
+	schedulerSnapshot          *SchedulerSnapshotService
+	billingService             *BillingService
+	rateLimitService           *RateLimitService
+	billingCacheService        *BillingCacheService
+	identityService            *IdentityService
+	httpUpstream               HTTPUpstream
+	deferredService            *DeferredService
+	concurrencyService         *ConcurrencyService
+	claudeTokenProvider        *ClaudeTokenProvider
+	sessionLimitCache          SessionLimitCache // 会话数量限制缓存（仅 Anthropic OAuth/SetupToken）
+	rpmCache                   RPMCache          // RPM 计数缓存（仅 Anthropic OAuth/SetupToken）
+	userGroupRateResolver      *userGroupRateResolver
+	userGroupRateCache         *gocache.Cache
+	userGroupRateSF            singleflight.Group
+	modelsListCache            *gocache.Cache
+	modelsListCacheTTL         time.Duration
+	settingService             *SettingService
+	responseHeaderFilter       *responseheaders.CompiledHeaderFilter
+	debugModelRouting          atomic.Bool
+	debugClaudeMimic           atomic.Bool
+	channelService             *ChannelService
+	resolver                   *ModelPricingResolver
+	compositeResolver          *CompositeRouteResolver
+	debugGatewayBodyFile       atomic.Pointer[os.File] // non-nil when SUB2API_DEBUG_GATEWAY_BODY is set
 	tlsFPProfileService        *TLSFingerprintProfileService
 	balanceNotifyService       *BalanceNotifyService
 	userPlatformQuotaRepo      UserPlatformQuotaRepository
@@ -1206,7 +1210,7 @@ func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, 
 
 // BindStickySessionWithTTL sets session -> account binding with a custom TTL.
 func (s *GatewayService) BindStickySessionWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
-	if sessionHash == "" || accountID <= 0 || s.cache == nil {
+	if sessionHash == "" || accountID <= 0 || s.cache == nil || stickyBindingSuppressed(ctx, accountID) {
 		return nil
 	}
 	if ttl <= 0 {
@@ -1238,7 +1242,7 @@ func (s *GatewayService) BindStickySessionUnlessReboundWithTTL(ctx context.Conte
 }
 
 func (s *GatewayService) compareAndBindStickySessionWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error) {
-	if sessionHash == "" || accountID <= 0 || s.cache == nil {
+	if sessionHash == "" || accountID <= 0 || s.cache == nil || stickyBindingSuppressed(ctx, accountID) {
 		return false, nil
 	}
 	if ttl <= 0 {
@@ -1261,7 +1265,7 @@ func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Conte
 // BindStickySessionAfterProfitAdmissionWithTTL is the per-account TTL variant
 // of BindStickySessionAfterProfitAdmission.
 func (s *GatewayService) BindStickySessionAfterProfitAdmissionWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
-	if sessionHash == "" || accountID <= 0 || s.cache == nil {
+	if sessionHash == "" || accountID <= 0 || s.cache == nil || stickyBindingSuppressed(ctx, accountID) {
 		return nil
 	}
 	if ttl <= 0 {

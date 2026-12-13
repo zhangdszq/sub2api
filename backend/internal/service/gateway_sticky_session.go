@@ -69,7 +69,7 @@ func (s *GatewayService) resolveStickyRefreshTTL(ctx context.Context, groupID *i
 // Before forwarding, preserve existing cache evidence. A new overflow has no
 // LastActiveUnix until its first response, so it cannot be switched mid-turn.
 func (s *GatewayService) prepareSticky(ctx context.Context, groupID *int64, key string, account *Account, overflow, refreshOnly bool, observed int64) error {
-	if s == nil || s.cache == nil || key == "" || account == nil || account.ID <= 0 {
+	if s == nil || s.cache == nil || key == "" || account == nil || account.ID <= 0 || stickyBindingSuppressed(ctx, account.ID) {
 		return nil
 	}
 	gid := derefGroupID(groupID)
@@ -106,7 +106,7 @@ func (s *GatewayService) prepareSticky(ctx context.Context, groupID *int64, key 
 // BindAdmittedSelection handles a queued or gated account after the final
 // admission check. A tentative back-switch cannot write until Pro succeeds.
 func (s *GatewayService) BindAdmittedSelection(ctx context.Context, sel *AccountSelectionResult, key string) error {
-	if sel == nil || sel.StandInBackSwitched {
+	if sel == nil || sel.StandInBackSwitched || sel.CrossPoolOverflow {
 		return nil
 	}
 	return s.prepareSticky(ctx, sel.StickyGroupID, key, sel.Account, sel.ProCapacityFallback, false, sel.StickyBoundAccountID)
@@ -131,7 +131,7 @@ func (s *GatewayService) BindStickySessionAfterForward(ctx context.Context, grou
 // BindSelectionAfterForward commits in the namespace and against the Max
 // account actually observed by this selection, even if ingress lookup failed.
 func (s *GatewayService) BindSelectionAfterForward(ctx context.Context, sel *AccountSelectionResult, key string, initial int64, attempted []int64, usage *ClaudeUsage, overflow bool) error {
-	if sel == nil || sel.Account == nil {
+	if sel == nil || sel.Account == nil || sel.CrossPoolOverflow {
 		return nil
 	}
 	force := initial == 0 || initial == sel.Account.ID || sel.StandInBackSwitched
@@ -142,7 +142,7 @@ func (s *GatewayService) BindSelectionAfterForward(ctx context.Context, sel *Acc
 }
 
 func (s *GatewayService) commitSticky(ctx context.Context, groupID *int64, key string, account *Account, replaceable []int64, usage *ClaudeUsage, overflow, force bool, sel *AccountSelectionResult) error {
-	if s == nil || s.cache == nil || key == "" || account == nil || account.ID <= 0 {
+	if s == nil || s.cache == nil || key == "" || account == nil || account.ID <= 0 || stickyBindingSuppressed(ctx, account.ID) {
 		return nil
 	}
 	gid := derefGroupID(groupID)
@@ -185,7 +185,7 @@ func (s *GatewayService) commitSticky(ctx context.Context, groupID *int64, key s
 }
 
 func (s *GatewayService) BindThreadStickySessionAfterForward(ctx context.Context, groupID *int64, prevKey, threadKey string, account *Account, usage *ClaudeUsage) error {
-	if s == nil || s.cache == nil || threadKey == "" || account == nil || account.ID <= 0 {
+	if s == nil || s.cache == nil || threadKey == "" || account == nil || account.ID <= 0 || stickyBindingSuppressed(ctx, account.ID) {
 		return nil
 	}
 	prev, err := s.readStickyMeta(ctx, groupID, prevKey)

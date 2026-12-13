@@ -55,7 +55,10 @@ func (r *apiKeyRepository) Create(ctx context.Context, key *service.APIKey) erro
 		SetNillableExpiresAt(key.ExpiresAt).
 		SetRateLimit5h(key.RateLimit5h).
 		SetRateLimit1d(key.RateLimit1d).
-		SetRateLimit7d(key.RateLimit7d)
+		SetRateLimit7d(key.RateLimit7d).
+		SetRpmLimit(key.RPMLimit).
+		SetTpmLimit(key.TPMLimit).
+		SetNillableOverflowGroupID(key.OverflowGroupID)
 
 	if len(key.IPWhitelist) > 0 {
 		builder.SetIPWhitelist(key.IPWhitelist)
@@ -144,6 +147,9 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 			apikey.FieldRateLimit5h,
 			apikey.FieldRateLimit1d,
 			apikey.FieldRateLimit7d,
+			apikey.FieldRpmLimit,
+			apikey.FieldTpmLimit,
+			apikey.FieldOverflowGroupID,
 		).
 		WithUser(func(q *dbent.UserQuery) {
 			q.Select(
@@ -282,6 +288,18 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 			SetRateLimit5h(key.RateLimit5h).
 			SetRateLimit1d(key.RateLimit1d).
 			SetRateLimit7d(key.RateLimit7d)
+	}
+	if fields.MinuteLimits {
+		builder.
+			SetRpmLimit(key.RPMLimit).
+			SetTpmLimit(key.TPMLimit)
+	}
+	if fields.OverflowGroupID {
+		if key.OverflowGroupID != nil {
+			builder.SetOverflowGroupID(*key.OverflowGroupID)
+		} else {
+			builder.ClearOverflowGroupID()
+		}
 	}
 	if fields.RateLimitUsage {
 		builder.
@@ -914,6 +932,10 @@ func apiKeyEntityToService(m *dbent.APIKey) *service.APIKey {
 		Window5hStart: m.Window5hStart,
 		Window1dStart: m.Window1dStart,
 		Window7dStart: m.Window7dStart,
+
+		RPMLimit:        m.RpmLimit,
+		TPMLimit:        m.TpmLimit,
+		OverflowGroupID: m.OverflowGroupID,
 	}
 	if m.Edges.User != nil {
 		out.User = userEntityToService(m.Edges.User)

@@ -109,10 +109,9 @@ func (s *GatewayService) selectLegacyAccount(ctx context.Context, groupID *int64
 	return choice, nil
 }
 
-// SelectAccountWithLoadAwareness selects account with load-awareness and wait plan.
-// metadataUserID: 用于客户端亲和调度，从中提取客户端 ID
-// sub2apiUserID: 系统用户 ID，用于二维亲和调度
-func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (selection *AccountSelectionResult, selectionErr error) {
+// selectAccountWithLoadAwarenessInGroup selects an account inside one group (no cross-pool overflow).
+// See SelectAccountWithLoadAwareness for the overflow wrapper.
+func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (selection *AccountSelectionResult, selectionErr error) {
 	// One selector can traverse several scheduling layers. Transfer ownership
 	// only when a hydrated selection leaves this call.
 	if sessionHash != "" && s.sessionLimitCache != nil {
@@ -217,7 +216,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	if prefetch := prefetchedStickyAccountIDFromContext(ctx, groupID); prefetch > 0 {
 		stickyAccountID = prefetch
 		stickySource = "prefetch"
-	} else if sessionHash != "" && s.cache != nil {
+	} else if sessionHash != "" && s.cache != nil && !isCrossPoolOverflowPass(ctx) {
 		if accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash); err == nil {
 			stickyAccountID = accountID
 			stickySource = "cache"
@@ -367,6 +366,8 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	if group != nil && requestedModel != "" &&
 		modelRoutingAppliesToPlatform(platform, group.Platform) {
 		routingAccountIDs, strictRoute = group.schedulingModelRoute(requestedModel)
+		// 溢出选号不得借路由回退把受限模型漏到溢出分组的非路由账号。
+		strictRoute = strictRoute || (isCrossPoolOverflowPass(ctx) && len(routingAccountIDs) > 0)
 		if strictRoute && len(routingAccountIDs) == 0 {
 			return nil, ErrNoAvailableAccounts
 		}

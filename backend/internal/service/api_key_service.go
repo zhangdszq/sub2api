@@ -81,6 +81,10 @@ type APIKeyUpdateFields struct {
 	RateLimitUsage bool
 	// IPRules 覆盖 ip_whitelist 与 ip_blacklist。
 	IPRules bool
+	// MinuteLimits 覆盖 rpm_limit 与 tpm_limit。
+	MinuteLimits bool
+	// OverflowGroupID 覆盖 overflow_group_id（nil 时清空）。
+	OverflowGroupID bool
 }
 
 // IsEmpty 报告该次 Update 是否不写任何列。
@@ -232,6 +236,16 @@ type CreateAPIKeyRequest struct {
 	RateLimit5h float64 `json:"rate_limit_5h"`
 	RateLimit1d float64 `json:"rate_limit_1d"`
 	RateLimit7d float64 `json:"rate_limit_7d"`
+
+	// Per-minute limits (0 = unlimited) and one-hop overflow group (nil = none).
+	RPMLimit        int    `json:"rpm_limit"`
+	TPMLimit        int    `json:"tpm_limit"`
+	OverflowGroupID *int64 `json:"overflow_group_id"`
+
+	// SkipCreateLimits exempts trusted control-plane callers (the AnyToken bridge, where every
+	// department key of an enterprise shares one gateway user) from max_active_per_user and
+	// max_per_user_per_hour. Self-service key creation never sets it.
+	SkipCreateLimits bool `json:"-"`
 }
 
 // UpdateAPIKeyRequest 更新API Key请求
@@ -253,6 +267,12 @@ type UpdateAPIKeyRequest struct {
 	RateLimit1d         *float64 `json:"rate_limit_1d"`
 	RateLimit7d         *float64 `json:"rate_limit_7d"`
 	ResetRateLimitUsage *bool    `json:"reset_rate_limit_usage"` // Reset all usage counters to 0
+
+	// Per-minute limits (nil = no change, 0 = unlimited).
+	RPMLimit *int `json:"rpm_limit"`
+	TPMLimit *int `json:"tpm_limit"`
+	// OverflowGroupID: nil = no change, 0 = clear, >0 = set (validated against the key's group).
+	OverflowGroupID *int64 `json:"overflow_group_id"`
 }
 
 func validateAPIKeyLimit(v float64) error {
@@ -271,7 +291,7 @@ func validateCreateAPIKeyRequest(req CreateAPIKeyRequest) error {
 	if req.ExpiresInDays != nil && *req.ExpiresInDays <= 0 {
 		return infraerrors.BadRequest("API_KEY_EXPIRY_INVALID", "expires_in_days must be greater than zero")
 	}
-	return nil
+	return validateAPIKeyMinuteLimits(&req.RPMLimit, &req.TPMLimit)
 }
 
 func validateUpdateAPIKeyRequest(req UpdateAPIKeyRequest) error {
@@ -282,7 +302,7 @@ func validateUpdateAPIKeyRequest(req UpdateAPIKeyRequest) error {
 			}
 		}
 	}
-	return nil
+	return validateAPIKeyMinuteLimits(req.RPMLimit, req.TPMLimit)
 }
 
 // APIKeyService API Key服务
@@ -531,6 +551,10 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 			return nil, ErrGroupNotAllowed
 		}
 	}
+	overflowGroupID, err := s.normalizeOverflowGroupID(ctx, req.GroupID, req.OverflowGroupID)
+	if err != nil {
+		return nil, err
+	}
 
 	var key string
 
@@ -567,8 +591,10 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 		}
 	}
 
-	if err := s.checkAPIKeyCreateLimits(ctx, userID); err != nil {
-		return nil, err
+	if !req.SkipCreateLimits {
+		if err := s.checkAPIKeyCreateLimits(ctx, userID); err != nil {
+			return nil, err
+		}
 	}
 
 	status := StatusActive
@@ -590,6 +616,10 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 		RateLimit5h: req.RateLimit5h,
 		RateLimit1d: req.RateLimit1d,
 		RateLimit7d: req.RateLimit7d,
+
+		RPMLimit:        req.RPMLimit,
+		TPMLimit:        req.TPMLimit,
+		OverflowGroupID: overflowGroupID,
 	}
 
 	// Set expiration time if specified
@@ -834,6 +864,7 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	// 下面若干分支会顺带把 Status 改回 active（配额扩容、清除过期等），
 	// 所以用原始值比对来决定是否写 status，而不是只看 req.Status。
 	originalStatus := apiKey.Status
+	originalGroupID := apiKey.GroupID
 
 	// 更新字段
 	if req.Name != nil {
@@ -921,6 +952,9 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	if req.RateLimit7d != nil {
 		apiKey.RateLimit7d = *req.RateLimit7d
 		fields.RateLimits = true
+	}
+	if err := s.applyMinuteLimitAndOverflowUpdate(ctx, apiKey, req, originalGroupID, &fields); err != nil {
+		return nil, err
 	}
 	resetRateLimit := req.ResetRateLimitUsage != nil && *req.ResetRateLimitUsage
 	if resetRateLimit {
