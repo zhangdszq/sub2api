@@ -489,11 +489,14 @@ func isCredentialErrorMessage(msg string) bool {
 // 返回的是上次观测，账号本身未必不可用；且探测受 openAIProbeCacheTTL 节流，只有真正
 // 发起探测的那次读取会带该码，若判 error，监控会在 error/operational 间周期性跳动。
 // 状态按缓存观测（未知窗口已在 appendProgressTier 跳过）推导。
+//
+// Antigravity 的 quota_summary_failed 也豁免：只缺分组窗口，逐模型额度仍是本次成功拉取的值。
 func usageFailureInfo(usage *UsageInfo) (failed, credentialInvalid bool, msg string) {
 	if usage == nil {
 		return false, false, ""
 	}
-	if usage.ErrorCode == "quota_unknown" || usage.ErrorCode == errorCodeQuotaRefreshFailed {
+	if usage.ErrorCode == "quota_unknown" || usage.ErrorCode == errorCodeQuotaRefreshFailed ||
+		usage.ErrorCode == errorCodeQuotaSummaryFailed {
 		return false, false, ""
 	}
 	failed = usage.Error != "" || usage.NeedsReauth || usage.IsBanned ||

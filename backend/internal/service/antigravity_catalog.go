@@ -12,7 +12,11 @@ import (
 const AntigravityCatalogKey = "antigravity_available_models"
 
 func (s *AccountUsageService) saveAntigravityCatalog(ctx context.Context, account *Account, result *QuotaResult) {
-	if result == nil || s.accountRepo == nil || result.UsageInfo == nil || result.UsageInfo.IsForbidden || result.UsageInfo.ErrorCode != "" {
+	if result == nil || s.accountRepo == nil || result.UsageInfo == nil || result.UsageInfo.IsForbidden {
+		return
+	}
+	// 配额汇总失败只缺分组窗口，fetchAvailableModels 本身成功，模型目录仍然可信。
+	if code := result.UsageInfo.ErrorCode; code != "" && code != errorCodeQuotaSummaryFailed {
 		return
 	}
 	models, ok := result.Raw["models"].(map[string]any)

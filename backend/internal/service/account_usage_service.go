@@ -239,6 +239,10 @@ type UsageInfo struct {
 	// Antigravity per-group 5-hour and weekly windows (retrieveUserQuotaSummary). Within a group
 	// every model shares both windows; fetchAvailableModels cannot tell the two apart.
 	AntigravityQuotaGroups []*AntigravityQuotaGroup `json:"antigravity_quota_groups,omitempty"`
+	// AntigravityQuotaPartial 表示配额汇总子调用（retrieveUserQuotaSummary）失败：逐模型额度仍有效，
+	// 但 antigravity_quota_groups（含周窗口）缺失，调用方不能把"缺分组"读成"周用量 0%"。
+	// 此时 error_code=quota_summary_failed，且不设置 error。
+	AntigravityQuotaPartial bool `json:"antigravity_quota_partial,omitempty"`
 
 	// Grok / xAI 被动额度快照
 	GrokRequestQuota       *xai.QuotaWindow `json:"grok_request_quota,omitempty"`
@@ -1111,6 +1115,10 @@ func applyExtraToUsage(usage *UsageInfo, extra map[string]any, now time.Time) {
 // errorCodeQuotaRefreshFailed 标记 OpenAI OAuth 额度主动刷新失败：返回值仍是上次
 // 观测（或未知），只说明额度数据可能陈旧，不代表账号不可用。
 const errorCodeQuotaRefreshFailed = "quota_refresh_failed"
+
+// errorCodeQuotaSummaryFailed 标记 Antigravity 配额汇总子调用失败（部分成功）：
+// 逐模型额度与模型目录有效，只是分组 5h/周窗口缺失，同样不代表账号不可用。
+const errorCodeQuotaSummaryFailed = "quota_summary_failed"
 
 func hasOpenAIQuotaObservation(updates map[string]any) bool {
 	_, has5h := updates["codex_5h_used_percent"]
