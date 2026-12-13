@@ -30,6 +30,8 @@ func TestMessageAliasesAtomic(t *testing.T) {
 	}{
 		{"both equal", `"max_completion_tokens":64,"max_output_tokens":64,"stop":"E\\N\"D"`, `"stop_sequences":["E\\N\"D"]`, false},
 		{"stop array", `"stop":["A","B"],"tool_choice":"auto"`, `"stop_sequences":["A","B"],"tool_choice":{"type":"auto"}`, false},
+		{"same escaped stop", `"stop":"\u0045ND","stop_sequences":["END"]`, `"stop_sequences":["END"]`, false},
+		{"same escaped effort", `"reasoning_effort":"low","output_config":{"effort":"l\u006fw"}`, `"output_config":{"effort":"low"}`, false},
 		{"none", `"tool_choice":"none","stop":"END","stop_sequences":[ "END" ]`, `"tool_choice":{"type":"none"},"stop_sequences":["END"]`, false},
 		{"low", `"reasoning_effort":"low","output_config":{"something":true}`, `"output_config":{"effort":"low","something":true}`, false},
 		{"deduplicate effort", `"reasoning_effort":"high","output_config":{"effort":"high"}`, `"output_config":{"effort":"high"}`, false},

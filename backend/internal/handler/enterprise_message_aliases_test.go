@@ -91,6 +91,21 @@ func TestEnterpriseAliasesScopeAndParsedBody(t *testing.T) {
 	}
 }
 
+func TestEnterpriseAliasesDecodedKeys(t *testing.T) {
+	h, key, _ := enterpriseAliasFixture()
+	c, _ := nativeProtocolHandlerContext(t, true)
+	const input = `{"model":"claude-sonnet-5-5","max_tokens":64,"tool_choic\u0065":"none","messages":[{"role":"user","content":"test"}]}`
+	parsed, err := service.ParseGatewayRequest(service.NewRequestBodyRef([]byte(input)), service.PlatformAnthropic)
+	require.NoError(t, err)
+	fields, err := h.rectifyEnterpriseMessageAliases(c, key, parsed)
+	require.NoError(t, err)
+	require.Equal(t, []string{"tool_choice"}, fields)
+	require.Equal(t, "none", gjson.GetBytes(parsed.Body.Bytes(), "tool_choice.type").Str)
+	fields, err = h.rectifyEnterpriseMessageAliases(c, key, parsed)
+	require.NoError(t, err)
+	require.Empty(t, fields)
+}
+
 func TestEnterpriseAliasesConflictHTTP400(t *testing.T) {
 	h, key, _ := enterpriseAliasFixture()
 	r := gin.New()
@@ -100,6 +115,10 @@ func TestEnterpriseAliasesConflictHTTP400(t *testing.T) {
 		c.Set(string(middleware.ContextKeyAPIKey), key)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: key.UserID})
 		c.Next()
+		if _, duplicate := middleware.GetIngressRejectReason(c); !duplicate {
+			require.Equal(t, "claude-opus-5-5", c.GetString(opsModelKey))
+			require.True(t, c.GetBool(opsStreamKey))
+		}
 	}, middleware.RejectConflictingRequestFields(), middleware.EnterpriseMessagesCompatibility())
 	r.POST("/v1/messages", h.Messages)
 	for _, fields := range []string{
@@ -113,7 +132,7 @@ func TestEnterpriseAliasesConflictHTTP400(t *testing.T) {
 		`"max_output_tokens":64,"safeguards":{}`,
 		`"max_output_tokens":64,"output_config":{"Effort":"high"},"reasoning_effort":"low"`,
 	} {
-		body := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"test"}],` + fields + `}`)
+		body := []byte(`{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"test"}],` + fields + `}`)
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body)))
 		require.Equal(t, 400, rec.Code, fields)

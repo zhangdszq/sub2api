@@ -110,6 +110,7 @@ type gatewayRequestBodyState struct {
 	maxTokens                                                  int
 	protocol                                                   string
 	anthropicTopLevelErr                                       error
+	anthropicAliasCandidate                                    bool
 	systemRange, messagesRange, inputRange                     jsonRange
 	fingerprint                                                uint64
 }
@@ -202,7 +203,8 @@ func clearGatewayRequestRanges(parsed *ParsedRequest) {
 // gjson.Get("metadata.user_id") 下取到 "u"，这里以 Exists() 作为「还没取到」的判据
 // 复现该重试行为。
 type gatewayRequestRootFields struct {
-	anthropicTopLevelErr error
+	anthropicTopLevelErr    error
+	anthropicAliasCandidate bool
 
 	model          gjson.Result
 	stream         gjson.Result
@@ -240,6 +242,12 @@ func scanGatewayRequestRoot(body []byte, protocol string) gatewayRequestRootFiel
 			f.anthropicTopLevelErr = validateAnthropicMessageFieldName(key.Str)
 		}
 		switch key.Str {
+		case "max_completion_tokens", "max_output_tokens", "stop", "reasoning_effort", "response_format", "output_format":
+			f.anthropicAliasCandidate = checkAnthropicFields
+		case "tool_choice":
+			if checkAnthropicFields && value.Type == gjson.String {
+				f.anthropicAliasCandidate = true
+			}
 		case "model":
 			if !f.model.Exists() {
 				f.model = value
@@ -418,7 +426,14 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 
 	setGatewayRequestRangesFromFields(parsed, protocol, fields)
 	parsed.saveBodyState(fields.anthropicTopLevelErr)
+	parsed.Body.parsed.anthropicAliasCandidate = fields.anthropicAliasCandidate
 	return nil
+}
+
+// HasAnthropicMessageAliases uses decoded top-level keys from the same scan
+// as ingress validation. Quoted names in prompts and tool schemas do not count.
+func (p *ParsedRequest) HasAnthropicMessageAliases() bool {
+	return p != nil && p.Body != nil && p.Body.parsed != nil && p.Body.parsed.anthropicAliasCandidate
 }
 
 func refreshGatewayRequestRanges(parsed *ParsedRequest, protocol string) error {

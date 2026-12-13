@@ -178,6 +178,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	aliasFields, err := h.rectifyEnterpriseMessageAliases(c, apiKey, parsedReq)
 	if err != nil {
+		setOpsRequestContext(c, reqModel, reqStream)
+		setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
 		reqLog.Info("gateway.messages_alias_rejected", zap.String("model", reqModel))
 		service.EmitAnyTokenLocalValidationError(c, apiKey, reqModel, service.AnyTokenRequestMessages)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -254,7 +256,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Unable to resolve fallback group")
 		return
 	} else if err != nil {
-		reqLog.Warn("gateway.messages_unknown_top_level_field", zap.Error(err))
+		reqLog.Warn("gateway.messages_unknown_top_level_field", zap.Error(err), zap.Int("body_bytes", len(body)))
 		service.EmitAnyTokenLocalValidationError(c, apiKey, reqModel, service.AnyTokenRequestMessages)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return

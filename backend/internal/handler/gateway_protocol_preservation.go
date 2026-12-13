@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 func resolveMessagesTargetPlatform(c *gin.Context, key *service.APIKey) string {
@@ -32,20 +30,13 @@ func resolveMessagesTargetPlatform(c *gin.Context, key *service.APIKey) string {
 // Only the native Anthropic path preserves client fields and skips budget
 // and signature retries. Keep the account's normal transport unchanged.
 func (h *GatewayHandler) rectifyEnterpriseMessageAliases(c *gin.Context, key *service.APIKey, parsed *service.ParsedRequest) ([]string, error) {
-	if h.cfg == nil || !h.cfg.Gateway.EnterpriseMessagesAliases || h.settingService == nil ||
+	if h.cfg == nil || !h.cfg.Gateway.EnterpriseMessagesAliases || h.settingService == nil || !parsed.HasAnthropicMessageAliases() ||
 		c.Request.Method != http.MethodPost || c.Request.URL.EscapedPath() != "/v1/messages" ||
 		(!claude.IsOpus55(parsed.Model) && !claude.IsSonnet55(parsed.Model)) ||
 		resolveMessagesTargetPlatform(c, key) != service.PlatformAnthropic {
 		return nil, nil
 	}
 	body := parsed.Body.Bytes()
-	// The parser already recorded unknown top-level fields. Avoid scanning
-	// ordinary requests for aliases or fetching settings on that hot path.
-	if service.ValidateParsedAnthropicMessagesTopLevelFields(parsed) == nil &&
-		!bytes.Contains(body, []byte(`"output_format"`)) &&
-		(!bytes.Contains(body, []byte(`"tool_choice"`)) || gjson.GetBytes(body, "tool_choice").Type != gjson.String) {
-		return nil, nil
-	}
 	clean, fields, err := middleware2.RectifyEnterpriseMessagesAliases(key, body, c.Request.Header)
 	if err == nil && len(fields) == 0 {
 		return nil, nil

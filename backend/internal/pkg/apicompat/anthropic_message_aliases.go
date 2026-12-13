@@ -1,6 +1,7 @@
 package apicompat
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -144,12 +145,27 @@ func RectifyAnthropicMessageAliases(body []byte, legacySchema bool) ([]byte, []s
 
 func setAlias(body []byte, path string, raw []byte) ([]byte, error) {
 	if original := gjson.GetBytes(body, path); original.Exists() {
-		if !anthropicSchemaJSONEqual([]byte(original.Raw), raw) {
+		if !equivalentAlias(path, original, raw) {
 			return nil, fmt.Errorf("conflicting values for %s and its alias", path)
 		}
 		return body, nil
 	}
 	return sjson.SetRawBytes(body, path, raw)
+}
+
+// JSON escape spelling can differ between the canonical field and its alias.
+// Keep the caller's canonical bytes, and keep schema order and numbers exact.
+func equivalentAlias(path string, original gjson.Result, raw []byte) bool {
+	switch path {
+	case "output_config.effort":
+		return original.Type == gjson.String && original.Str == gjson.ParseBytes(raw).Str
+	case "stop_sequences":
+		var native, alias []string
+		return json.Unmarshal([]byte(original.Raw), &native) == nil &&
+			json.Unmarshal(raw, &alias) == nil && slices.Equal(native, alias)
+	default:
+		return anthropicSchemaJSONEqual([]byte(original.Raw), raw)
+	}
 }
 
 func wrapStopSequences(stop gjson.Result) ([]byte, error) {
