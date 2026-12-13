@@ -1,0 +1,89 @@
+package middleware
+
+import (
+	"io"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+const enterpriseBody = `{"model":"claude-opus-5-5","max_tokens":32000,"shared_space_id":"scope","uid":"","version":"1.0","messages":[{"role":"user","content":"test"}],"metadata":{"uid":"inside","version":2}}`
+const cleanedEnterpriseBody = `{"model":"claude-opus-5-5","max_tokens":32000,"messages":[{"role":"user","content":"test"}],"metadata":{"uid":"inside","version":2}}`
+
+func TestEnterpriseCompatibilityNormalScheduling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, email, path, method string
+		user, key, group          int64
+		restricted, want          bool
+	}{
+		{"original", "org-a@enterprise.anytoken.internal", "/v1/messages", "POST", 4, 11, 15, true, true},
+		{"other enterprise", "org-client-99@enterprise.anytoken.internal", "/v1/messages?beta=true", "POST", 68, 89, 5, true, true},
+		{"personal", "personal@example.org", "/v1/messages", "POST", 4, 11, 15, true, false},
+		{"similar domain", "org-a@enterprise.anytoken.internal.invalid", "/v1/messages", "POST", 4, 11, 15, true, false},
+		{"unrestricted", "org-a@enterprise.anytoken.internal", "/v1/messages", "POST", 4, 11, 15, false, false},
+		{"token count", "org-a@enterprise.anytoken.internal", "/v1/messages/count_tokens", "POST", 4, 11, 15, true, false},
+		{"other method", "org-a@enterprise.anytoken.internal", "/v1/messages", "PUT", 4, 11, 15, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := &service.APIKey{ID: tc.key, UserID: tc.user, GroupID: &tc.group, User: &service.User{ID: tc.user, Email: tc.email, RestrictPublicGroups: tc.restricted}}
+			r := gin.New()
+			r.Use(func(c *gin.Context) { c.Set(string(ContextKeyAPIKey), key); c.Next() })
+			r.Use(RejectConflictingRequestFields())
+			var original []byte
+			r.Use(func(c *gin.Context) { original = c.Request.Body.(*httputil.PrereadBody).Bytes(); c.Next() })
+			r.Use(EnterpriseMessagesCompatibility())
+			r.Any("/*route", func(c *gin.Context) {
+				got, err := io.ReadAll(c.Request.Body)
+				require.NoError(t, err)
+				expected := enterpriseBody
+				if tc.want {
+					expected = cleanedEnterpriseBody
+				}
+				require.Equal(t, expected, string(got))
+				require.Equal(t, enterpriseBody, string(original))
+				require.EqualValues(t, len(got), c.Request.ContentLength)
+				require.Equal(t, strconv.Itoa(len(got)), c.Request.Header.Get("Content-Length"))
+				actual, _ := GetAPIKeyFromContext(c)
+				require.Same(t, key, actual)
+				c.Status(200)
+			})
+			// More than ten consecutive requests must not need a Redis admission or a pinned upstream.
+			for i := 0; i < 12; i++ {
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(enterpriseBody))
+				req.Header.Set("Content-Type", "application/json")
+				r.ServeHTTP(w, req)
+				require.Equal(t, 200, w.Code)
+			}
+			if tc.want {
+				w := httptest.NewRecorder()
+				duplicate := strings.Replace(enterpriseBody, `"version":`, `"version":"2.0","version":`, 1)
+				r.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(duplicate)))
+				require.Equal(t, 400, w.Code)
+			}
+		})
+	}
+}
+
+func TestEnterpriseCompatibilityPreservesStrictBoundaries(t *testing.T) {
+	replace := func(a, b string) string { return strings.Replace(enterpriseBody, a, b, 1) }
+	require.Equal(t, cleanedEnterpriseBody, string(compatibleMessagesBody([]byte(replace(`"uid":"","version":"1.0",`, "")))))
+	large := replace("test", strings.Repeat("x", 512*1024-len(enterpriseBody)+4))
+	require.NotNil(t, compatibleMessagesBody([]byte(large)))
+	for _, input := range []string{
+		large + " ", enterpriseBody[:len(enterpriseBody)-1],
+		replace(`"shared_space_id":"scope",`, ""), replace("claude-opus-5-5", "other"),
+		replace("32000", "32001"), replace("32000", "0"), replace("32000", "1.5"), replace("32000", `"32000"`),
+		replace(`"uid":""`, `"uid":null`), replace(`"uid":""`, `"uid":" "`), replace(`"uid":""`, `"uid":"client"`),
+		replace(`"version":`, `"unknown":1,"version":`), replace(`"uid":`, `"uid":"","uid":`),
+	} {
+		require.Nil(t, compatibleMessagesBody([]byte(input)))
+	}
+}

@@ -215,6 +215,7 @@ func RegisterGatewayRoutes(
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
 	gateway.Use(groupModelAllowlist)
 	gateway.Use(rejectConflictingFields)
+	gateway.Use(middleware.EnterpriseMessagesCompatibility())
 	gateway.Use(listedClaudeModel)
 	gateway.Use(compositeTarget)
 	gateway.Use(requireGroupAnthropic)
