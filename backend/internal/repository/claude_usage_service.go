@@ -72,6 +72,9 @@ func (s *claudeUsageService) FetchUsageWithOptions(ctx context.Context, opts *se
 	if opts.TLSProfile != nil && s.httpUpstream != nil {
 		resp, err = s.httpUpstream.DoWithTLS(req, opts.ProxyURL, opts.AccountID, 0, opts.TLSProfile)
 		if err != nil {
+			if service.IsUpstreamTransportFailure(err) {
+				return nil, service.NewUsageTransportError(err)
+			}
 			return nil, fmt.Errorf("request with TLS fingerprint failed: %w", err)
 		}
 	} else {
@@ -88,6 +91,10 @@ func (s *claudeUsageService) FetchUsageWithOptions(ctx context.Context, opts *se
 
 		resp, err = client.Do(req)
 		if err != nil {
+			// 代理/网络失败按用量接口契约返回 502 UPSTREAM_TRANSPORT_ERROR，控制面据此判定代理故障。
+			if service.IsUpstreamTransportFailure(err) {
+				return nil, service.NewUsageTransportError(err)
+			}
 			return nil, fmt.Errorf("request failed: %w", err)
 		}
 	}

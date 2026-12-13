@@ -398,6 +398,10 @@ func batchUsageErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
+	// 传输层失败与单账号接口使用同一文案（固定前缀 + 原始错误），便于控制面统一识别代理故障。
+	if msg, ok := usageTransportErrorMessage(err); ok {
+		return msg
+	}
 	return err.Error()
 }
 
@@ -848,10 +852,14 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 				}
 			}
 		} else {
-			if updates, err := s.probeOpenAICodexSnapshot(ctx, account); err == nil && hasOpenAIQuotaObservation(updates) {
+			updates, err := s.probeOpenAICodexSnapshot(ctx, account)
+			if err == nil && hasOpenAIQuotaObservation(updates) {
 				mergeAccountExtra(account, updates)
 				applyExtraToUsage(usage, account.Extra, now)
 				usage.Source = "active"
+			} else if _, isTransport := usageTransportErrorMessage(err); isTransport {
+				// 代理/网络失败不能伪装成"额度刷新失败"的软错误：按用量接口契约返回 502。
+				return nil, err
 			}
 		}
 		if usage.Source != "active" {
@@ -1010,6 +1018,9 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if IsUpstreamTransportFailure(err) {
+			return nil, NewUsageTransportError(err)
+		}
 		return nil, fmt.Errorf("openai codex probe request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
