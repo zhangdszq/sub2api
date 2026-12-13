@@ -23,6 +23,18 @@ func NewAntigravityOAuthService(proxyRepo ProxyRepository) *AntigravityOAuthServ
 	}
 }
 
+// WithSessionStore 替换授权会话存储（如 Redis 共享存储，使生成链接与换码可落在不同实例、
+// 重启后仍可换码）。Redis 装配留在 Wire provider 中，本包不直接依赖 go-redis（depguard）。
+func (s *AntigravityOAuthService) WithSessionStore(store *antigravity.SessionStore) *AntigravityOAuthService {
+	if s != nil && store != nil {
+		if s.sessionStore != nil {
+			s.sessionStore.Stop()
+		}
+		s.sessionStore = store
+	}
+	return s
+}
+
 // AntigravityAuthURLResult is the result of generating an authorization URL
 type AntigravityAuthURLResult struct {
 	AuthURL   string `json:"auth_url"`

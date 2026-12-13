@@ -11,6 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/redissession"
+	"github.com/redis/go-redis/v9"
 )
 
 // OpenAI OAuth Constants (from CRS project - Codex CLI client)
@@ -49,12 +52,14 @@ type OAuthSession struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-// SessionStore manages OAuth sessions in memory
+// SessionStore manages OAuth sessions in memory, optionally mirrored to Redis
+// (see NewRedisSessionStore).
 type SessionStore struct {
 	mu       sync.RWMutex
 	sessions map[string]*OAuthSession
 	stopOnce sync.Once
 	stopCh   chan struct{}
+	remote   *redissession.Mirror[OAuthSession]
 }
 
 // NewSessionStore creates a new session store
@@ -68,8 +73,19 @@ func NewSessionStore() *SessionStore {
 	return store
 }
 
+// NewRedisSessionStore creates a store backed by Redis (key prefix
+// oauth:session:openai:, TTL 30 minutes) so a code exchange succeeds on any
+// instance and across restarts. When Redis is unavailable it falls back to
+// process memory and logs a warning. A nil client behaves like NewSessionStore.
+func NewRedisSessionStore(rdb *redis.Client) *SessionStore {
+	store := NewSessionStore()
+	store.remote = redissession.NewMirror[OAuthSession](rdb, "oauth:session:openai", SessionTTL, "openai")
+	return store
+}
+
 // Set stores a session
 func (s *SessionStore) Set(sessionID string, session *OAuthSession) {
+	s.remote.Save(sessionID, session)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessions[sessionID] = session
@@ -77,6 +93,12 @@ func (s *SessionStore) Set(sessionID string, session *OAuthSession) {
 
 // Get retrieves a session
 func (s *SessionStore) Get(sessionID string) (*OAuthSession, bool) {
+	if session, found, useLocal := s.remote.Load(sessionID); !useLocal {
+		if !found || time.Since(session.CreatedAt) > SessionTTL {
+			return nil, false
+		}
+		return session, true
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	session, ok := s.sessions[sessionID]
@@ -92,6 +114,7 @@ func (s *SessionStore) Get(sessionID string) (*OAuthSession, bool) {
 
 // Delete removes a session
 func (s *SessionStore) Delete(sessionID string) {
+	s.remote.Delete(sessionID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sessions, sessionID)
