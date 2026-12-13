@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,6 +58,29 @@ func TestRollingVisibleText(t *testing.T) {
 	require.NotContains(t, c.Reply, "sk-")
 	out, _ := json.Marshal(c)
 	require.NotContains(t, string(out), "hidden")
+}
+
+func TestRollingKeepsLargeVisibleTextAndMarksOversize(t *testing.T) {
+	large := strings.Repeat("abc中文", 40000)
+	input, err := json.Marshal(map[string]any{"messages": []any{map[string]any{"role": "user", "content": large}}})
+	require.NoError(t, err)
+	c, _ := extractConversation(&capture{input: input})
+	require.False(t, c.Partial)
+	require.Equal(t, large, c.Messages[0].Text)
+
+	oversize := strings.Repeat("中", bodyLimit/3+1)
+	input, err = json.Marshal(map[string]any{"messages": []any{map[string]any{"role": "user", "content": oversize}}})
+	require.NoError(t, err)
+	c, _ = extractConversation(&capture{input: input})
+	require.True(t, c.Partial)
+	require.Contains(t, c.Reasons, "request_text_limit")
+	require.LessOrEqual(t, len(c.Messages[0].Text), bodyLimit)
+	require.True(t, strings.HasPrefix(oversize, c.Messages[0].Text))
+
+	c, _ = extractConversation(&capture{Interrupted: true, Partial: true})
+	require.True(t, c.Partial)
+	require.Contains(t, c.Reasons, "request_unavailable")
+	require.Contains(t, c.Reasons, "response_interrupted")
 }
 func TestRollingRetentionAndSwitchFence(t *testing.T) {
 	srv := miniredis.RunT(t)

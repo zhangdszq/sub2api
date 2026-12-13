@@ -16,6 +16,7 @@ type conversation struct {
 	Messages []message `json:"messages"`
 	Reply    string    `json:"reply"`
 	Partial  bool      `json:"partial"`
+	Reasons  []string  `json:"partial_reasons,omitempty"`
 }
 
 func object(v any) map[string]any { m, _ := v.(map[string]any); return m }
@@ -97,8 +98,18 @@ func scrubText(s string, budget int) (string, bool) {
 }
 func extractConversation(r *capture) (conversation, string) {
 	c := conversation{Messages: []message{}, Partial: r.Partial || r.Interrupted || r.input == nil}
+	if r.input == nil {
+		c.Reasons = append(c.Reasons, "request_unavailable")
+	}
+	if r.Partial {
+		c.Reasons = append(c.Reasons, "response_capture_limit")
+	}
+	if r.Interrupted {
+		c.Reasons = append(c.Reasons, "response_interrupted")
+	}
 	req := object(decode(r.input))
-	budget := 64 << 10
+	// Bound the total visible request to the existing captured request limit.
+	budget := bodyLimit
 	add := func(role, text string) {
 		if role == "model" {
 			role = "assistant"
@@ -108,11 +119,15 @@ func extractConversation(r *capture) (conversation, string) {
 		}
 		if budget <= 0 || len(c.Messages) >= 128 {
 			c.Partial = true
+			if !strings.Contains(strings.Join(c.Reasons, ","), "message_limit") {
+				c.Reasons = append(c.Reasons, "message_limit")
+			}
 			return
 		}
 		t, cut := scrubText(text, budget)
 		if cut {
 			c.Partial = true
+			c.Reasons = append(c.Reasons, "request_text_limit")
 		}
 		budget -= len(t)
 		c.Messages = append(c.Messages, message{role, t})
@@ -156,8 +171,11 @@ func extractConversation(r *capture) (conversation, string) {
 		reply.WriteString(responseText(decode(r.output)))
 	}
 	var cut bool
-	c.Reply, cut = scrubText(reply.String(), 64<<10)
+	c.Reply, cut = scrubText(reply.String(), replyLimit)
 	c.Partial = c.Partial || cut
+	if cut {
+		c.Reasons = append(c.Reasons, "response_text_limit")
+	}
 	model, _ := scrubText(str(req["model"]), 128)
 	return c, model
 }

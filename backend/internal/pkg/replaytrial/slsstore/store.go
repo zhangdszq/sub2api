@@ -3,6 +3,7 @@ package slsstore
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"time"
@@ -15,6 +16,9 @@ const (
 	Project  = "anytoken"
 	Logstore = "conversation-replay"
 	endpoint = "https://ap-southeast-1-intranet.log.aliyuncs.com"
+	// SLS limits a single field value to 1 MB. Keep a margin for transport.
+	chunkSize = 512 << 10
+	maxChunks = 8
 )
 
 type instanceRole struct{ provider credentials.Credential }
@@ -60,6 +64,10 @@ func NewClient() (sls.ClientInterface, error) {
 }
 
 func Put(client sls.ClientInterface, started time.Time, fields map[string]string) error {
+	fields, err := chunkFields(fields)
+	if err != nil {
+		return err
+	}
 	stamp := uint32(started.Unix())
 	entry := &sls.Log{Time: &stamp}
 	for k, v := range fields {
@@ -69,4 +77,30 @@ func Put(client sls.ClientInterface, started time.Time, fields map[string]string
 	// resolve its existing UUID detail URLs without indexing the ciphertext.
 	topic := fields["replay_id"]
 	return client.PutLogs(Project, Logstore, &sls.LogGroup{Topic: &topic, Logs: []*sls.Log{entry}})
+}
+
+// Keep old-format small records readable while storing larger ciphertext in
+// bounded fields. A single LogGroup remains the atomic unit of publication.
+func chunkFields(fields map[string]string) (map[string]string, error) {
+	data := fields["data"]
+	if len(data) <= chunkSize {
+		return fields, nil
+	}
+	count := (len(data) + chunkSize - 1) / chunkSize
+	if count > maxChunks {
+		return nil, errors.New("encrypted replay exceeds SLS record limit")
+	}
+	out := make(map[string]string, len(fields)+count)
+	for k, v := range fields {
+		if k != "data" {
+			out[k] = v
+		}
+	}
+	out["data_parts"] = fmt.Sprint(count)
+	for i := 0; i < count; i++ {
+		start := i * chunkSize
+		end := min(start+chunkSize, len(data))
+		out[fmt.Sprintf("data_%03d", i)] = data[start:end]
+	}
+	return out, nil
 }
