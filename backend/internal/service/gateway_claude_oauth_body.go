@@ -477,7 +477,7 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 
 	var fp *Fingerprint
 	if s.identityService != nil && c != nil && c.Request != nil {
-		if resolvedFP, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header); err == nil && resolvedFP != nil {
+		if resolvedFP, err := s.identityService.GetOrCreateFingerprint(ctx, account, c.Request.Header); err == nil && resolvedFP != nil {
 			fp = resolvedFP
 			mimicMPT := false
 			if s.settingService != nil {

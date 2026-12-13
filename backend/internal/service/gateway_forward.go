@@ -313,7 +313,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 		var fp *Fingerprint
 		if s.identityService != nil && c != nil {
-			resolvedFP, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header)
+			resolvedFP, err := s.identityService.GetOrCreateFingerprint(ctx, account, c.Request.Header)
 			if err == nil && resolvedFP != nil {
 				fp = resolvedFP
 				// metadata 透传开启时跳过 metadata 注入

@@ -590,7 +590,7 @@ func TestFloorClaudeCLIStainlessVersions(t *testing.T) {
 			UpdatedAt:               time.Now().Unix(),
 		}}
 		svc := NewIdentityService(cache)
-		fp, err := svc.GetOrCreateFingerprint(context.Background(), 101, http.Header{})
+		fp, err := svc.GetOrCreateFingerprint(context.Background(), &Account{ID: 101}, http.Header{})
 		require.NoError(t, err)
 		require.Equal(t, defaultStainlessPackageVersionFloor, fp.StainlessPackageVersion)
 		require.Equal(t, defaultStainlessRuntimeVersionFloor, fp.StainlessRuntimeVersion)
@@ -627,7 +627,7 @@ func TestFloorClaudeCLIStainlessVersions(t *testing.T) {
 		h.Set("X-Stainless-Package-Version", "0.70.0")
 		h.Set("X-Stainless-Runtime", "node")
 		h.Set("X-Stainless-Runtime-Version", "v22.11.0")
-		fp, err := svc.GetOrCreateFingerprint(context.Background(), 102, h)
+		fp, err := svc.GetOrCreateFingerprint(context.Background(), &Account{ID: 102}, h)
 		require.NoError(t, err)
 		require.Equal(t, defaultStainlessPackageVersionFloor, fp.StainlessPackageVersion)
 		require.Equal(t, defaultStainlessRuntimeVersionFloor, fp.StainlessRuntimeVersion)
