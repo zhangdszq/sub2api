@@ -110,33 +110,49 @@ func extractConversation(r *capture) (conversation, string) {
 	req := object(decode(r.input))
 	// Bound the total visible request to the existing captured request limit.
 	budget := bodyLimit
+	stopped := false
+	stop := func(reason string) {
+		stopped = true
+		c.Partial = true
+		c.Reasons = append(c.Reasons, reason)
+	}
 	add := func(role, text string) {
 		if role == "model" {
 			role = "assistant"
 		}
-		if (role != "user" && role != "assistant") || text == "" {
+		if stopped || (role != "user" && role != "assistant") || text == "" {
 			return
 		}
-		if budget <= 0 || len(c.Messages) >= 128 {
-			c.Partial = true
-			if !strings.Contains(strings.Join(c.Reasons, ","), "message_limit") {
-				c.Reasons = append(c.Reasons, "message_limit")
-			}
+		if len(c.Messages) >= 128 {
+			stop("message_limit")
+			return
+		}
+		if budget == 0 {
+			stop("request_text_limit")
 			return
 		}
 		t, cut := scrubText(text, budget)
 		if cut {
-			c.Partial = true
-			c.Reasons = append(c.Reasons, "request_text_limit")
+			// A UTF-8 boundary can leave spare bytes. Keep a contiguous prefix
+			// instead of filling the gap with later, shorter messages.
+			stop("request_text_limit")
 		}
-		budget -= len(t)
-		c.Messages = append(c.Messages, message{role, t})
+		if t != "" {
+			budget -= len(t)
+			c.Messages = append(c.Messages, message{role, t})
+		}
 	}
 	for _, field := range []string{"messages", "input", "contents"} {
+		if stopped {
+			break
+		}
 		if field == "input" {
 			add("user", str(req[field]))
 		}
 		for _, item := range array(req[field]) {
+			if stopped {
+				break
+			}
 			p := object(item)
 			role := str(p["role"])
 			if field == "contents" {
