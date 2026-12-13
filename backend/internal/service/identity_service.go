@@ -384,10 +384,17 @@ func applySourceOSToNewFingerprint(fp *Fingerprint, account *Account) {
 // maxSourceOSHeaderValueLength 限制控制面下发的 OS/Arch 取值长度（真实值形如 MacOS / arm64）。
 const maxSourceOSHeaderValueLength = 64
 
+// sourceOSConfirmedExtraKey 由控制面在运营人员明确登记来源系统时写入。旧版控制面曾按数据库默认值
+// （macos-arm64）给所有账号写过 header_overrides，没有这个标记的覆盖一律忽略，避免把存量账号的新指纹钉成 macOS。
+const sourceOSConfirmedExtraKey = "anytoken_source_os_confirmed"
+
 // fingerprintSourceOSArch 读取账号 extra.header_overrides 中的 x-stainless-os / x-stainless-arch
-// （键名不区分大小写）。非 Anthropic OAuth / setup-token 账号、缺失或取值非法时返回空串。
+// （键名不区分大小写）。非 Anthropic OAuth / setup-token 账号、来源系统未经确认、缺失或取值非法时返回空串。
 func fingerprintSourceOSArch(account *Account) (osName, arch string) {
 	if account == nil || !account.IsAnthropicOAuthOrSetupToken() || account.Extra == nil {
+		return "", ""
+	}
+	if confirmed, _ := account.Extra[sourceOSConfirmedExtraKey].(bool); !confirmed {
 		return "", ""
 	}
 	for key, value := range stringMappingFromRaw(account.Extra[credKeyHeaderOverrides]) {

@@ -26,8 +26,9 @@ func macClientHeaders(ua string) http.Header {
 func controlPlaneExtra(t *testing.T, osName, arch string) map[string]any {
 	t.Helper()
 	raw, err := json.Marshal(map[string]any{
-		"anytoken_source_os": "windows-x64",
-		"header_overrides":   map[string]string{"x-stainless-os": osName, "x-stainless-arch": arch},
+		"anytoken_source_os":           "windows-x64",
+		"anytoken_source_os_confirmed": true,
+		"header_overrides":             map[string]string{"x-stainless-os": osName, "x-stainless-arch": arch},
 	})
 	require.NoError(t, err)
 	var extra map[string]any
@@ -67,10 +68,29 @@ func TestGetOrCreateFingerprint_SourceOSOnlyForAnthropicOAuthAccounts(t *testing
 	}
 }
 
+func TestFingerprintSourceOSArch_IgnoresOverridesWithoutConfirmation(t *testing.T) {
+	// 旧版控制面按默认值写入、没有确认标记的覆盖。
+	legacy := controlPlaneExtra(t, "MacOS", "arm64")
+	delete(legacy, "anytoken_source_os_confirmed")
+	account := &Account{ID: 5, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: legacy}
+	osName, arch := fingerprintSourceOSArch(account)
+	require.Empty(t, osName)
+	require.Empty(t, arch)
+
+	svc := NewIdentityService(&stubIdentityCache{})
+	headers := macClientHeaders("claude-cli/2.9.0 (external, cli)")
+	headers.Set("X-Stainless-OS", "Windows")
+	headers.Set("X-Stainless-Arch", "x64")
+	fp, err := svc.GetOrCreateFingerprint(context.Background(), account, headers)
+	require.NoError(t, err)
+	require.Equal(t, "Windows", fp.StainlessOS, "unconfirmed overrides leave the client's OS in place")
+}
+
 func TestFingerprintSourceOSArch_IgnoresInvalidValuesAndMatchesKeysCaseInsensitively(t *testing.T) {
 	t.Parallel()
 	account := &Account{Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{
-		"header_overrides": map[string]any{"X-Stainless-OS": " Linux ", "x-stainless-arch": "arm64\r\nX-Evil: 1"},
+		"anytoken_source_os_confirmed": true,
+		"header_overrides":             map[string]any{"X-Stainless-OS": " Linux ", "x-stainless-arch": "arm64\r\nX-Evil: 1"},
 	}}
 	osName, arch := fingerprintSourceOSArch(account)
 	require.Equal(t, "Linux", osName)
