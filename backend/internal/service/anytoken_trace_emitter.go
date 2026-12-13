@@ -555,6 +555,10 @@ type AnyTokenTracePayload struct {
 
 	GatewayValidationRejected bool   `json:"gateway_validation_rejected,omitempty"`
 	RequestKind               string `json:"request_kind,omitempty"`
+
+	// CrossPoolOverflow 表示服务账号来自 Key 的溢出分组（OverflowGroupID），见 applyCrossPoolOverflow。
+	CrossPoolOverflow bool  `json:"cross_pool_overflow"`
+	OverflowGroupID   int64 `json:"overflow_group_id,omitempty"`
 }
 
 type anyTokenTraceEmitter struct {
@@ -913,6 +917,7 @@ func EmitAnyTokenErrorTraceWithSticky(
 	}
 	applyStickyTraceMetaToPayload(&payload, stickyBoundAccountID, stickyHonored)
 	applyRelaySourceToTracePayload(&payload, relaySource)
+	payload.applyCrossPoolOverflow(apiKey, account)
 	e.enqueueErrorTrace(payload)
 }
 
@@ -1338,6 +1343,7 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 		applyStickyTraceMetaToPayload(&payload, meta.StickyBoundAccountID, meta.StickyHonored)
 	}
 	applyRelaySourceToTracePayload(&payload, AnyTokenTraceRelaySourceFromContext(ctx))
+	payload.applyCrossPoolOverflow(u.APIKey, u.Account)
 	return payload
 }
 

@@ -698,6 +698,10 @@ type AccountSelectionResult struct {
 	WaitPlan             *AccountWaitPlan // nil means no wait allowed
 	StickyBoundAccountID int64            // Sub2API account ID bound in sticky cache before selection (0 if cold start)
 	StickyHonored        bool             // True when StickyBoundAccountID > 0 && Account.ID == StickyBoundAccountID
+	// CrossPoolOverflow 标记账号来自 Key 的溢出分组（自身分组选不到可用账号后再选一次）；
+	// 此时 OverflowGroupID 为溢出分组 ID，且不会为该账号建立粘性会话绑定。
+	CrossPoolOverflow bool
+	OverflowGroupID   int64
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
@@ -1206,7 +1210,7 @@ func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, 
 
 // BindStickySessionWithTTL sets session -> account binding with a custom TTL.
 func (s *GatewayService) BindStickySessionWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
-	if sessionHash == "" || accountID <= 0 || s.cache == nil {
+	if sessionHash == "" || accountID <= 0 || s.cache == nil || stickyBindingSuppressed(ctx, accountID) {
 		return nil
 	}
 	if ttl <= 0 {
@@ -1238,7 +1242,7 @@ func (s *GatewayService) BindStickySessionUnlessReboundWithTTL(ctx context.Conte
 }
 
 func (s *GatewayService) compareAndBindStickySessionWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error) {
-	if sessionHash == "" || accountID <= 0 || s.cache == nil {
+	if sessionHash == "" || accountID <= 0 || s.cache == nil || stickyBindingSuppressed(ctx, accountID) {
 		return false, nil
 	}
 	if ttl <= 0 {
@@ -1261,7 +1265,7 @@ func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Conte
 // BindStickySessionAfterProfitAdmissionWithTTL is the per-account TTL variant
 // of BindStickySessionAfterProfitAdmission.
 func (s *GatewayService) BindStickySessionAfterProfitAdmissionWithTTL(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
-	if sessionHash == "" || accountID <= 0 || s.cache == nil {
+	if sessionHash == "" || accountID <= 0 || s.cache == nil || stickyBindingSuppressed(ctx, accountID) {
 		return nil
 	}
 	if ttl <= 0 {

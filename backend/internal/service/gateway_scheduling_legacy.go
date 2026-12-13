@@ -32,6 +32,7 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 		}
 		if modelRoutingAppliesToPlatform(platform, routeGroup.Platform) {
 			routeIDs, strictRoute = routeGroup.schedulingModelRoute(model)
+			strictRoute = strictRoute || (isCrossPoolOverflowPass(ctx) && len(routeIDs) > 0)
 			if strictRoute && len(routeIDs) == 0 {
 				return nil, ErrNoAvailableAccounts
 			}
@@ -87,7 +88,7 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 	}
 
 	var stickyID int64
-	if sessionHash != "" && s.cache != nil {
+	if sessionHash != "" && s.cache != nil && !isCrossPoolOverflowPass(ctx) {
 		stickyID, _ = s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 	}
 	_, stickyRouted := routed[stickyID]
