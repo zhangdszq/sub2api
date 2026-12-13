@@ -119,3 +119,23 @@ func TestAdminService_UpdateGroup_NormalizesAndResetsModelAllowlist(t *testing.T
 	require.False(t, repo.updated.ModelAllowlist.Enabled)
 	require.Empty(t, repo.updated.ModelAllowlist.Models)
 }
+
+// AnyToken 为多号池部门新建 composite 分组时一次性提交 model_routing 与开关；
+// 创建路径若丢掉开关，路由规则会在下一次 PUT 之前整体失效。
+func TestAdminService_CreateGroup_PersistsModelRoutingEnabled(t *testing.T) {
+	repo := &groupRepoStubForAdmin{createID: 53}
+	svc := &adminServiceImpl{groupRepo: repo}
+
+	_, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
+		Name:                "dept-mix-routing-on-create",
+		Platform:            PlatformAnthropic,
+		RateMultiplier:      1,
+		ModelRouting:        map[string][]int64{"claude-fable-5-2": {7, 8}},
+		ModelRoutingEnabled: true,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, repo.created)
+	require.True(t, repo.created.ModelRoutingEnabled)
+	require.Equal(t, []int64{7, 8}, repo.created.ModelRouting["claude-fable-5-2"])
+}
