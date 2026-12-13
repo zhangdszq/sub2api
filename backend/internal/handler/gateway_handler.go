@@ -175,8 +175,21 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	body = parsedReq.Body.Bytes()
 	reqModel := parsedReq.Model
 	reqStream := parsedReq.Stream
-	bindRequestedReasoningEffort(c, body, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
+	aliasFields, err := h.rectifyEnterpriseMessageAliases(c, apiKey, parsedReq)
+	if err != nil {
+		reqLog.Info("gateway.messages_alias_rejected", zap.String("model", reqModel))
+		service.EmitAnyTokenLocalValidationError(c, apiKey, reqModel, service.AnyTokenRequestMessages)
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	if len(aliasFields) != 0 {
+		body = parsedReq.Body.Bytes()
+		defer func() {
+			reqLog.Info("gateway.messages_alias_applied", zap.Strings("fields", aliasFields), zap.Int("status", c.Writer.Status()))
+		}()
+	}
+	bindRequestedReasoningEffort(c, body, reqModel)
 	if policyBody, changed, err := h.applyNativeAnthropicReasoningEffortPolicy(c, apiKey, body); err != nil {
 		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
 		return
@@ -813,6 +826,14 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				continue
 			}
 			account = latest
+			if len(aliasFields) != 0 && !h.gatewayService.PreservesAnthropicProtocol(c.Request.Context(), account) {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				service.EmitAnyTokenLocalValidationError(c, apiKey, reqModel, service.AnyTokenRequestMessages)
+				h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", "Messages aliases require a native Anthropic route", streamStarted)
+				return
+			}
 			selection.Account = latest
 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。

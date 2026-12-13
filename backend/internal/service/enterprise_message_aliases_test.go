@@ -1,0 +1,65 @@
+package service
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+// Exercise the real forwarding path against an in-memory upstream. Both the
+// signature and budget rectifiers are enabled in the fixture.
+func TestMessageAliasesNativeWire(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, response string
+		status                int
+	}{
+		{"success", "claude-opus-5-5", `{"id":"msg_fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":1}}`, 200},
+		{"budget", "claude-sonnet-5-5", `{"type":"error","error":{"type":"invalid_request_error","message":"thinking budget_tokens must be >= 1024"}}`, 400},
+		{"signature", "claude-opus-5-5", `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid signature in thinking block"}}`, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &protocolFixtureUpstream{respond: func(_ *http.Request, _ []byte) (*http.Response, error) {
+				return protocolFixtureResponse(tc.status, "application/json", tc.response), nil
+			}}
+			svc, account := newProtocolFixtureService(t, upstream)
+			raw := []byte(`{"model":"` + tc.model + `","max_completion_tokens":64,"system":[{"type":"text","text":"original","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}],"tool_choice":"auto","stop":"END"}`)
+			clean, _, err := apicompat.RectifyAnthropicMessageAliases(raw, false)
+			require.NoError(t, err)
+			canonical := `{"model":"` + tc.model + `","max_tokens":64,"system":[{"type":"text","text":"original","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}],"tool_choice":{"type":"auto"},"stop_sequences":["END"]}`
+			require.JSONEq(t, canonical, string(clean))
+			// Compare to an ordinary request through the same MICRO account.
+			// Its per-request billing attribution varies, its identity and the
+			// customer's prompt must be unchanged.
+			_, _ = protocolFixtureCall(t, svc, account, canonical, "")
+			require.Len(t, upstream.bodies, 1)
+			baseline := upstream.bodies[0]
+			upstream.bodies = nil
+			rec, err := protocolFixtureCall(t, svc, account, string(clean), "")
+			if tc.status == 200 {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			require.Equal(t, tc.status, rec.Code)
+			require.Len(t, upstream.bodies, 1)
+			sent := upstream.bodies[0]
+			for _, field := range []string{"messages", "tools", "thinking", "output_config", "max_tokens", "stop_sequences", "tool_choice"} {
+				require.Equal(t, gjson.GetBytes(baseline, field).Raw, gjson.GetBytes(sent, field).Raw, field)
+				require.Equal(t, gjson.GetBytes(clean, field).Raw, gjson.GetBytes(sent, field).Raw, field)
+			}
+			prefix := gjson.GetBytes(sent, "system").Array()
+			control := gjson.GetBytes(baseline, "system").Array()
+			require.Len(t, control, 3)
+			require.Len(t, prefix, len(control))
+			require.Contains(t, prefix[0].Get("text").Str, "x-anthropic-billing-header:")
+			require.Equal(t, control[1].Raw, prefix[1].Raw)
+			require.Equal(t, control[2].Raw, prefix[2].Raw)
+			require.Equal(t, gjson.GetBytes(raw, "system.0").Raw, prefix[2].Raw)
+			require.Equal(t, "64", gjson.GetBytes(sent, "max_tokens").Raw)
+			require.False(t, gjson.GetBytes(sent, "thinking.budget_tokens").Exists())
+		})
+	}
+}

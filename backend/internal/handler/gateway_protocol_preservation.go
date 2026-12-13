@@ -1,13 +1,17 @@
 package handler
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func resolveMessagesTargetPlatform(c *gin.Context, key *service.APIKey) string {
@@ -23,6 +27,47 @@ func resolveMessagesTargetPlatform(c *gin.Context, key *service.APIKey) string {
 		return key.Group.Platform
 	}
 	return ""
+}
+
+// Only the native Anthropic path preserves client fields and skips budget
+// and signature retries. Keep the account's normal transport unchanged.
+func (h *GatewayHandler) rectifyEnterpriseMessageAliases(c *gin.Context, key *service.APIKey, parsed *service.ParsedRequest) ([]string, error) {
+	if h.cfg == nil || !h.cfg.Gateway.EnterpriseMessagesAliases || h.settingService == nil ||
+		c.Request.Method != http.MethodPost || c.Request.URL.EscapedPath() != "/v1/messages" ||
+		(!claude.IsOpus55(parsed.Model) && !claude.IsSonnet55(parsed.Model)) ||
+		resolveMessagesTargetPlatform(c, key) != service.PlatformAnthropic {
+		return nil, nil
+	}
+	body := parsed.Body.Bytes()
+	// The parser already recorded unknown top-level fields. Avoid scanning
+	// ordinary requests for aliases or fetching settings on that hot path.
+	if service.ValidateParsedAnthropicMessagesTopLevelFields(parsed) == nil &&
+		!bytes.Contains(body, []byte(`"output_format"`)) &&
+		(!bytes.Contains(body, []byte(`"tool_choice"`)) || gjson.GetBytes(body, "tool_choice").Type != gjson.String) {
+		return nil, nil
+	}
+	clean, fields, err := middleware2.RectifyEnterpriseMessagesAliases(key, body, c.Request.Header)
+	if err == nil && len(fields) == 0 {
+		return nil, nil
+	}
+	ctx := c.Request.Context()
+	if !h.gatewayService.NativeAnthropicProtocolForUser(ctx) {
+		return nil, nil
+	}
+	settings, settingsErr := h.settingService.GetRectifierSettings(ctx)
+	if settingsErr != nil || !settings.Enabled {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, conflict := requestmodel.ConflictingField("application/json", clean); conflict {
+		return nil, errors.New("conflicting Messages fields after normalization")
+	}
+	if err := parsed.ReplaceBody(clean); err != nil {
+		return nil, errors.New("invalid normalized Messages request")
+	}
+	return fields, nil
 }
 
 func (h *GatewayHandler) validateMessagesTopLevelFields(c *gin.Context, key *service.APIKey, parsed *service.ParsedRequest, countOnly bool) (fieldErr, routeErr error) {

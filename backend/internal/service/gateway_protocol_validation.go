@@ -182,6 +182,11 @@ func anthropicClientBetaHeader(headers http.Header) string {
 	return strings.Join(anthropicProtocolHeaderValues(headers, "anthropic-beta"), ",")
 }
 
+// HasLegacyStructuredOutputBeta checks for an explicit client opt-in only.
+func HasLegacyStructuredOutputBeta(headers http.Header) bool {
+	return containsBetaToken(anthropicClientBetaHeader(headers), claude.BetaStructuredOutputs)
+}
+
 func anthropicProtocolHeaderValues(headers http.Header, name string) []string {
 	keys := make([]string, 0, 1)
 	for key := range headers {

@@ -1,0 +1,172 @@
+package apicompat
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"unicode/utf8"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+)
+
+// RectifyAnthropicMessageAliases normalizes mixed-protocol fields on an
+// already parsed, duplicate-checked native Messages request. Only edit named
+// paths. Rebuilding through the Chat/Responses bridge would apply token floors,
+// fill in defaults and create thinking blocks. No partial result on error.
+func RectifyAnthropicMessageAliases(body []byte, legacySchema bool) ([]byte, []string, error) {
+	var fields []string
+	// Never turn a missing, zero or malformed limit into a generation budget.
+	// Compare integer literals, avoiding float rounding on malformed input.
+	budget := gjson.GetBytes(body, "max_tokens")
+	for _, name := range []string{"max_completion_tokens", "max_output_tokens"} {
+		alias := gjson.GetBytes(body, name)
+		if !alias.Exists() {
+			continue
+		}
+		if budget.Exists() && budget.Raw != alias.Raw {
+			return nil, nil, errors.New("max_tokens, max_completion_tokens and max_output_tokens must agree")
+		}
+		budget = alias
+		fields = append(fields, name)
+	}
+	stop := gjson.GetBytes(body, "stop")
+	choice := gjson.GetBytes(body, "tool_choice")
+	effort := gjson.GetBytes(body, "reasoning_effort")
+	old := gjson.GetBytes(body, "output_format")
+	format := gjson.GetBytes(body, "response_format")
+	nativeOnly := len(fields) == 0 && !stop.Exists() && choice.Type != gjson.String && !effort.Exists() && !format.Exists()
+	if nativeOnly && (!legacySchema || !old.Exists() || old.Get("type").Str != "json_schema" || !old.Get("schema").IsObject()) {
+		return nil, nil, nil
+	}
+	if !utf8.Valid(body) || !gjson.ValidBytes(body) {
+		return nil, nil, errors.New("invalid Messages JSON")
+	}
+	limit, err := strconv.ParseUint(budget.Raw, 10, 32)
+	if budget.Type != gjson.Number || err != nil || limit < 1 || limit > 32000 {
+		if nativeOnly {
+			return nil, nil, nil
+		}
+		return nil, nil, errors.New("Messages field compatibility requires a positive integer token limit up to 32000")
+	}
+	// sjson defaults to copy-on-write. Preserve the exact raw JSON outside the
+	// individual fields, including prompt, tools, cache_control and thinking.
+	out := body
+	if len(fields) > 0 && !gjson.GetBytes(body, "max_tokens").Exists() {
+		out, err = sjson.SetRawBytes(out, "max_tokens", []byte(budget.Raw))
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if stop.Exists() {
+		raw, err := wrapStopSequences(stop)
+		if err != nil {
+			return nil, nil, err
+		}
+		out, err = setAlias(out, "stop_sequences", raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		fields = append(fields, "stop")
+	}
+	if choice.Type == gjson.String {
+		if choice.Str != "auto" && choice.Str != "none" {
+			return nil, nil, errors.New("unsupported string tool_choice; use auto or none")
+		}
+		converted, err := convertResponsesToAnthropicToolChoice([]byte(choice.Raw))
+		if err != nil {
+			return nil, nil, err
+		}
+		out, err = sjson.SetRawBytes(out, "tool_choice", converted)
+		if err != nil {
+			return nil, nil, err
+		}
+		fields = append(fields, "tool_choice")
+	}
+	if effort.Exists() || format.Exists() || old.Exists() {
+		if cfg := gjson.GetBytes(body, "output_config"); cfg.Exists() && !cfg.IsObject() {
+			return nil, nil, errors.New("output_config must be an object")
+		}
+	}
+	if effort.Exists() {
+		model := gjson.GetBytes(body, "model").Str
+		// Only introduce the lowest supported effort. Higher levels may only
+		// collapse an identical explicit native setting. Never set thinking.type.
+		if effort.Type != gjson.String || !slices.Contains(claude.EffortLevelsForModel(model), effort.Str) ||
+			(effort.Str != "low" && !gjson.GetBytes(body, "output_config.effort").Exists()) {
+			return nil, nil, errors.New("reasoning_effort cannot be mapped without changing the thinking policy")
+		}
+		out, err = setAlias(out, "output_config.effort", []byte(effort.Raw))
+		if err != nil {
+			return nil, nil, err
+		}
+		fields = append(fields, "reasoning_effort")
+	}
+	// Structured outputs add a provider-side prompt. Only migrate an already
+	// active Claude schema, or deduplicate a matching alias. Never unwrap a Chat
+	// json_schema, infer strictness, inject a beta header or introduce a schema.
+	if old.Exists() || format.Exists() {
+		active := gjson.GetBytes(body, "output_config.format").Exists()
+		if !active && !(legacySchema && old.Exists()) {
+			return nil, nil, errors.New("structured output conversion requires an existing native format or explicit legacy beta")
+		}
+		for _, name := range []string{"output_format", "response_format"} {
+			value := gjson.GetBytes(body, name)
+			if !value.Exists() {
+				continue
+			}
+			if !value.IsObject() || value.Get("type").Str != "json_schema" || !value.Get("schema").IsObject() || value.Get("json_schema").Exists() {
+				return nil, nil, errors.New("expected a native json_schema format")
+			}
+			out, err = setAlias(out, "output_config.format", []byte(value.Raw))
+			if err != nil {
+				return nil, nil, err
+			}
+			fields = append(fields, name)
+		}
+	}
+	for _, field := range fields {
+		if field == "tool_choice" {
+			continue
+		}
+		out, err = sjson.DeleteBytes(out, field)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if gjson.GetBytes(out, "max_tokens").Raw != budget.Raw || !gjson.ValidBytes(out) {
+		return nil, nil, errors.New("could not preserve the original token limit")
+	}
+	return out, fields, nil
+}
+
+func setAlias(body []byte, path string, raw []byte) ([]byte, error) {
+	if original := gjson.GetBytes(body, path); original.Exists() {
+		if !anthropicSchemaJSONEqual([]byte(original.Raw), raw) {
+			return nil, fmt.Errorf("conflicting values for %s and its alias", path)
+		}
+		return body, nil
+	}
+	return sjson.SetRawBytes(body, path, raw)
+}
+
+func wrapStopSequences(stop gjson.Result) ([]byte, error) {
+	if stop.Type == gjson.String && stop.Str != "" {
+		return []byte("[" + stop.Raw + "]"), nil
+	}
+	if stop.IsArray() {
+		count := 0
+		valid := true
+		stop.ForEach(func(_, s gjson.Result) bool {
+			count++
+			valid = s.Type == gjson.String && s.Str != ""
+			return valid
+		})
+		if valid && count > 0 {
+			return []byte(stop.Raw), nil
+		}
+	}
+	return nil, errors.New("stop must be a nonempty string or an array of nonempty strings")
+}

@@ -45,11 +45,15 @@ func (s *GatewayService) NativeAnthropicProtocolForUser(ctx context.Context) boo
 	return (trustedRelay || userID > 0) && s.claudeOAuthMinimalSystemEnabled(ctx)
 }
 
+// PreservesAnthropicProtocol checks the actual selected account, including on
+// fallback to a different platform after the initial group was resolved.
+func (s *GatewayService) PreservesAnthropicProtocol(ctx context.Context, account *Account) bool {
+	return account != nil && account.Platform == PlatformAnthropic &&
+		(account.IsOAuth() || account.Type == AccountTypeAPIKey) && s.NativeAnthropicProtocolForUser(ctx)
+}
+
 func (s *GatewayService) nativeAnthropicProtocolContext(ctx context.Context, c *gin.Context, account *Account) context.Context {
-	if account == nil || account.Platform != PlatformAnthropic || (!account.IsOAuth() && account.Type != AccountTypeAPIKey) {
-		return ctx
-	}
-	if !s.NativeAnthropicProtocolForUser(ctx) {
+	if !s.PreservesAnthropicProtocol(ctx, account) {
 		return ctx
 	}
 	if !preserveAnthropicClientSemantics(ctx) {

@@ -1,0 +1,122 @@
+package handler
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func enterpriseAliasFixture() (*GatewayHandler, *service.APIKey, *claudeMicroModelsSettingsRepo) {
+	cfg := &config.Config{}
+	cfg.Gateway.EnterpriseMessagesAliases = true
+	repo := &claudeMicroModelsSettingsRepo{values: map[string]string{}}
+	h := &GatewayHandler{cfg: cfg, gatewayService: &service.GatewayService{}, settingService: service.NewSettingService(repo, cfg)}
+	key := &service.APIKey{ID: 11, UserID: 42, Group: &service.Group{Platform: service.PlatformAnthropic}, User: &service.User{ID: 42, Email: "org-sample@enterprise.anytoken.internal", RestrictPublicGroups: true}}
+	return h, key, repo
+}
+
+func TestEnterpriseAliasesScopeAndParsedBody(t *testing.T) {
+	const mixed = `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"abc"}],"stream":true,"max_completion_tokens":64,"stop":"END","tool_choice":"none"}`
+	for _, scenario := range []string{"sonnet", "opus with metadata", "control", "master switch off", "personal", "wrong owner", "count", "unauthenticated", "other model", "composite", "openai", "oversize", "legacy schema"} {
+		t.Run(scenario, func(t *testing.T) {
+			h, key, repo := enterpriseAliasFixture()
+			c, _ := nativeProtocolHandlerContext(t, scenario != "unauthenticated")
+			body := mixed
+			want := false
+			switch scenario {
+			case "sonnet":
+				want = true
+			case "opus with metadata":
+				want = true
+				body = strings.Replace(body, `"claude-sonnet-5-5"`, `"claude-opus-5-5","uid":"","version":"1","shared_space_id":"sample"`, 1)
+			case "control":
+				h.cfg.Gateway.EnterpriseMessagesAliases = false
+			case "master switch off":
+				repo.values[service.SettingKeyRectifierSettings] = `{"enabled":false}`
+			case "personal":
+				key.User.RestrictPublicGroups = false
+			case "wrong owner":
+				key.User.ID = 10
+			case "count":
+				c.Request.URL.Path += "/count_tokens"
+			case "other model":
+				body = strings.Replace(body, "sonnet-5-5", "haiku-5-5", 1)
+			case "composite":
+				want = true
+				key.Group.Platform = service.PlatformComposite
+			case "openai":
+				key.Group.Platform = service.PlatformOpenAI
+			case "oversize":
+				body = strings.Replace(body, "abc", strings.Repeat("A", 512*1024), 1)
+			case "legacy schema":
+				want = true
+				c.Request.Header.Add("Anthropic-Beta", "test")
+				c.Request.Header.Add("Anthropic-Beta", claude.BetaStructuredOutputs)
+				body = strings.Replace(body, `"stop":"END"`, `"stop":"END","output_format":{"type":"json_schema","schema":{"type":"object"}}`, 1)
+			}
+			raw := []byte(body)
+			parsed, err := service.ParseGatewayRequest(service.NewRequestBodyRef(raw), service.PlatformAnthropic)
+			require.NoError(t, err)
+			ensureCompositeTargetPlatform(c, key, parsed.Model)
+			fields, err := h.rectifyEnterpriseMessageAliases(c, key, parsed)
+			require.NoError(t, err)
+			require.Equal(t, body, string(raw))
+			if !want {
+				require.Empty(t, fields)
+				require.Equal(t, body, string(parsed.Body.Bytes()))
+				return
+			}
+			require.Contains(t, fields, "max_completion_tokens")
+			require.NoError(t, service.ValidateParsedAnthropicMessagesTopLevelFields(parsed))
+			require.Equal(t, 64, parsed.MaxTokens)
+			require.True(t, parsed.Stream)
+			require.Equal(t, `["END"]`, gjson.GetBytes(parsed.Body.Bytes(), "stop_sequences").Raw)
+			require.Equal(t, "none", gjson.GetBytes(parsed.Body.Bytes(), "tool_choice.type").Str)
+			require.Equal(t, gjson.GetBytes(raw, "messages").Raw, gjson.GetBytes(parsed.Body.Bytes(), "messages").Raw)
+			require.False(t, gjson.GetBytes(parsed.Body.Bytes(), "shared_space_id").Exists())
+			if scenario == "legacy schema" {
+				require.Equal(t, "json_schema", gjson.GetBytes(parsed.Body.Bytes(), "output_config.format.type").Str)
+			}
+		})
+	}
+}
+
+func TestEnterpriseAliasesConflictHTTP400(t *testing.T) {
+	h, key, _ := enterpriseAliasFixture()
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		auth, _ := nativeProtocolHandlerContext(t, true)
+		c.Request = c.Request.WithContext(auth.Request.Context())
+		c.Set(string(middleware.ContextKeyAPIKey), key)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: key.UserID})
+		c.Next()
+	}, middleware.RejectConflictingRequestFields(), middleware.EnterpriseMessagesCompatibility())
+	r.POST("/v1/messages", h.Messages)
+	for _, fields := range []string{
+		`"max_tokens":16,"max_completion_tokens":4096`,
+		`"max_tokens":64,"max_output_tokens":32`,
+		`"max_output_tokens":16,"max_completion_tokens":32`,
+		`"max_tokens":64,"max_tokens":64,"stop":"END"`,
+		`"max_output_tokens":64,"stop":"abc","stop_sequences":["def"]`,
+		`"max_output_tokens":64,"tool_choice":"required"`,
+		`"max_output_tokens":64,"shared_space_id":"s","uid":"not-empty"`,
+		`"max_output_tokens":64,"safeguards":{}`,
+		`"max_output_tokens":64,"output_config":{"Effort":"high"},"reasoning_effort":"low"`,
+	} {
+		body := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"test"}],` + fields + `}`)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body)))
+		require.Equal(t, 400, rec.Code, fields)
+		require.Equal(t, "invalid_request_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").Str)
+	}
+}
