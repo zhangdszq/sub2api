@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -16,6 +18,32 @@ import (
 // six delivery rounds in total. Retries never block the request path or a worker.
 var anyTokenTraceRetryBackoffs = []time.Duration{
 	300 * time.Millisecond, time.Second, 3 * time.Second, 7 * time.Second, 15 * time.Second,
+}
+
+// anyTokenTraceMaxRetryAfter caps a bridge-requested Retry-After so one overloaded
+// control plane cannot park traces for long.
+const anyTokenTraceMaxRetryAfter = 5 * time.Second
+
+// anyTokenTraceRetryAfterError carries the Retry-After delay of a 429 bridge response.
+type anyTokenTraceRetryAfterError struct {
+	err   error
+	after time.Duration
+}
+
+func (e *anyTokenTraceRetryAfterError) Error() string { return e.err.Error() }
+func (e *anyTokenTraceRetryAfterError) Unwrap() error { return e.err }
+
+// parseAnyTokenTraceRetryAfter reads an integer-seconds Retry-After header, capped at
+// anyTokenTraceMaxRetryAfter; it returns 0 when the header is missing or invalid.
+func parseAnyTokenTraceRetryAfter(raw string) time.Duration {
+	seconds, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	if after := time.Duration(seconds) * time.Second; after < anyTokenTraceMaxRetryAfter {
+		return after
+	}
+	return anyTokenTraceMaxRetryAfter
 }
 
 // anyTokenTraceRetry is a trace waiting for another delivery round.
@@ -151,6 +179,10 @@ func (e *anyTokenTraceEmitter) scheduleRetry(job *anyTokenTraceRetry, cause erro
 		return
 	}
 	delay := backoffs[job.failures-1]
+	var retryAfter *anyTokenTraceRetryAfterError
+	if errors.As(cause, &retryAfter) && retryAfter.after > 0 {
+		delay = retryAfter.after
+	}
 	e.retryMu.Lock()
 	defer e.retryMu.Unlock()
 	if e.stopping {
@@ -217,7 +249,7 @@ func (e *anyTokenTraceEmitter) deliverViaRocketMQ(ctx context.Context, payload A
 }
 
 // deliverViaHTTP makes one POST to the bridge, bounded by a 5s timeout. 429, 5xx and
-// network errors are retryable.
+// network errors are retryable; a 429 carries the bridge's Retry-After delay.
 func (e *anyTokenTraceEmitter) deliverViaHTTP(parentCtx context.Context, payload AnyTokenTracePayload, body []byte) (bool, error) {
 	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
@@ -238,8 +270,13 @@ func (e *anyTokenTraceEmitter) deliverViaHTTP(parentCtx context.Context, payload
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return false, nil
 	}
-	retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-	return retryable, fmt.Errorf("trace bridge returned status %d for %s", resp.StatusCode, payload.TraceID)
+	statusErr := fmt.Errorf("trace bridge returned status %d for %s", resp.StatusCode, payload.TraceID)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// Honor the control plane's ingest backpressure; without a usable header the
+		// regular backoff applies.
+		return true, &anyTokenTraceRetryAfterError{err: statusErr, after: parseAnyTokenTraceRetryAfter(resp.Header.Get("Retry-After"))}
+	}
+	return resp.StatusCode >= 500, statusErr
 }
 
 func anyTokenSleepWithContext(ctx context.Context, d time.Duration) bool {

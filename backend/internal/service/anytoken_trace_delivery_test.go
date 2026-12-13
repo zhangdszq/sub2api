@@ -133,3 +133,42 @@ func TestAnyTokenTraceShutdownFlushesPendingRetries(t *testing.T) {
 		t.Fatal("shutdown must make a last delivery attempt for traces waiting on a retry")
 	}
 }
+
+func TestAnyTokenTraceRetryHonorsRetryAfterOn429(t *testing.T) {
+	require.Equal(t, 2*time.Second, parseAnyTokenTraceRetryAfter("2"))
+	require.Equal(t, anyTokenTraceMaxRetryAfter, parseAnyTokenTraceRetryAfter("120"))
+	for _, invalid := range []string{"", "soon", "-1", "0", "Wed, 21 Oct 2015 07:28:00 GMT"} {
+		require.Zero(t, parseAnyTokenTraceRetryAfter(invalid), invalid)
+	}
+
+	var hits atomic.Int32
+	var firstAt, secondAt atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch hits.Add(1) {
+		case 1:
+			firstAt.Store(time.Now().UnixNano())
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			secondAt.Store(time.Now().UnixNano())
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	e := newShortRetryEmitter(t, srv.URL, srv.Client(), nil)
+	e.ch <- AnyTokenTracePayload{TraceID: "backpressure"}
+	require.Eventually(t, func() bool { return hits.Load() == 2 }, 3*time.Second, 10*time.Millisecond)
+	waited := time.Duration(secondAt.Load() - firstAt.Load())
+	require.GreaterOrEqual(t, waited, 950*time.Millisecond, "the retry must wait for Retry-After, not the 5ms backoff")
+	require.Less(t, waited, 2*time.Second)
+
+	// A 429 without a usable Retry-After falls back to the regular backoff.
+	fallbackSrv, fallbackHits, delivered := flakyTraceBridge(t, 1, http.StatusTooManyRequests)
+	newShortRetryEmitter(t, fallbackSrv.URL, fallbackSrv.Client(), nil).ch <- AnyTokenTracePayload{TraceID: "no-header"}
+	select {
+	case <-delivered:
+		require.Equal(t, int32(2), fallbackHits.Load())
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("a 429 without Retry-After must retry on the regular backoff")
+	}
+}
