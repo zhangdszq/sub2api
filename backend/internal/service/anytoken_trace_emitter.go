@@ -138,12 +138,12 @@ func StripAnyTokenRelaySourceHeaders(headers http.Header) {
 }
 
 // WriteAnyTokenUpstreamProofHeaders handles two distinct responsibilities once upstream headers arrive:
-// 1. On verified internal AnyToken relay hops (e.g. US Worker -> SG Gateway), it forwards live
-//    Anthropic unified rate-limit headers via internal X-AnyToken-Source-Rl-* headers (which
-//    responseheaders.FilterHeaders unconditionally strips from public responses).
-// 2. On public client responses, it strips internal relay headers and writes X-AnyToken-Account-Code
-//    when an AnyToken pool account code (e.g. ACC-POOL-202) is resolved so callers can cross-check
-//    HTTP response headers against the enterprise traceability console.
+//  1. On verified internal AnyToken relay hops (e.g. US Worker -> SG Gateway), it forwards live
+//     Anthropic unified rate-limit headers via internal X-AnyToken-Source-Rl-* headers (which
+//     responseheaders.FilterHeaders unconditionally strips from public responses).
+//  2. On public client responses, it strips internal relay headers and writes X-AnyToken-Account-Code
+//     when an AnyToken pool account code (e.g. ACC-POOL-202) is resolved so callers can cross-check
+//     HTTP response headers against the enterprise traceability console.
 func WriteAnyTokenUpstreamProofHeaders(ctx context.Context, c *gin.Context, account *Account, upstreamHeaders http.Header) {
 	if c == nil || c.Writer == nil {
 		return
@@ -501,23 +501,23 @@ func normalizeAnthropicResetTimestamp(raw string) string {
 // AnyTokenTracePayload is the normalized end-to-end call trace pushed from Sub2API
 // to AnyToken Control Plane (POST /api/internal/traces/ingest).
 type AnyTokenTracePayload struct {
-	TraceID             string  `json:"trace_id"`
-	UpstreamRequestID   string  `json:"upstream_request_id,omitempty"`
-	SessionID           string  `json:"session_id,omitempty"`
-	Sub2ApiUsageID      int64   `json:"sub2api_usage_id"`
-	Sub2ApiUserID       int64   `json:"sub2api_user_id"`
-	Sub2ApiAPIKeyID     int64   `json:"sub2api_api_key_id"`
-	APIKeyName          string  `json:"api_key_name"`
-	APIKeyPrefix        string  `json:"api_key_prefix"`
-	Sub2ApiGroupID      *int64  `json:"sub2api_group_id,omitempty"`
-	ClusterCode         string  `json:"cluster_code"`
-	Sub2ApiAccountID    int64   `json:"sub2api_account_id"`
-	SourceAccountID     *int64  `json:"source_account_id,omitempty"`
-	SourceAccountCode   string  `json:"source_account_code"`
-	SourceAccountEmail  string  `json:"source_account_email"`
-	SourceAccountPlan   string  `json:"source_account_plan"`
-	SourceEgressIP      string  `json:"source_egress_ip"`
-	SourceRegion        string  `json:"source_region"`
+	TraceID                    string   `json:"trace_id"`
+	UpstreamRequestID          string   `json:"upstream_request_id,omitempty"`
+	SessionID                  string   `json:"session_id,omitempty"`
+	Sub2ApiUsageID             int64    `json:"sub2api_usage_id"`
+	Sub2ApiUserID              int64    `json:"sub2api_user_id"`
+	Sub2ApiAPIKeyID            int64    `json:"sub2api_api_key_id"`
+	APIKeyName                 string   `json:"api_key_name"`
+	APIKeyPrefix               string   `json:"api_key_prefix"`
+	Sub2ApiGroupID             *int64   `json:"sub2api_group_id,omitempty"`
+	ClusterCode                string   `json:"cluster_code"`
+	Sub2ApiAccountID           int64    `json:"sub2api_account_id"`
+	SourceAccountID            *int64   `json:"source_account_id,omitempty"`
+	SourceAccountCode          string   `json:"source_account_code"`
+	SourceAccountEmail         string   `json:"source_account_email"`
+	SourceAccountPlan          string   `json:"source_account_plan"`
+	SourceEgressIP             string   `json:"source_egress_ip"`
+	SourceRegion               string   `json:"source_region"`
 	Model                      string   `json:"model"`
 	UpstreamModel              string   `json:"upstream_model,omitempty"`
 	UpstreamResponseModel      string   `json:"upstream_response_model,omitempty"`
@@ -528,30 +528,30 @@ type AnyTokenTracePayload struct {
 	UpstreamQuota5hReset       string   `json:"upstream_quota_5h_reset,omitempty"`
 	UpstreamQuota7dPct         *float64 `json:"upstream_quota_7d_pct,omitempty"`
 	UpstreamQuota7dReset       string   `json:"upstream_quota_7d_reset,omitempty"`
-	InputTokens         int     `json:"input_tokens"`
-	OutputTokens        int     `json:"output_tokens"`
-	CacheReadTokens     int     `json:"cache_read_tokens"`
-	CacheCreationTokens int     `json:"cache_creation_tokens"`
-	TotalTokens         int     `json:"total_tokens"`
-	CostUSD             float64 `json:"cost_usd"`
-	OriginalCostUSD     float64 `json:"original_cost_usd"`
-	TtftMs              int     `json:"ttft_ms"`
-	TotalLatencyMs      int     `json:"total_latency_ms"`
-	CacheHitPct         float64 `json:"cache_hit_pct"`
-	ClientIP            string  `json:"client_ip,omitempty"`
-	StatusCode          int     `json:"status_code"`
-	StatusText          string  `json:"status_text"`
-	PoolTier                   string  `json:"pool_tier,omitempty"`
-	IsOverflow                 bool    `json:"is_overflow,omitempty"`
-	IsOpusDedicated            bool    `json:"is_opus_dedicated,omitempty"`
-	FailoverCount              int     `json:"failover_count,omitempty"`
-	BackupRestricted           *bool   `json:"backup_tier_restricted,omitempty"`
-	RiskGateBlocked            bool    `json:"risk_gate_blocked,omitempty"`
-	BlockReason                string  `json:"block_reason,omitempty"`
-	StickyBoundAccountID       *int64  `json:"sticky_bound_account_id,omitempty"`
-	StickyBoundSourceAccountID *int64  `json:"sticky_bound_source_account_id,omitempty"`
-	StickyHonored              *bool   `json:"sticky_honored,omitempty"`
-	CalledAt                   string  `json:"called_at"`
+	InputTokens                int      `json:"input_tokens"`
+	OutputTokens               int      `json:"output_tokens"`
+	CacheReadTokens            int      `json:"cache_read_tokens"`
+	CacheCreationTokens        int      `json:"cache_creation_tokens"`
+	TotalTokens                int      `json:"total_tokens"`
+	CostUSD                    float64  `json:"cost_usd"`
+	OriginalCostUSD            float64  `json:"original_cost_usd"`
+	TtftMs                     int      `json:"ttft_ms"`
+	TotalLatencyMs             int      `json:"total_latency_ms"`
+	CacheHitPct                float64  `json:"cache_hit_pct"`
+	ClientIP                   string   `json:"client_ip,omitempty"`
+	StatusCode                 int      `json:"status_code"`
+	StatusText                 string   `json:"status_text"`
+	PoolTier                   string   `json:"pool_tier,omitempty"`
+	IsOverflow                 bool     `json:"is_overflow,omitempty"`
+	IsOpusDedicated            bool     `json:"is_opus_dedicated,omitempty"`
+	FailoverCount              int      `json:"failover_count,omitempty"`
+	BackupRestricted           *bool    `json:"backup_tier_restricted,omitempty"`
+	RiskGateBlocked            bool     `json:"risk_gate_blocked,omitempty"`
+	BlockReason                string   `json:"block_reason,omitempty"`
+	StickyBoundAccountID       *int64   `json:"sticky_bound_account_id,omitempty"`
+	StickyBoundSourceAccountID *int64   `json:"sticky_bound_source_account_id,omitempty"`
+	StickyHonored              *bool    `json:"sticky_honored,omitempty"`
+	CalledAt                   string   `json:"called_at"`
 
 	GatewayValidationRejected bool   `json:"gateway_validation_rejected,omitempty"`
 	RequestKind               string `json:"request_kind,omitempty"`
@@ -1290,23 +1290,23 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 	}
 
 	payload := AnyTokenTracePayload{
-		TraceID:             traceID,
-		UpstreamRequestID:   upstreamRequestID,
-		SessionID:           sessionID,
-		Sub2ApiUsageID:      u.ID,
-		Sub2ApiUserID:       u.UserID,
-		Sub2ApiAPIKeyID:     u.APIKeyID,
-		APIKeyName:          apiKeyName,
-		APIKeyPrefix:        apiKeyPrefix,
-		Sub2ApiGroupID:      u.GroupID,
-		ClusterCode:         clusterCode,
-		Sub2ApiAccountID:    u.AccountID,
-		SourceAccountID:     sourceAccountID,
-		SourceAccountCode:   sourceCode,
-		SourceAccountEmail:  sourceEmail,
-		SourceAccountPlan:   sourcePlan,
-		SourceEgressIP:      sourceEgressIP,
-		SourceRegion:        sourceRegion,
+		TraceID:               traceID,
+		UpstreamRequestID:     upstreamRequestID,
+		SessionID:             sessionID,
+		Sub2ApiUsageID:        u.ID,
+		Sub2ApiUserID:         u.UserID,
+		Sub2ApiAPIKeyID:       u.APIKeyID,
+		APIKeyName:            apiKeyName,
+		APIKeyPrefix:          apiKeyPrefix,
+		Sub2ApiGroupID:        u.GroupID,
+		ClusterCode:           clusterCode,
+		Sub2ApiAccountID:      u.AccountID,
+		SourceAccountID:       sourceAccountID,
+		SourceAccountCode:     sourceCode,
+		SourceAccountEmail:    sourceEmail,
+		SourceAccountPlan:     sourcePlan,
+		SourceEgressIP:        sourceEgressIP,
+		SourceRegion:          sourceRegion,
 		Model:                 model,
 		UpstreamModel:         upstreamModel,
 		UpstreamResponseModel: upstreamResponseModel,
@@ -1317,27 +1317,27 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 		UpstreamQuota5hReset:  upstreamQuota5hReset,
 		UpstreamQuota7dPct:    upstreamQuota7dPct,
 		UpstreamQuota7dReset:  upstreamQuota7dReset,
-		InputTokens:         u.InputTokens,
-		OutputTokens:        u.OutputTokens,
-		CacheReadTokens:     u.CacheReadTokens,
-		CacheCreationTokens: u.CacheCreationTokens,
-		TotalTokens:         totalTokens,
-		CostUSD:             u.ActualCost,
-		OriginalCostUSD:     u.TotalCost,
-		TtftMs:              ttftMs,
-		TotalLatencyMs:      durationMs,
-		CacheHitPct:         cacheHitPct,
-		ClientIP:            clientIP,
-		StatusCode:          200,
-		StatusText:          "200 OK",
-		PoolTier:            poolTier,
-		IsOverflow:          isOverflow,
-		IsOpusDedicated:     isDedicated,
-		FailoverCount:       meta.FailoverCount,
-		RiskGateBlocked:     false,
-		BackupRestricted:    backupRestricted,
-		BlockReason:         "",
-		CalledAt:            calledAt.UTC().Format(time.RFC3339),
+		InputTokens:           u.InputTokens,
+		OutputTokens:          u.OutputTokens,
+		CacheReadTokens:       u.CacheReadTokens,
+		CacheCreationTokens:   u.CacheCreationTokens,
+		TotalTokens:           totalTokens,
+		CostUSD:               u.ActualCost,
+		OriginalCostUSD:       u.TotalCost,
+		TtftMs:                ttftMs,
+		TotalLatencyMs:        durationMs,
+		CacheHitPct:           cacheHitPct,
+		ClientIP:              clientIP,
+		StatusCode:            200,
+		StatusText:            "200 OK",
+		PoolTier:              poolTier,
+		IsOverflow:            isOverflow,
+		IsOpusDedicated:       isDedicated,
+		FailoverCount:         meta.FailoverCount,
+		RiskGateBlocked:       false,
+		BackupRestricted:      backupRestricted,
+		BlockReason:           "",
+		CalledAt:              calledAt.UTC().Format(time.RFC3339),
 	}
 	if hasMeta {
 		applyStickyTraceMetaToPayload(&payload, meta.StickyBoundAccountID, meta.StickyHonored)
