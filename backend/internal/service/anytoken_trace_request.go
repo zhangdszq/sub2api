@@ -156,14 +156,6 @@ func resolveAnyTokenRelayHop(ctx context.Context, key *APIKey) bool {
 	return isAnyTokenRelayAPIKey(key)
 }
 
-// IsAnyTokenRelayHopRequest reports whether the request bound to c is a regional relay hop.
-func IsAnyTokenRelayHopRequest(c *gin.Context) bool {
-	if c == nil || c.Request == nil {
-		return false
-	}
-	return resolveAnyTokenRelayHop(c.Request.Context(), anyTokenAPIKeyFromGin(c))
-}
-
 func anyTokenAPIKeyFromGin(c *gin.Context) *APIKey {
 	if c == nil {
 		return nil
