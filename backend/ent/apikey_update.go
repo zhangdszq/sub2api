@@ -438,6 +438,75 @@ func (_u *APIKeyUpdate) ClearWindow7dStart() *APIKeyUpdate {
 	return _u
 }
 
+// SetRpmLimit sets the "rpm_limit" field.
+func (_u *APIKeyUpdate) SetRpmLimit(v int) *APIKeyUpdate {
+	_u.mutation.ResetRpmLimit()
+	_u.mutation.SetRpmLimit(v)
+	return _u
+}
+
+// SetNillableRpmLimit sets the "rpm_limit" field if the given value is not nil.
+func (_u *APIKeyUpdate) SetNillableRpmLimit(v *int) *APIKeyUpdate {
+	if v != nil {
+		_u.SetRpmLimit(*v)
+	}
+	return _u
+}
+
+// AddRpmLimit adds value to the "rpm_limit" field.
+func (_u *APIKeyUpdate) AddRpmLimit(v int) *APIKeyUpdate {
+	_u.mutation.AddRpmLimit(v)
+	return _u
+}
+
+// SetTpmLimit sets the "tpm_limit" field.
+func (_u *APIKeyUpdate) SetTpmLimit(v int) *APIKeyUpdate {
+	_u.mutation.ResetTpmLimit()
+	_u.mutation.SetTpmLimit(v)
+	return _u
+}
+
+// SetNillableTpmLimit sets the "tpm_limit" field if the given value is not nil.
+func (_u *APIKeyUpdate) SetNillableTpmLimit(v *int) *APIKeyUpdate {
+	if v != nil {
+		_u.SetTpmLimit(*v)
+	}
+	return _u
+}
+
+// AddTpmLimit adds value to the "tpm_limit" field.
+func (_u *APIKeyUpdate) AddTpmLimit(v int) *APIKeyUpdate {
+	_u.mutation.AddTpmLimit(v)
+	return _u
+}
+
+// SetOverflowGroupID sets the "overflow_group_id" field.
+func (_u *APIKeyUpdate) SetOverflowGroupID(v int64) *APIKeyUpdate {
+	_u.mutation.ResetOverflowGroupID()
+	_u.mutation.SetOverflowGroupID(v)
+	return _u
+}
+
+// SetNillableOverflowGroupID sets the "overflow_group_id" field if the given value is not nil.
+func (_u *APIKeyUpdate) SetNillableOverflowGroupID(v *int64) *APIKeyUpdate {
+	if v != nil {
+		_u.SetOverflowGroupID(*v)
+	}
+	return _u
+}
+
+// AddOverflowGroupID adds value to the "overflow_group_id" field.
+func (_u *APIKeyUpdate) AddOverflowGroupID(v int64) *APIKeyUpdate {
+	_u.mutation.AddOverflowGroupID(v)
+	return _u
+}
+
+// ClearOverflowGroupID clears the value of the "overflow_group_id" field.
+func (_u *APIKeyUpdate) ClearOverflowGroupID() *APIKeyUpdate {
+	_u.mutation.ClearOverflowGroupID()
+	return _u
+}
+
 // SetUser sets the "user" edge to the User entity.
 func (_u *APIKeyUpdate) SetUser(v *User) *APIKeyUpdate {
 	return _u.SetUserID(v.ID)
@@ -695,6 +764,27 @@ func (_u *APIKeyUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.Window7dStartCleared() {
 		_spec.ClearField(apikey.FieldWindow7dStart, field.TypeTime)
+	}
+	if value, ok := _u.mutation.RpmLimit(); ok {
+		_spec.SetField(apikey.FieldRpmLimit, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedRpmLimit(); ok {
+		_spec.AddField(apikey.FieldRpmLimit, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.TpmLimit(); ok {
+		_spec.SetField(apikey.FieldTpmLimit, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedTpmLimit(); ok {
+		_spec.AddField(apikey.FieldTpmLimit, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.OverflowGroupID(); ok {
+		_spec.SetField(apikey.FieldOverflowGroupID, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedOverflowGroupID(); ok {
+		_spec.AddField(apikey.FieldOverflowGroupID, field.TypeInt64, value)
+	}
+	if _u.mutation.OverflowGroupIDCleared() {
+		_spec.ClearField(apikey.FieldOverflowGroupID, field.TypeInt64)
 	}
 	if _u.mutation.UserCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -1225,6 +1315,75 @@ func (_u *APIKeyUpdateOne) ClearWindow7dStart() *APIKeyUpdateOne {
 	return _u
 }
 
+// SetRpmLimit sets the "rpm_limit" field.
+func (_u *APIKeyUpdateOne) SetRpmLimit(v int) *APIKeyUpdateOne {
+	_u.mutation.ResetRpmLimit()
+	_u.mutation.SetRpmLimit(v)
+	return _u
+}
+
+// SetNillableRpmLimit sets the "rpm_limit" field if the given value is not nil.
+func (_u *APIKeyUpdateOne) SetNillableRpmLimit(v *int) *APIKeyUpdateOne {
+	if v != nil {
+		_u.SetRpmLimit(*v)
+	}
+	return _u
+}
+
+// AddRpmLimit adds value to the "rpm_limit" field.
+func (_u *APIKeyUpdateOne) AddRpmLimit(v int) *APIKeyUpdateOne {
+	_u.mutation.AddRpmLimit(v)
+	return _u
+}
+
+// SetTpmLimit sets the "tpm_limit" field.
+func (_u *APIKeyUpdateOne) SetTpmLimit(v int) *APIKeyUpdateOne {
+	_u.mutation.ResetTpmLimit()
+	_u.mutation.SetTpmLimit(v)
+	return _u
+}
+
+// SetNillableTpmLimit sets the "tpm_limit" field if the given value is not nil.
+func (_u *APIKeyUpdateOne) SetNillableTpmLimit(v *int) *APIKeyUpdateOne {
+	if v != nil {
+		_u.SetTpmLimit(*v)
+	}
+	return _u
+}
+
+// AddTpmLimit adds value to the "tpm_limit" field.
+func (_u *APIKeyUpdateOne) AddTpmLimit(v int) *APIKeyUpdateOne {
+	_u.mutation.AddTpmLimit(v)
+	return _u
+}
+
+// SetOverflowGroupID sets the "overflow_group_id" field.
+func (_u *APIKeyUpdateOne) SetOverflowGroupID(v int64) *APIKeyUpdateOne {
+	_u.mutation.ResetOverflowGroupID()
+	_u.mutation.SetOverflowGroupID(v)
+	return _u
+}
+
+// SetNillableOverflowGroupID sets the "overflow_group_id" field if the given value is not nil.
+func (_u *APIKeyUpdateOne) SetNillableOverflowGroupID(v *int64) *APIKeyUpdateOne {
+	if v != nil {
+		_u.SetOverflowGroupID(*v)
+	}
+	return _u
+}
+
+// AddOverflowGroupID adds value to the "overflow_group_id" field.
+func (_u *APIKeyUpdateOne) AddOverflowGroupID(v int64) *APIKeyUpdateOne {
+	_u.mutation.AddOverflowGroupID(v)
+	return _u
+}
+
+// ClearOverflowGroupID clears the value of the "overflow_group_id" field.
+func (_u *APIKeyUpdateOne) ClearOverflowGroupID() *APIKeyUpdateOne {
+	_u.mutation.ClearOverflowGroupID()
+	return _u
+}
+
 // SetUser sets the "user" edge to the User entity.
 func (_u *APIKeyUpdateOne) SetUser(v *User) *APIKeyUpdateOne {
 	return _u.SetUserID(v.ID)
@@ -1512,6 +1671,27 @@ func (_u *APIKeyUpdateOne) sqlSave(ctx context.Context) (_node *APIKey, err erro
 	}
 	if _u.mutation.Window7dStartCleared() {
 		_spec.ClearField(apikey.FieldWindow7dStart, field.TypeTime)
+	}
+	if value, ok := _u.mutation.RpmLimit(); ok {
+		_spec.SetField(apikey.FieldRpmLimit, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedRpmLimit(); ok {
+		_spec.AddField(apikey.FieldRpmLimit, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.TpmLimit(); ok {
+		_spec.SetField(apikey.FieldTpmLimit, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedTpmLimit(); ok {
+		_spec.AddField(apikey.FieldTpmLimit, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.OverflowGroupID(); ok {
+		_spec.SetField(apikey.FieldOverflowGroupID, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedOverflowGroupID(); ok {
+		_spec.AddField(apikey.FieldOverflowGroupID, field.TypeInt64, value)
+	}
+	if _u.mutation.OverflowGroupIDCleared() {
+		_spec.ClearField(apikey.FieldOverflowGroupID, field.TypeInt64)
 	}
 	if _u.mutation.UserCleared() {
 		edge := &sqlgraph.EdgeSpec{

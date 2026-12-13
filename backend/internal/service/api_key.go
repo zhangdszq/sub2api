@@ -62,6 +62,13 @@ type APIKey struct {
 	Window5hStart *time.Time // Start of current 5h window
 	Window1dStart *time.Time // Start of current 1d window
 	Window7dStart *time.Time // Start of current 7d window
+
+	// Per-minute limits (0 = unlimited), counted in Redis by natural minute.
+	RPMLimit int // Requests per minute
+	TPMLimit int // input + output + cache_creation tokens per minute (cache_read excluded)
+	// OverflowGroupID is the one-hop overflow group used when the key's own group
+	// has no available account (nil = no overflow).
+	OverflowGroupID *int64
 }
 
 func (k *APIKey) IsActive() bool {

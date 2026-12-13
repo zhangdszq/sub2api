@@ -115,6 +115,21 @@ func (APIKey) Fields() []ent.Field {
 			Optional().
 			Nillable().
 			Comment("Start time of the current 7d rate limit window"),
+
+		// ========== Per-minute limits and cross-pool overflow ==========
+		// Requests per natural minute (0 = unlimited), counted in Redis.
+		field.Int("rpm_limit").
+			Default(0).
+			Comment("Requests per minute for this API key (0 = unlimited)"),
+		// Tokens per natural minute (input + output + cache_creation, excluding cache_read; 0 = unlimited).
+		field.Int("tpm_limit").
+			Default(0).
+			Comment("Tokens per minute for this API key (0 = unlimited)"),
+		// Group used for one-hop selection when the key's own group has no available account.
+		field.Int64("overflow_group_id").
+			Optional().
+			Nillable().
+			Comment("Cross-pool overflow group (null = no overflow)"),
 	}
 }
 
