@@ -1,13 +1,11 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -138,12 +136,12 @@ func StripAnyTokenRelaySourceHeaders(headers http.Header) {
 }
 
 // WriteAnyTokenUpstreamProofHeaders handles two distinct responsibilities once upstream headers arrive:
-// 1. On verified internal AnyToken relay hops (e.g. US Worker -> SG Gateway), it forwards live
-//    Anthropic unified rate-limit headers via internal X-AnyToken-Source-Rl-* headers (which
-//    responseheaders.FilterHeaders unconditionally strips from public responses).
-// 2. On public client responses, it strips internal relay headers and writes X-AnyToken-Account-Code
-//    when an AnyToken pool account code (e.g. ACC-POOL-202) is resolved so callers can cross-check
-//    HTTP response headers against the enterprise traceability console.
+//  1. On verified internal AnyToken relay hops (e.g. US Worker -> SG Gateway), it forwards live
+//     Anthropic unified rate-limit headers via internal X-AnyToken-Source-Rl-* headers (which
+//     responseheaders.FilterHeaders unconditionally strips from public responses).
+//  2. On public client responses, it strips internal relay headers and writes X-AnyToken-Account-Code
+//     when an AnyToken pool account code (e.g. ACC-POOL-202) is resolved so callers can cross-check
+//     HTTP response headers against the enterprise traceability console.
 func WriteAnyTokenUpstreamProofHeaders(ctx context.Context, c *gin.Context, account *Account, upstreamHeaders http.Header) {
 	if c == nil || c.Writer == nil {
 		return
@@ -501,23 +499,23 @@ func normalizeAnthropicResetTimestamp(raw string) string {
 // AnyTokenTracePayload is the normalized end-to-end call trace pushed from Sub2API
 // to AnyToken Control Plane (POST /api/internal/traces/ingest).
 type AnyTokenTracePayload struct {
-	TraceID             string  `json:"trace_id"`
-	UpstreamRequestID   string  `json:"upstream_request_id,omitempty"`
-	SessionID           string  `json:"session_id,omitempty"`
-	Sub2ApiUsageID      int64   `json:"sub2api_usage_id"`
-	Sub2ApiUserID       int64   `json:"sub2api_user_id"`
-	Sub2ApiAPIKeyID     int64   `json:"sub2api_api_key_id"`
-	APIKeyName          string  `json:"api_key_name"`
-	APIKeyPrefix        string  `json:"api_key_prefix"`
-	Sub2ApiGroupID      *int64  `json:"sub2api_group_id,omitempty"`
-	ClusterCode         string  `json:"cluster_code"`
-	Sub2ApiAccountID    int64   `json:"sub2api_account_id"`
-	SourceAccountID     *int64  `json:"source_account_id,omitempty"`
-	SourceAccountCode   string  `json:"source_account_code"`
-	SourceAccountEmail  string  `json:"source_account_email"`
-	SourceAccountPlan   string  `json:"source_account_plan"`
-	SourceEgressIP      string  `json:"source_egress_ip"`
-	SourceRegion        string  `json:"source_region"`
+	TraceID                    string   `json:"trace_id"`
+	UpstreamRequestID          string   `json:"upstream_request_id,omitempty"`
+	SessionID                  string   `json:"session_id,omitempty"`
+	Sub2ApiUsageID             int64    `json:"sub2api_usage_id"`
+	Sub2ApiUserID              int64    `json:"sub2api_user_id"`
+	Sub2ApiAPIKeyID            int64    `json:"sub2api_api_key_id"`
+	APIKeyName                 string   `json:"api_key_name"`
+	APIKeyPrefix               string   `json:"api_key_prefix"`
+	Sub2ApiGroupID             *int64   `json:"sub2api_group_id,omitempty"`
+	ClusterCode                string   `json:"cluster_code"`
+	Sub2ApiAccountID           int64    `json:"sub2api_account_id"`
+	SourceAccountID            *int64   `json:"source_account_id,omitempty"`
+	SourceAccountCode          string   `json:"source_account_code"`
+	SourceAccountEmail         string   `json:"source_account_email"`
+	SourceAccountPlan          string   `json:"source_account_plan"`
+	SourceEgressIP             string   `json:"source_egress_ip"`
+	SourceRegion               string   `json:"source_region"`
 	Model                      string   `json:"model"`
 	UpstreamModel              string   `json:"upstream_model,omitempty"`
 	UpstreamResponseModel      string   `json:"upstream_response_model,omitempty"`
@@ -528,30 +526,30 @@ type AnyTokenTracePayload struct {
 	UpstreamQuota5hReset       string   `json:"upstream_quota_5h_reset,omitempty"`
 	UpstreamQuota7dPct         *float64 `json:"upstream_quota_7d_pct,omitempty"`
 	UpstreamQuota7dReset       string   `json:"upstream_quota_7d_reset,omitempty"`
-	InputTokens         int     `json:"input_tokens"`
-	OutputTokens        int     `json:"output_tokens"`
-	CacheReadTokens     int     `json:"cache_read_tokens"`
-	CacheCreationTokens int     `json:"cache_creation_tokens"`
-	TotalTokens         int     `json:"total_tokens"`
-	CostUSD             float64 `json:"cost_usd"`
-	OriginalCostUSD     float64 `json:"original_cost_usd"`
-	TtftMs              int     `json:"ttft_ms"`
-	TotalLatencyMs      int     `json:"total_latency_ms"`
-	CacheHitPct         float64 `json:"cache_hit_pct"`
-	ClientIP            string  `json:"client_ip,omitempty"`
-	StatusCode          int     `json:"status_code"`
-	StatusText          string  `json:"status_text"`
-	PoolTier                   string  `json:"pool_tier,omitempty"`
-	IsOverflow                 bool    `json:"is_overflow,omitempty"`
-	IsOpusDedicated            bool    `json:"is_opus_dedicated,omitempty"`
-	FailoverCount              int     `json:"failover_count,omitempty"`
-	BackupRestricted           *bool   `json:"backup_tier_restricted,omitempty"`
-	RiskGateBlocked            bool    `json:"risk_gate_blocked,omitempty"`
-	BlockReason                string  `json:"block_reason,omitempty"`
-	StickyBoundAccountID       *int64  `json:"sticky_bound_account_id,omitempty"`
-	StickyBoundSourceAccountID *int64  `json:"sticky_bound_source_account_id,omitempty"`
-	StickyHonored              *bool   `json:"sticky_honored,omitempty"`
-	CalledAt                   string  `json:"called_at"`
+	InputTokens                int      `json:"input_tokens"`
+	OutputTokens               int      `json:"output_tokens"`
+	CacheReadTokens            int      `json:"cache_read_tokens"`
+	CacheCreationTokens        int      `json:"cache_creation_tokens"`
+	TotalTokens                int      `json:"total_tokens"`
+	CostUSD                    float64  `json:"cost_usd"`
+	OriginalCostUSD            float64  `json:"original_cost_usd"`
+	TtftMs                     int      `json:"ttft_ms"`
+	TotalLatencyMs             int      `json:"total_latency_ms"`
+	CacheHitPct                float64  `json:"cache_hit_pct"`
+	ClientIP                   string   `json:"client_ip,omitempty"`
+	StatusCode                 int      `json:"status_code"`
+	StatusText                 string   `json:"status_text"`
+	PoolTier                   string   `json:"pool_tier,omitempty"`
+	IsOverflow                 bool     `json:"is_overflow,omitempty"`
+	IsOpusDedicated            bool     `json:"is_opus_dedicated,omitempty"`
+	FailoverCount              int      `json:"failover_count,omitempty"`
+	BackupRestricted           *bool    `json:"backup_tier_restricted,omitempty"`
+	RiskGateBlocked            bool     `json:"risk_gate_blocked,omitempty"`
+	BlockReason                string   `json:"block_reason,omitempty"`
+	StickyBoundAccountID       *int64   `json:"sticky_bound_account_id,omitempty"`
+	StickyBoundSourceAccountID *int64   `json:"sticky_bound_source_account_id,omitempty"`
+	StickyHonored              *bool    `json:"sticky_honored,omitempty"`
+	CalledAt                   string   `json:"called_at"`
 
 	GatewayValidationRejected bool   `json:"gateway_validation_rejected,omitempty"`
 	RequestKind               string `json:"request_kind,omitempty"`
@@ -568,6 +566,13 @@ type anyTokenTraceEmitter struct {
 	drainCancel context.CancelFunc
 	stopOnce    sync.Once
 	wg          sync.WaitGroup
+
+	// Background redelivery of transiently failed traces (see anytoken_trace_delivery.go).
+	retryCh       chan *anyTokenTraceRetry
+	retryBackoffs []time.Duration
+	retryMu       sync.Mutex
+	retryTimers   map[*anyTokenTraceRetry]*time.Timer
+	stopping      bool
 }
 
 var (
@@ -667,6 +672,10 @@ func newAnyTokenTraceEmitterWithSink(endpoint, token string, client *http.Client
 		stopCh:      make(chan struct{}),
 		drainCtx:    drainCtx,
 		drainCancel: drainCancel,
+
+		retryCh:       make(chan *anyTokenTraceRetry, anyTokenQueueSize),
+		retryBackoffs: anyTokenTraceRetryBackoffs,
+		retryTimers:   make(map[*anyTokenTraceRetry]*time.Timer),
 	}
 	for range anyTokenWorkerCount {
 		e.wg.Add(1)
@@ -956,177 +965,6 @@ func (e *anyTokenTraceEmitter) enqueueErrorTrace(payload AnyTokenTracePayload) {
 	}
 }
 
-func (e *anyTokenTraceEmitter) worker() {
-	defer e.wg.Done()
-	ctx := e.drainCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	for {
-		select {
-		case payload := <-e.ch:
-			e.deliverWithRetry(ctx, payload)
-		case <-e.stopCh:
-			for {
-				if ctx.Err() != nil {
-					return
-				}
-				select {
-				case payload := <-e.ch:
-					e.deliverWithRetry(ctx, payload)
-				default:
-					return
-				}
-			}
-		}
-	}
-}
-
-func (e *anyTokenTraceEmitter) shutdown(ctx context.Context) {
-	e.stopOnce.Do(func() {
-		if e.stopCh != nil {
-			close(e.stopCh)
-		}
-	})
-	done := make(chan struct{})
-	go func() {
-		e.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		// Cancel in-flight worker sleeps/sends so they exit promptly before closing the sink.
-		if e.drainCancel != nil {
-			e.drainCancel()
-		}
-		select {
-		case <-done:
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-	if e.drainCancel != nil {
-		e.drainCancel()
-	}
-	if e.rmqSink != nil {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := e.rmqSink.Close(closeCtx); err != nil {
-			slog.Warn("anytoken rocketmq trace sink close failed", "error", err)
-		}
-	}
-}
-
-func (e *anyTokenTraceEmitter) deliverWithRetry(ctx context.Context, payload AnyTokenTracePayload) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		slog.Warn("anytoken trace marshal failed", "trace_id", payload.TraceID, "error", err)
-		return
-	}
-
-	if e.rmqSink != nil {
-		if err := e.deliverViaRocketMQ(ctx, payload, body); err == nil {
-			return
-		} else if e.endpoint == "" {
-			slog.Warn("anytoken rocketmq trace delivery failed", "trace_id", payload.TraceID, "error", err)
-			return
-		} else {
-			slog.Warn("anytoken rocketmq trace delivery failed, falling back to http bridge", "trace_id", payload.TraceID, "error", err)
-		}
-	}
-
-	if e.endpoint == "" || ctx.Err() != nil {
-		return
-	}
-	e.deliverViaHTTP(ctx, payload, body)
-}
-
-func (e *anyTokenTraceEmitter) deliverViaRocketMQ(ctx context.Context, payload AnyTokenTracePayload, body []byte) error {
-	// Keep retry budget tight when HTTP fallback is configured so transient broker hiccups
-	// never starve HTTP delivery throughput.
-	backoffs := []time.Duration{0, 200 * time.Millisecond, 800 * time.Millisecond, 2000 * time.Millisecond}
-	if e.endpoint != "" {
-		backoffs = []time.Duration{0, 250 * time.Millisecond}
-	}
-	var lastErr error
-	for _, wait := range backoffs {
-		if wait > 0 && !anyTokenSleepWithContext(ctx, wait) {
-			return ctx.Err()
-		}
-		if err := e.rmqSink.Send(ctx, payload, body); err == nil {
-			return nil
-		} else {
-			lastErr = err
-			// Fast-fail immediately if HTTP fallback is available and producer is still cold-starting;
-			// in RocketMQ-only mode allow retries to ride out the brief startup handshake.
-			if errors.Is(err, errRocketMQStarting) {
-				if e.endpoint != "" {
-					return err
-				}
-				continue
-			}
-			if isNonRetryableRocketMQError(err) {
-				return err
-			}
-		}
-	}
-	return lastErr
-}
-
-func (e *anyTokenTraceEmitter) deliverViaHTTP(parentCtx context.Context, payload AnyTokenTracePayload, body []byte) {
-	backoffs := []time.Duration{0, 300 * time.Millisecond, 1200 * time.Millisecond}
-	var lastErr error
-	for attempt, wait := range backoffs {
-		if wait > 0 && !anyTokenSleepWithContext(parentCtx, wait) {
-			return
-		}
-		ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, bytes.NewReader(body))
-		if err != nil {
-			cancel()
-			slog.Warn("anytoken trace request build failed", "trace_id", payload.TraceID, "error", err)
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if e.token != "" {
-			req.Header.Set(anyTokenBridgeHeader, e.token)
-		}
-
-		resp, err := e.client.Do(req)
-		if err != nil {
-			cancel()
-			lastErr = err
-			if parentCtx.Err() != nil {
-				return
-			}
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		cancel()
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return
-		}
-		lastErr = fmt.Errorf("status %d on attempt %d", resp.StatusCode, attempt+1)
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
-			break
-		}
-	}
-	slog.Warn("anytoken trace delivery failed", "trace_id", payload.TraceID, "error", lastErr)
-}
-
-func anyTokenSleepWithContext(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
 func buildAnyTokenTracePayload(u *UsageLog) AnyTokenTracePayload {
 	return buildAnyTokenTracePayloadWithContext(context.Background(), u)
 }
@@ -1285,23 +1123,23 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 	}
 
 	payload := AnyTokenTracePayload{
-		TraceID:             traceID,
-		UpstreamRequestID:   upstreamRequestID,
-		SessionID:           sessionID,
-		Sub2ApiUsageID:      u.ID,
-		Sub2ApiUserID:       u.UserID,
-		Sub2ApiAPIKeyID:     u.APIKeyID,
-		APIKeyName:          apiKeyName,
-		APIKeyPrefix:        apiKeyPrefix,
-		Sub2ApiGroupID:      u.GroupID,
-		ClusterCode:         clusterCode,
-		Sub2ApiAccountID:    u.AccountID,
-		SourceAccountID:     sourceAccountID,
-		SourceAccountCode:   sourceCode,
-		SourceAccountEmail:  sourceEmail,
-		SourceAccountPlan:   sourcePlan,
-		SourceEgressIP:      sourceEgressIP,
-		SourceRegion:        sourceRegion,
+		TraceID:               traceID,
+		UpstreamRequestID:     upstreamRequestID,
+		SessionID:             sessionID,
+		Sub2ApiUsageID:        u.ID,
+		Sub2ApiUserID:         u.UserID,
+		Sub2ApiAPIKeyID:       u.APIKeyID,
+		APIKeyName:            apiKeyName,
+		APIKeyPrefix:          apiKeyPrefix,
+		Sub2ApiGroupID:        u.GroupID,
+		ClusterCode:           clusterCode,
+		Sub2ApiAccountID:      u.AccountID,
+		SourceAccountID:       sourceAccountID,
+		SourceAccountCode:     sourceCode,
+		SourceAccountEmail:    sourceEmail,
+		SourceAccountPlan:     sourcePlan,
+		SourceEgressIP:        sourceEgressIP,
+		SourceRegion:          sourceRegion,
 		Model:                 model,
 		UpstreamModel:         upstreamModel,
 		UpstreamResponseModel: upstreamResponseModel,
@@ -1312,27 +1150,27 @@ func buildAnyTokenTracePayloadWithContext(ctx context.Context, u *UsageLog) AnyT
 		UpstreamQuota5hReset:  upstreamQuota5hReset,
 		UpstreamQuota7dPct:    upstreamQuota7dPct,
 		UpstreamQuota7dReset:  upstreamQuota7dReset,
-		InputTokens:         u.InputTokens,
-		OutputTokens:        u.OutputTokens,
-		CacheReadTokens:     u.CacheReadTokens,
-		CacheCreationTokens: u.CacheCreationTokens,
-		TotalTokens:         totalTokens,
-		CostUSD:             u.ActualCost,
-		OriginalCostUSD:     u.TotalCost,
-		TtftMs:              ttftMs,
-		TotalLatencyMs:      durationMs,
-		CacheHitPct:         cacheHitPct,
-		ClientIP:            clientIP,
-		StatusCode:          200,
-		StatusText:          "200 OK",
-		PoolTier:            poolTier,
-		IsOverflow:          isOverflow,
-		IsOpusDedicated:     isDedicated,
-		FailoverCount:       meta.FailoverCount,
-		RiskGateBlocked:     false,
-		BackupRestricted:    backupRestricted,
-		BlockReason:         "",
-		CalledAt:            calledAt.UTC().Format(time.RFC3339),
+		InputTokens:           u.InputTokens,
+		OutputTokens:          u.OutputTokens,
+		CacheReadTokens:       u.CacheReadTokens,
+		CacheCreationTokens:   u.CacheCreationTokens,
+		TotalTokens:           totalTokens,
+		CostUSD:               u.ActualCost,
+		OriginalCostUSD:       u.TotalCost,
+		TtftMs:                ttftMs,
+		TotalLatencyMs:        durationMs,
+		CacheHitPct:           cacheHitPct,
+		ClientIP:              clientIP,
+		StatusCode:            200,
+		StatusText:            "200 OK",
+		PoolTier:              poolTier,
+		IsOverflow:            isOverflow,
+		IsOpusDedicated:       isDedicated,
+		FailoverCount:         meta.FailoverCount,
+		RiskGateBlocked:       false,
+		BackupRestricted:      backupRestricted,
+		BlockReason:           "",
+		CalledAt:              calledAt.UTC().Format(time.RFC3339),
 	}
 	if hasMeta {
 		applyStickyTraceMetaToPayload(&payload, meta.StickyBoundAccountID, meta.StickyHonored)

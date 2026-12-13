@@ -475,13 +475,13 @@ func TestUpstreamProof_DirectAndRelayPropagation(t *testing.T) {
 
 	// Step 1: US Worker receives Anthropic native headers and writes relay response headers to SG.
 	anthropicHeaders := http.Header{
-		"Request-Id":                               {"req_011CPROOF"},
-		"Cf-Ray":                                   {"9a1b2c3d4e5f6789-BKK"},
-		"Anthropic-Organization-Id":                {"8f2a4c1b-1111-2222-3333-444455559c1d"},
+		"Request-Id":                {"req_011CPROOF"},
+		"Cf-Ray":                    {"9a1b2c3d4e5f6789-BKK"},
+		"Anthropic-Organization-Id": {"8f2a4c1b-1111-2222-3333-444455559c1d"},
 		"Anthropic-Ratelimit-Unified-5h-Utilization": {"0.145"},
-		"Anthropic-Ratelimit-Unified-5h-Reset":     {"1796889600"},
+		"Anthropic-Ratelimit-Unified-5h-Reset":       {"1796889600"},
 		"Anthropic-Ratelimit-Unified-7d-Utilization": {"1.05"},
-		"Anthropic-Ratelimit-Unified-7d-Reset":     {"1797494400000"},
+		"Anthropic-Ratelimit-Unified-7d-Reset":       {"1797494400000"},
 	}
 
 	workerRec := httptest.NewRecorder()
