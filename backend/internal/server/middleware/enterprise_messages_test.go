@@ -75,7 +75,7 @@ func TestEnterpriseCompatibilityNormalScheduling(t *testing.T) {
 func TestEnterpriseCompatibilityPreservesStrictBoundaries(t *testing.T) {
 	replace := func(a, b string) string { return strings.Replace(enterpriseBody, a, b, 1) }
 	require.Equal(t, cleanedEnterpriseBody, string(compatibleMessagesBody([]byte(replace(`"uid":"","version":"1.0",`, "")))))
-	large := replace("test", strings.Repeat("x", enterpriseMetadataMaxBytes-len(enterpriseBody)+4))
+	large := replace("test", strings.Repeat("x", enterpriseMessagesMaxBytes-len(enterpriseBody)+4))
 	require.NotNil(t, compatibleMessagesBody([]byte(large)))
 	for _, input := range []string{
 		large + " ", enterpriseBody[:len(enterpriseBody)-1],
@@ -92,17 +92,17 @@ func TestEnterpriseMetadataDoesNotExpandAliasScope(t *testing.T) {
 	large := strings.Repeat("x", enterpriseAliasesMaxBytes)
 	mixed := strings.Replace(strings.Replace(enterpriseBody, "max_tokens", "max_completion_tokens", 1), "test", large, 1)
 	require.Nil(t, compatibleMessagesBody([]byte(mixed)))
-	clean, fields, err := RectifyEnterpriseMessagesAliases(key, []byte(mixed), nil)
+	clean, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, key, []byte(mixed))
 	require.NoError(t, err)
 	require.Nil(t, clean)
 	require.Empty(t, fields)
 	r := gin.New()
 	r.Use(func(c *gin.Context) { c.Set(string(ContextKeyAPIKey), key); c.Next() }, RejectConflictingRequestFields(), EnterpriseMessagesCompatibility())
 	r.POST("/v1/messages", func(c *gin.Context) {
-		require.True(t, EnterpriseAliasesOversize(c))
 		got, err := io.ReadAll(c.Request.Body)
 		require.NoError(t, err)
 		require.Equal(t, cleanedEnterpriseBody, string(got))
+		require.Equal(t, len(enterpriseBody)-len("scope")+len(large), EnterpriseMessagesBodySize(c, got))
 	})
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(strings.Replace(enterpriseBody, "scope", large, 1))))
@@ -113,13 +113,51 @@ func TestEnterpriseMetadataPreservesRawValues(t *testing.T) {
 	require.Equal(t, `{"max_tokens":3.2e4,"model":"claude-opus-5-5","messages":[ {"content":"\u0041","version":"inner","shared_space_id":123456789012345678901} ]}`, string(compatibleMessagesBody([]byte(input))))
 }
 func BenchmarkEnterpriseMetadata8MiB(b *testing.B) {
-	body := []byte(strings.Replace(enterpriseBody, "test", strings.Repeat("A", enterpriseMetadataMaxBytes-len(enterpriseBody)+4), 1))
+	body := []byte(strings.Replace(enterpriseBody, "test", strings.Repeat("A", enterpriseMessagesMaxBytes-len(enterpriseBody)+4), 1))
 	b.ReportAllocs()
 	b.SetBytes(int64(len(body)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if compatibleMessagesBody(body) == nil {
 			b.Fatal("metadata not stripped")
+		}
+	}
+}
+
+func TestEnterpriseLargeForcedChoiceLimits(t *testing.T) {
+	key := &service.APIKey{UserID: 4, User: &service.User{ID: 4, Email: "org-c@enterprise.anytoken.internal", RestrictPublicGroups: true}}
+	const base = `{"model":"claude-sonnet-5-5","max_tokens":32000,"tool_choice":"required","tools":[{"name":"lookup"}],"messages":[{"role":"user","content":"text"}]}`
+	for _, tc := range []struct {
+		name, from, to string
+	}{
+		{"token conflict", `"max_tokens":32000`, `"max_tokens":32000,"max_output_tokens":42`},
+		{"cannot raise budget", "32000", "32001"},
+		{"missing tools", `[{"name":"lookup"}]`, "[]"},
+		{"unknown constraint", `"required"`, `{"type":"any","max_uses":1}`},
+		{"no mixed rewrite", `"required"`, `"required","stop":"END"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Replace(base, tc.from, tc.to, 1)
+			raw = strings.Replace(raw, "text", strings.Repeat("X", enterpriseAliasesMaxBytes+1-len(raw)+4), 1)
+			out, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, key, []byte(raw))
+			require.Error(t, err)
+			require.Nil(t, out)
+			require.Empty(t, fields)
+		})
+	}
+}
+
+func BenchmarkEnterpriseForcedChoice8MiB(b *testing.B) {
+	const input = `{"model":"claude-opus-5-5","max_tokens":32000,"messages":[{"role":"user","content":"text"}],"tools":[{"name":"lookup"}],"tool_choice":"required"}`
+	raw := []byte(strings.Replace(input, "text", strings.Repeat("x", enterpriseMessagesMaxBytes-len(input)+4), 1))
+	key := &service.APIKey{UserID: 4, User: &service.User{ID: 4, Email: "org-c@enterprise.anytoken.internal", RestrictPublicGroups: true}}
+	c := &gin.Context{}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if out, _, err := RectifyEnterpriseMessagesAliases(c, key, raw); err != nil || out == nil {
+			b.Fatal("failed to convert", err)
 		}
 	}
 }

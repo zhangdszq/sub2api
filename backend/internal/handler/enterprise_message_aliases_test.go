@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -141,7 +142,7 @@ func TestEnterpriseAliasesConflictHTTP400(t *testing.T) {
 }
 
 func TestEnterpriseAliasesForcedChoiceScope(t *testing.T) {
-	for _, scenario := range []string{"opus", "sonnet", "required", "personal", "haiku", "disabled", "native auto", "oversize", "count", "other platform", "over budget"} {
+	for _, scenario := range []string{"opus", "sonnet", "required", "personal", "haiku", "disabled", "native auto", "large", "oversize", "count", "other platform", "over budget"} {
 		t.Run(scenario, func(t *testing.T) {
 			h, key, repo := enterpriseAliasFixture()
 			c, _ := nativeProtocolHandlerContext(t, true)
@@ -165,8 +166,12 @@ func TestEnterpriseAliasesForcedChoiceScope(t *testing.T) {
 				key.Group.Platform = service.PlatformOpenAI
 			}
 			raw := `{"model":"` + model + `","max_tokens":32000,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choic\u0065":` + choice + `,"messages":[{"role":"user","content":"test"}]}`
-			if scenario == "oversize" {
-				raw = strings.Replace(raw, "test", strings.Repeat("x", 512*1024), 1)
+			if scenario == "large" || scenario == "oversize" {
+				size := 8 << 20
+				if scenario == "oversize" {
+					size++
+				}
+				raw = strings.Replace(raw, "test", strings.Repeat("x", size-len(raw)+4), 1)
 			}
 			if scenario == "over budget" {
 				raw = strings.Replace(raw, "32000", "32001", 1)
@@ -180,7 +185,7 @@ func TestEnterpriseAliasesForcedChoiceScope(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			if scenario != "opus" && scenario != "sonnet" && scenario != "required" {
+			if scenario != "opus" && scenario != "sonnet" && scenario != "required" && scenario != "large" {
 				require.Empty(t, fields)
 				require.Equal(t, raw, string(parsed.Body.Bytes()))
 				return
@@ -192,6 +197,59 @@ func TestEnterpriseAliasesForcedChoiceScope(t *testing.T) {
 			require.Equal(t, scenario != "required", gjson.GetBytes(parsed.Body.Bytes(), "tool_choice.disable_parallel_tool_use").Bool())
 			require.Equal(t, gjson.Get(raw, "tools").Raw, gjson.GetBytes(parsed.Body.Bytes(), "tools").Raw)
 			require.False(t, parsed.HasAnthropicMessageAliases())
+		})
+	}
+}
+
+// Reproduce the 600,553-byte request size without retaining customer data.
+// Exercise the original-length guard and the second check after metadata removal.
+func TestEnterpriseLargeForcedChoiceAfterMetadata(t *testing.T) {
+	const choice = `{"type":"tool","name":"lookup","disable_parallel_tool_use":true}`
+	const input = `{"model":"claude-opus-5-5","shared_space_id":"s","uid":"","version":"1","max_tokens":32000,"system":"original","thinking":{"type":"adaptive"},"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":` + choice + `,"messages":[{"role":"user","content":"test"}]}`
+	for _, tc := range []struct {
+		name, pad, selection string
+		want                 bool
+	}{
+		{"incident size", "test", choice, true},
+		{"small after metadata removal", "s", choice, true},
+		{"keep normal alias limit", "s", `"none"`, false},
+		{"keep native choice", "test", `{"type":"auto"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, key, _ := enterpriseAliasFixture()
+			raw := strings.Replace(input, choice, tc.selection, 1)
+			raw = strings.Replace(raw, `"`+tc.pad+`"`, `"`+strings.Repeat("X", 600553-len(raw)+len(tc.pad))+`"`, 1)
+			require.Len(t, raw, 600553)
+			r := gin.New()
+			r.Use(func(c *gin.Context) {
+				auth, _ := nativeProtocolHandlerContext(t, true)
+				c.Request = c.Request.WithContext(auth.Request.Context())
+				c.Set(string(middleware.ContextKeyAPIKey), key)
+				c.Next()
+			}, middleware.RejectConflictingRequestFields(), middleware.EnterpriseMessagesCompatibility())
+			r.POST("/v1/messages", func(c *gin.Context) {
+				body, err := io.ReadAll(c.Request.Body)
+				require.NoError(t, err)
+				require.False(t, gjson.GetBytes(body, "shared_space_id").Exists())
+				require.Equal(t, tc.pad == "test", len(body) > 512<<10)
+				parsed, err := service.ParseGatewayRequest(service.NewRequestBodyRef(body), service.PlatformAnthropic)
+				require.NoError(t, err)
+				fields, err := h.rectifyEnterpriseMessageAliases(c, key, parsed)
+				require.NoError(t, err)
+				if !tc.want {
+					require.Empty(t, fields)
+					require.Equal(t, body, parsed.Body.Bytes())
+					return
+				}
+				require.Equal(t, []string{"tool_choice"}, fields)
+				want := strings.Replace(string(body), choice, `{"type":"auto","disable_parallel_tool_use":true}`, 1)
+				require.Equal(t, want, string(parsed.Body.Bytes()))
+				require.Equal(t, 32000, parsed.MaxTokens)
+				require.False(t, parsed.HasAnthropicMessageAliases())
+			})
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(raw)))
+			require.Equal(t, http.StatusOK, rec.Code)
 		})
 	}
 }

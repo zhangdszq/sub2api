@@ -46,13 +46,13 @@ func RectifyAnthropicMessageAliases(body []byte, legacySchema bool) ([]byte, []s
 	if !utf8.Valid(body) || !gjson.ValidBytes(body) {
 		return nil, nil, errors.New("invalid Messages JSON")
 	}
-	limit, err := strconv.ParseUint(budget.Raw, 10, 32)
-	if budget.Type != gjson.Number || err != nil || limit < 1 || limit > 32000 {
+	if !validMessageAliasBudget(budget) {
 		if nativeOnly {
 			return nil, nil, nil
 		}
-		return nil, nil, errors.New("Messages field compatibility requires a positive integer token limit up to 32000")
+		return nil, nil, errMessageAliasBudget
 	}
+	var err error
 	// sjson defaults to copy-on-write. Preserve the exact raw JSON outside the
 	// individual fields, including prompt, tools, cache_control and thinking.
 	out := body
@@ -139,6 +139,44 @@ func RectifyAnthropicMessageAliases(body []byte, legacySchema bool) ([]byte, []s
 		return nil, nil, errors.New("could not preserve the original token limit")
 	}
 	return out, fields, nil
+}
+
+var errMessageAliasBudget = errors.New("Messages field compatibility requires a positive integer token limit up to 32000")
+
+func validMessageAliasBudget(budget gjson.Result) bool {
+	limit, err := strconv.ParseUint(budget.Raw, 10, 32)
+	return budget.Type == gjson.Number && err == nil && limit >= 1 && limit <= 32000
+}
+
+// RectifyForcedAnthropicToolChoice is the only alias rewrite allowed on large
+// Messages bodies. Require a native budget and leave every other field alone.
+// The caller validates the remaining top-level fields before forwarding.
+func RectifyForcedAnthropicToolChoice(body []byte) ([]byte, []string, error) {
+	choice := gjson.GetBytes(body, "tool_choice")
+	if !IsForcedAnthropicToolChoice(choice) {
+		return nil, nil, nil
+	}
+	if !utf8.Valid(body) || !gjson.ValidBytes(body) {
+		return nil, nil, errors.New("invalid Messages JSON")
+	}
+	if !validMessageAliasBudget(gjson.GetBytes(body, "max_tokens")) {
+		return nil, nil, errMessageAliasBudget
+	}
+	auto, err := enterpriseToolChoice(body, choice, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Replace the parsed value in one allocation, preserving the original
+	// snapshot, escaped key spelling and all bytes outside the value.
+	start, end := choice.Index, choice.Index+len(choice.Raw)
+	if start <= 0 || end > len(body) || string(body[start:end]) != choice.Raw {
+		return nil, nil, errors.New("invalid tool_choice range")
+	}
+	out := make([]byte, 0, len(body)-len(choice.Raw)+len(auto))
+	out = append(out, body[:start]...)
+	out = append(out, auto...)
+	out = append(out, body[end:]...)
+	return out, []string{"tool_choice"}, nil
 }
 
 func setAlias(body []byte, path string, raw []byte) ([]byte, error) {

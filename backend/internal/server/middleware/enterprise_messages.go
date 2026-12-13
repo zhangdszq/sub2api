@@ -49,31 +49,40 @@ func EnterpriseMessagesCompatibility() gin.HandlerFunc {
 
 const (
 	enterpriseAliasesMaxBytes  = 512 << 10
-	enterpriseMetadataMaxBytes = 8 << 20
+	enterpriseMessagesMaxBytes = 8 << 20
 	originalMessagesBytes      = "enterprise_original_messages_bytes"
 )
 
-// EnterpriseAliasesOversize keeps the original request limit even when stripping
-// a large metadata field made the remaining request small.
-func EnterpriseAliasesOversize(c *gin.Context) bool {
-	return c.GetInt(originalMessagesBytes) > enterpriseAliasesMaxBytes
+// EnterpriseMessagesBodySize preserves the original limit even when removing
+// client metadata made the remaining request much smaller.
+func EnterpriseMessagesBodySize(c *gin.Context, body []byte) int {
+	return max(len(body), c.GetInt(originalMessagesBytes))
 }
 
-// RectifyEnterpriseMessagesAliases is called after platform resolution, on a
-// parsed request that already passed RejectConflictingRequestFields. Keep the
-// original enterprise metadata rule independent of the opt-in alias rollout.
-func RectifyEnterpriseMessagesAliases(key *service.APIKey, raw []byte, headers http.Header) ([]byte, []string, error) {
-	if len(raw) > enterpriseAliasesMaxBytes || !enterpriseMessagesKey(key) {
+// RectifyEnterpriseMessagesAliases runs after duplicate rejection and platform
+// resolution. Large bodies only qualify for the forced tool selection fallback.
+func RectifyEnterpriseMessagesAliases(c *gin.Context, key *service.APIKey, raw []byte) ([]byte, []string, error) {
+	size := EnterpriseMessagesBodySize(c, raw)
+	if size > enterpriseMessagesMaxBytes || !enterpriseMessagesKey(key) {
 		return nil, nil, nil
 	}
-	clean, fields, err := apicompat.RectifyAnthropicMessageAliases(raw, service.HasLegacyStructuredOutputBeta(headers))
+	var clean []byte
+	var fields []string
+	var err error
+	if size > enterpriseAliasesMaxBytes {
+		clean, fields, err = apicompat.RectifyForcedAnthropicToolChoice(raw)
+	} else {
+		clean, fields, err = apicompat.RectifyAnthropicMessageAliases(raw, service.HasLegacyStructuredOutputBeta(c.Request.Header))
+	}
 	if err != nil || len(fields) == 0 {
 		return nil, nil, err
 	}
-	// A mixed request can become eligible for the established metadata rule
-	// only after all aliases were removed. Never relax its model or UID guards.
-	if stripped := compatibleMessagesBody(clean); stripped != nil {
-		clean = stripped
+	// Only the small-body path can remove aliases that originally prevented
+	// metadata cleanup. Never relax model, UID or unknown-field validation.
+	if size <= enterpriseAliasesMaxBytes {
+		if stripped := compatibleMessagesBody(clean); stripped != nil {
+			clean = stripped
+		}
 	}
 	if err := service.ValidateAnthropicMessagesTopLevelFields(clean); err != nil {
 		return nil, nil, err
@@ -82,7 +91,7 @@ func RectifyEnterpriseMessagesAliases(key *service.APIKey, raw []byte, headers h
 }
 
 func compatibleMessagesBody(raw []byte) []byte {
-	if len(raw) > enterpriseMetadataMaxBytes {
+	if len(raw) > enterpriseMessagesMaxBytes {
 		return nil
 	}
 	return service.StripEnterpriseMessagesMetadata(raw)

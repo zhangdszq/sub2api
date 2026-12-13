@@ -70,3 +70,26 @@ func TestMessageAliasesNativeWire(t *testing.T) {
 		})
 	}
 }
+
+func TestMessageAliasesLargeForcedNativeWire(t *testing.T) {
+	const template = `{"model":"claude-opus-5-5","max_tokens":32000,"system":[{"type":"text","text":"original"}],"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"any","disable_parallel_tool_use":false}}`
+	raw := bytes.Replace([]byte(template), []byte("fixture"), bytes.Repeat([]byte("x"), 600511-len(template)+7), 1)
+	require.ErrorContains(t, validateClaude55Request(raw, "claude-opus-5-5"), "forced tool_choice")
+	clean, fields, err := apicompat.RectifyForcedAnthropicToolChoice(raw)
+	require.NoError(t, err)
+	require.Equal(t, []string{"tool_choice"}, fields)
+	upstream := &protocolFixtureUpstream{respond: func(_ *http.Request, _ []byte) (*http.Response, error) {
+		return protocolFixtureResponse(200, "application/json", `{"id":"msg_fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":1}}`), nil
+	}}
+	svc, account := newProtocolFixtureService(t, upstream)
+	rec, err := protocolFixtureCall(t, svc, account, string(clean), "")
+	require.NoError(t, err)
+	require.Equal(t, 200, rec.Code)
+	require.Len(t, upstream.bodies, 1)
+	sent := upstream.bodies[0]
+	require.JSONEq(t, `{"type":"auto","disable_parallel_tool_use":false}`, gjson.GetBytes(sent, "tool_choice").Raw)
+	for _, field := range []string{"messages", "max_tokens", "thinking", "tools"} {
+		require.Equal(t, gjson.GetBytes(raw, field).Raw, gjson.GetBytes(sent, field).Raw, field)
+	}
+	require.Equal(t, "original", gjson.GetBytes(sent, "system.2.text").Str)
+}

@@ -188,10 +188,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 	if len(aliasFields) != 0 {
+		bodyBytes := middleware2.EnterpriseMessagesBodySize(c, body)
 		forcedAuto := slices.Contains(aliasFields, "tool_choice") && apicompat.IsForcedAnthropicToolChoice(gjson.GetBytes(body, "tool_choice"))
 		body = parsedReq.Body.Bytes()
 		defer func() {
-			reqLog.Info("gateway.messages_alias_applied", zap.Strings("fields", aliasFields), zap.Bool("forced_tool_auto", forcedAuto), zap.Int("status", c.Writer.Status()))
+			reqLog.Info("gateway.messages_alias_applied", zap.Strings("fields", aliasFields), zap.Bool("forced_tool_auto", forcedAuto), zap.Int("body_bytes", bodyBytes), zap.Int("status", c.Writer.Status()))
 		}()
 	}
 	bindRequestedReasoningEffort(c, body, reqModel)
