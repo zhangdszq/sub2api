@@ -121,3 +121,14 @@ func isAnyTokenTokenCountPath(path string) bool {
 	return strings.Contains(lower, "count_tokens") || strings.Contains(lower, "counttokens") ||
 		strings.Contains(lower, "input_tokens")
 }
+
+// writeAnyTokenRelaySourceHeaders attributes a relayed request to the serving account on
+// the response to the primary gateway. It is a no-op unless the request is a verified
+// relay hop, and must run before the response headers are written.
+func writeAnyTokenRelaySourceHeaders(c *gin.Context, account *service.Account, failoverCount int) {
+	if c == nil || c.Request == nil || c.Writer.Written() {
+		return
+	}
+	ctx := service.WithDualPoolTraceMeta(c.Request.Context(), service.DualPoolTraceMeta{FailoverCount: failoverCount})
+	service.WriteAnyTokenRelaySourceHeaders(ctx, c, account)
+}

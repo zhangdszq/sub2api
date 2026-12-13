@@ -262,6 +262,51 @@ func TestAnyTokenRelayHopClassification(t *testing.T) {
 	require.True(t, nextAnyTokenTrace(t, traces).RelayHop)
 }
 
+func TestAnyTokenRelaySourceForOpenAIRelayMergesOverflow(t *testing.T) {
+	traces := installAnyTokenTraceCapture(t)
+	gin.SetMode(gin.TestMode)
+
+	// Regional hop: an OpenAI request authenticated with the relay key reports its account.
+	regionRec := httptest.NewRecorder()
+	region, _ := gin.CreateTestContext(regionRec)
+	region.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	region.Set("api_key", &APIKey{ID: 81, Name: "relay-POOL-OAI", User: &User{ID: 1, Role: RoleAdmin}})
+	regionAccount := &Account{ID: 5, Name: "oai-5", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Extra: map[string]any{"anytoken_account_id": float64(305), "anytoken_account_code": "ACC-POOL-305"}}
+	regionCtx := WithDualPoolTraceMeta(region.Request.Context(), DualPoolTraceMeta{IsOverflow: true, FailoverCount: 2})
+	WriteAnyTokenRelaySourceHeaders(regionCtx, region, regionAccount)
+	require.NotEmpty(t, regionRec.Header().Get(AnyTokenRelaySourceMetaHeader), "OpenAI relay hops must report the source account")
+
+	// Primary gateway: the OpenAI usage path adopts the regional attribution.
+	sgRelay := &Account{ID: 19, Name: "US-OAI", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Extra: map[string]any{"anytoken_relay_node_code": "us-worker-01"}}
+	openAI := newOpenAIRecordUsageServiceWithBillingRepoForTest(&openAIRecordUsageLogRepoStub{},
+		&openAIRecordUsageBillingRepoStub{}, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	ctx := WithDualPoolTraceMeta(context.Background(), DualPoolTraceMeta{FailoverCount: 1})
+	err := openAI.RecordUsage(ctx, &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{RequestID: "resp_relay", UpstreamHeaders: regionRec.Header(),
+			Usage: OpenAIUsage{InputTokens: 8, OutputTokens: 4}, Model: "gpt-5.1", Duration: time.Second},
+		APIKey:  &APIKey{ID: 503},
+		User:    &User{ID: 603},
+		Account: sgRelay,
+	})
+	require.NoError(t, err)
+	got := nextAnyTokenTrace(t, traces)
+	require.NotNil(t, got.SourceAccountID)
+	require.Equal(t, int64(305), *got.SourceAccountID)
+	require.Equal(t, "ACC-POOL-305", got.SourceAccountCode)
+	require.True(t, got.IsOverflow, "a regional overflow is an overflow of the request")
+	require.Equal(t, 3, got.FailoverCount)
+
+	// Public (non-relay) requests never receive the internal header.
+	publicRec := httptest.NewRecorder()
+	public, _ := gin.CreateTestContext(publicRec)
+	public.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	public.Set("api_key", &APIKey{ID: 82, Name: "relay-x", User: &User{ID: 9, Role: RoleUser}})
+	WriteAnyTokenRelaySourceHeaders(context.Background(), public, regionAccount)
+	require.Empty(t, publicRec.Header().Get(AnyTokenRelaySourceMetaHeader))
+}
+
 func TestAnyTokenUpstreamRateLimitTier(t *testing.T) {
 	require.Equal(t, "pro", anyTokenUpstreamRateLimitTier(&Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth,
 		Credentials: map[string]any{"plan_type": "pro"}}))

@@ -512,6 +512,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if traceUpstreamID := firstNonEmpty(strings.TrimSpace(result.RequestID), extractUpstreamRequestID(result.UpstreamHeaders)); traceUpstreamID != "" {
 		ctx = WithAnyTokenTraceUpstreamRequestID(ctx, traceUpstreamID)
 	}
+	ctx = WithAnyTokenTraceRelaySource(ctx, account, result.UpstreamHeaders)
 	ctx = withAnyTokenClientDisconnect(ctx, result.ClientDisconnect)
 
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)

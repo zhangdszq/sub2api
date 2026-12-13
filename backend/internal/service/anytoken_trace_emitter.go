@@ -74,6 +74,9 @@ type AnyTokenRelaySourceMeta struct {
 	Sub2ApiAccountID           int64  `json:"sub2api_account_id,omitempty"`
 	StickyBoundSourceAccountID *int64 `json:"sticky_bound_source_account_id,omitempty"`
 	StickyHonored              *bool  `json:"sticky_honored,omitempty"`
+	// IsOverflow reports a regional Pro->Max overflow; FailoverCount the regional account switches.
+	IsOverflow    bool `json:"is_overflow,omitempty"`
+	FailoverCount int  `json:"failover_count,omitempty"`
 }
 
 type anyTokenStickyTraceMeta struct {
@@ -183,26 +186,31 @@ func WriteAnyTokenUpstreamProofHeaders(ctx context.Context, c *gin.Context, acco
 }
 
 // WriteAnyTokenRelaySourceHeaders emits internal source-account attribution headers ONLY
-// on responses to HMAC-verified internal AnyToken relay requests (e.g. SG -> US Worker).
+// on responses to verified internal AnyToken relay requests (e.g. SG -> US Worker): an
+// HMAC-verified relay envelope or a control-plane relay key, for every protocol.
 // For all non-relay requests it strips the header so nothing leaks to external callers.
 func WriteAnyTokenRelaySourceHeaders(ctx context.Context, c *gin.Context, account *Account) {
 	if c == nil || c.Writer == nil {
 		return
 	}
 	StripAnyTokenRelaySourceHeaders(c.Writer.Header())
-	if _, verifiedRelay := TrustedClaudeInjectionModeFromContext(ctx); !verifiedRelay || account == nil {
+	if account == nil || !resolveAnyTokenRelayHop(ctx, anyTokenAPIKeyFromGin(c)) {
 		return
 	}
 	meta := buildAnyTokenRelaySourceMeta(account)
 	if meta == nil {
 		return
 	}
-	if dualMeta, ok := DualPoolTraceMetaFromContext(ctx); ok && dualMeta.StickyHonored != nil {
-		honored := *dualMeta.StickyHonored
-		meta.StickyHonored = &honored
-		if honored && meta.AccountID != nil && *meta.AccountID > 0 {
-			srcBoundID := *meta.AccountID
-			meta.StickyBoundSourceAccountID = &srcBoundID
+	if dualMeta, ok := DualPoolTraceMetaFromContext(ctx); ok {
+		meta.IsOverflow = dualMeta.IsOverflow
+		meta.FailoverCount = dualMeta.FailoverCount
+		if dualMeta.StickyHonored != nil {
+			honored := *dualMeta.StickyHonored
+			meta.StickyHonored = &honored
+			if honored && meta.AccountID != nil && *meta.AccountID > 0 {
+				srcBoundID := *meta.AccountID
+				meta.StickyBoundSourceAccountID = &srcBoundID
+			}
 		}
 	}
 	encodedJSON, err := json.Marshal(meta)
@@ -358,6 +366,12 @@ func applyRelaySourceToTracePayload(payload *AnyTokenTracePayload, src *AnyToken
 	}
 	if src.PoolTier != "" {
 		payload.PoolTier = src.PoolTier
+	}
+	// A regional overflow is an overflow of this request even when the gateway's relay
+	// account itself was a first choice; failovers add up across both hops.
+	payload.IsOverflow = payload.IsOverflow || src.IsOverflow
+	if src.FailoverCount > 0 {
+		payload.FailoverCount += src.FailoverCount
 	}
 	if src.StickyHonored != nil {
 		// Keep a gateway-level sticky miss (false) intact even if the new relay worker
