@@ -738,6 +738,10 @@ func applySyntheticWindowStats(info *UsageInfo, extra map[string]any) {
 
 // buildPassiveUsageWindow 从 Extra 中的被动采样数据（utilization 为 0-1 小数、reset 为 Unix 秒）
 // 构建用量窗口，无数据时返回 nil。
+//
+// 窗口已过重置时间时额度已经重置：utilization 归零、resets_at 置空、remaining_seconds 为 0，
+// 与 5h 窗口（estimateSetupTokenUsage）一致。被动采样只在有新流量时刷新，闲置账号的旧读数
+// 不能在重置后继续当作当前用量返回。
 func buildPassiveUsageWindow(extra map[string]any, utilKey, resetKey string) *UsageProgress {
 	util := parseExtraFloat64(extra[utilKey])
 	resetRaw := parseExtraFloat64(extra[resetKey])
@@ -748,6 +752,9 @@ func buildPassiveUsageWindow(extra map[string]any, utilKey, resetKey string) *Us
 	var remaining int
 	if resetRaw > 0 {
 		t := time.Unix(int64(resetRaw), 0)
+		if !time.Now().Before(t) {
+			return &UsageProgress{Utilization: 0, ResetsAt: nil, RemainingSeconds: 0}
+		}
 		resetAt = &t
 		remaining = int(time.Until(t).Seconds())
 		if remaining < 0 {
