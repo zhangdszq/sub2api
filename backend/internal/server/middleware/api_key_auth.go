@@ -283,6 +283,11 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 					return
 				}
 			}
+
+			// Key 级 RPM/TPM：放在其余计费准入之后，避免为注定失败的请求占用分钟名额。
+			if abortIfAPIKeyMinuteLimited(c, apiKeyService, apiKey, false) {
+				return
+			}
 		}
 
 		// ── 7. 设置上下文 → Next ─────────────────────────────────────

@@ -211,6 +211,9 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 				return
 			}
 		}
+		if abortIfAPIKeyMinuteLimited(c, apiKeyService, apiKey, true) {
+			return
+		}
 
 		c.Set(string(ContextKeyAPIKey), apiKey)
 		c.Set(string(ContextKeyUser), AuthSubject{
