@@ -28,7 +28,7 @@ func enterpriseAliasFixture() (*GatewayHandler, *service.APIKey, *claudeMicroMod
 
 func TestEnterpriseAliasesScopeAndParsedBody(t *testing.T) {
 	const mixed = `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"abc"}],"stream":true,"max_completion_tokens":64,"stop":"END","tool_choice":"none"}`
-	for _, scenario := range []string{"sonnet", "opus with metadata", "control", "master switch off", "personal", "wrong owner", "count", "unauthenticated", "other model", "composite", "openai", "oversize", "legacy schema"} {
+	for _, scenario := range []string{"sonnet", "opus with metadata", "control", "master switch off", "personal", "wrong owner", "count", "unauthenticated", "other model", "composite", "openai", "oversize", "oversize mixed", "legacy schema"} {
 		t.Run(scenario, func(t *testing.T) {
 			h, key, repo := enterpriseAliasFixture()
 			c, _ := nativeProtocolHandlerContext(t, scenario != "unauthenticated")
@@ -57,7 +57,11 @@ func TestEnterpriseAliasesScopeAndParsedBody(t *testing.T) {
 				key.Group.Platform = service.PlatformComposite
 			case "openai":
 				key.Group.Platform = service.PlatformOpenAI
+			case "oversize mixed":
+				body = strings.Replace(body, "abc", strings.Repeat("A", 512*1024), 1)
 			case "oversize":
+				// Other aliases stay subject to the 512 KiB limit.
+				body = strings.Replace(body, `"tool_choice":"none"`, `"tool_choice":{"type":"none"}`, 1)
 				body = strings.Replace(body, "abc", strings.Repeat("A", 512*1024), 1)
 			case "legacy schema":
 				want = true
@@ -70,7 +74,11 @@ func TestEnterpriseAliasesScopeAndParsedBody(t *testing.T) {
 			require.NoError(t, err)
 			ensureCompositeTargetPlatform(c, key, parsed.Model)
 			fields, err := h.rectifyEnterpriseMessageAliases(c, key, parsed)
-			require.NoError(t, err)
+			if scenario == "oversize mixed" {
+				require.Error(t, err) // No native budget. Do not promote the alias.
+			} else {
+				require.NoError(t, err)
+			}
 			require.Equal(t, body, string(raw))
 			if !want {
 				require.Empty(t, fields)
@@ -201,25 +209,28 @@ func TestEnterpriseAliasesForcedChoiceScope(t *testing.T) {
 	}
 }
 
-// Reproduce the 600,553-byte request size without retaining customer data.
-// Exercise the original-length guard and the second check after metadata removal.
-func TestEnterpriseLargeForcedChoiceAfterMetadata(t *testing.T) {
+// Use synthetic data at the two observed sizes and check the original-length
+// guard even when removing metadata shrinks the body below 512 KiB.
+func TestEnterpriseLargeChoiceAfterMetadata(t *testing.T) {
 	const choice = `{"type":"tool","name":"lookup","disable_parallel_tool_use":true}`
+	const forced = `{"type":"auto","disable_parallel_tool_use":true}`
 	const input = `{"model":"claude-opus-5-5","shared_space_id":"s","uid":"","version":"1","max_tokens":32000,"system":"original","thinking":{"type":"adaptive"},"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":` + choice + `,"messages":[{"role":"user","content":"test"}]}`
 	for _, tc := range []struct {
-		name, pad, selection string
-		want                 bool
+		name, pad, selection, want string
+		size                       int
 	}{
-		{"incident size", "test", choice, true},
-		{"small after metadata removal", "s", choice, true},
-		{"keep normal alias limit", "s", `"none"`, false},
-		{"keep native choice", "test", `{"type":"auto"}`, false},
+		{"forced", "test", choice, forced, 600553},
+		{"small after metadata removal", "s", choice, forced, 600553},
+		{"auto", "test", `"auto"`, `{"type":"auto"}`, 2382871},
+		{"none", "test", `"none"`, `{"type":"none"}`, 2382871},
+		{"none after metadata removal", "s", `"none"`, `{"type":"none"}`, 600553},
+		{"keep native choice", "test", `{"type":"auto"}`, "", 600553},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, key, _ := enterpriseAliasFixture()
 			raw := strings.Replace(input, choice, tc.selection, 1)
-			raw = strings.Replace(raw, `"`+tc.pad+`"`, `"`+strings.Repeat("X", 600553-len(raw)+len(tc.pad))+`"`, 1)
-			require.Len(t, raw, 600553)
+			raw = strings.Replace(raw, `"`+tc.pad+`"`, `"`+strings.Repeat("X", tc.size-len(raw)+len(tc.pad))+`"`, 1)
+			require.Len(t, raw, tc.size)
 			r := gin.New()
 			r.Use(func(c *gin.Context) {
 				auth, _ := nativeProtocolHandlerContext(t, true)
@@ -236,13 +247,13 @@ func TestEnterpriseLargeForcedChoiceAfterMetadata(t *testing.T) {
 				require.NoError(t, err)
 				fields, err := h.rectifyEnterpriseMessageAliases(c, key, parsed)
 				require.NoError(t, err)
-				if !tc.want {
+				if tc.want == "" {
 					require.Empty(t, fields)
 					require.Equal(t, body, parsed.Body.Bytes())
 					return
 				}
 				require.Equal(t, []string{"tool_choice"}, fields)
-				want := strings.Replace(string(body), choice, `{"type":"auto","disable_parallel_tool_use":true}`, 1)
+				want := strings.Replace(string(body), tc.selection, tc.want, 1)
 				require.Equal(t, want, string(parsed.Body.Bytes()))
 				require.Equal(t, 32000, parsed.MaxTokens)
 				require.False(t, parsed.HasAnthropicMessageAliases())

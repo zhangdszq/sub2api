@@ -60,7 +60,7 @@ func EnterpriseMessagesBodySize(c *gin.Context, body []byte) int {
 }
 
 // RectifyEnterpriseMessagesAliases runs after duplicate rejection and platform
-// resolution. Large bodies only qualify for the forced tool selection fallback.
+// resolution. Large bodies only qualify for tool_choice normalization.
 func RectifyEnterpriseMessagesAliases(c *gin.Context, key *service.APIKey, raw []byte) ([]byte, []string, error) {
 	size := EnterpriseMessagesBodySize(c, raw)
 	if size > enterpriseMessagesMaxBytes || !enterpriseMessagesKey(key) {
@@ -70,7 +70,7 @@ func RectifyEnterpriseMessagesAliases(c *gin.Context, key *service.APIKey, raw [
 	var fields []string
 	var err error
 	if size > enterpriseAliasesMaxBytes {
-		clean, fields, err = apicompat.RectifyForcedAnthropicToolChoice(raw)
+		clean, fields, err = apicompat.RectifyAnthropicToolChoice(raw)
 	} else {
 		clean, fields, err = apicompat.RectifyAnthropicMessageAliases(raw, service.HasLegacyStructuredOutputBeta(c.Request.Header))
 	}

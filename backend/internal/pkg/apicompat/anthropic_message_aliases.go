@@ -148,12 +148,12 @@ func validMessageAliasBudget(budget gjson.Result) bool {
 	return budget.Type == gjson.Number && err == nil && limit >= 1 && limit <= 32000
 }
 
-// RectifyForcedAnthropicToolChoice is the only alias rewrite allowed on large
-// Messages bodies. Require a native budget and leave every other field alone.
-// The caller validates the remaining top-level fields before forwarding.
-func RectifyForcedAnthropicToolChoice(body []byte) ([]byte, []string, error) {
+// RectifyAnthropicToolChoice handles only supported tool selections on large
+// Messages requests. Keep the native budget and every byte outside the value.
+func RectifyAnthropicToolChoice(body []byte) ([]byte, []string, error) {
 	choice := gjson.GetBytes(body, "tool_choice")
-	if !IsForcedAnthropicToolChoice(choice) {
+	forced := IsForcedAnthropicToolChoice(choice)
+	if !forced && !isAutoOrNoneString(choice) {
 		return nil, nil, nil
 	}
 	if !utf8.Valid(body) || !gjson.ValidBytes(body) {
@@ -162,7 +162,7 @@ func RectifyForcedAnthropicToolChoice(body []byte) ([]byte, []string, error) {
 	if !validMessageAliasBudget(gjson.GetBytes(body, "max_tokens")) {
 		return nil, nil, errMessageAliasBudget
 	}
-	auto, err := enterpriseToolChoice(body, choice, true)
+	converted, err := enterpriseToolChoice(body, choice, forced)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -172,9 +172,9 @@ func RectifyForcedAnthropicToolChoice(body []byte) ([]byte, []string, error) {
 	if start <= 0 || end > len(body) || string(body[start:end]) != choice.Raw {
 		return nil, nil, errors.New("invalid tool_choice range")
 	}
-	out := make([]byte, 0, len(body)-len(choice.Raw)+len(auto))
+	out := make([]byte, 0, len(body)-len(choice.Raw)+len(converted))
 	out = append(out, body[:start]...)
-	out = append(out, auto...)
+	out = append(out, converted...)
 	out = append(out, body[end:]...)
 	return out, []string{"tool_choice"}, nil
 }
@@ -236,11 +236,15 @@ func IsForcedAnthropicToolChoice(choice gjson.Result) bool {
 	return false
 }
 
+func isAutoOrNoneString(choice gjson.Result) bool {
+	return choice.Type == gjson.String && (choice.Str == "auto" || choice.Str == "none")
+}
+
 // Only change the selection policy. Don't erase unknown constraints or modify
 // the available tools, their schemas or the client's parallelism preference.
 func enterpriseToolChoice(body []byte, choice gjson.Result, forced bool) ([]byte, error) {
 	if !forced {
-		if choice.Str != "auto" && choice.Str != "none" {
+		if !isAutoOrNoneString(choice) {
 			return nil, errors.New("unsupported string tool_choice; use auto or none")
 		}
 		return convertResponsesToAnthropicToolChoice([]byte(choice.Raw))

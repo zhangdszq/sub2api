@@ -161,3 +161,45 @@ func BenchmarkEnterpriseForcedChoice8MiB(b *testing.B) {
 		}
 	}
 }
+
+func TestEnterpriseLargeStringChoiceBoundaries(t *testing.T) {
+	key := &service.APIKey{UserID: 4, User: &service.User{ID: 4, Email: "org-c@enterprise.anytoken.internal", RestrictPublicGroups: true}}
+	const base = `{"model":"claude-sonnet-5-5","max_tokens":32000,"messages":[{"role":"user","content":"text"}],"tool_choic\u0065":`
+	for _, tc := range []struct {
+		size        int
+		input, want string
+	}{
+		{enterpriseAliasesMaxBytes + 1, `"auto"`, `{"type":"auto"}`},
+		{enterpriseAliasesMaxBytes + 1, `"no\u006ee"`, `{"type":"none"}`},
+		{enterpriseMessagesMaxBytes, `"auto"`, `{"type":"auto"}`},
+		{enterpriseMessagesMaxBytes, `"none"`, `{"type":"none"}`},
+		{enterpriseMessagesMaxBytes + 1, `"none"`, ""},
+		{enterpriseAliasesMaxBytes + 1, `"unknown"`, ""},
+		{enterpriseAliasesMaxBytes + 1, `["auto"]`, ""},
+		{enterpriseAliasesMaxBytes + 1, `{"type":"none"}`, ""},
+	} {
+		t.Run(strconv.Itoa(tc.size)+tc.input, func(t *testing.T) {
+			prefix := strings.Replace(base, "text", strings.Repeat("x", tc.size-len(base)-len(tc.input)-1+4), 1)
+			original := prefix + tc.input + "}"
+			raw := []byte(original)
+			out, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, key, raw)
+			require.NoError(t, err)
+			require.True(t, string(raw) == original)
+			if tc.want == "" {
+				require.Nil(t, out)
+				require.Empty(t, fields)
+				return
+			}
+			require.Equal(t, []string{"tool_choice"}, fields)
+			require.True(t, string(out) == prefix+tc.want+"}")
+		})
+	}
+	for _, extra := range []string{`"stop":"END",`, `"max_output_tokens":42,`, `"max_completion_tokens":32000,`, `"reasoning_effort":"low",`} {
+		raw := strings.Replace(base, "text", strings.Repeat("x", enterpriseAliasesMaxBytes), 1) + `"auto"}`
+		raw = "{" + extra + raw[1:]
+		out, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, key, []byte(raw))
+		require.Error(t, err)
+		require.Nil(t, out)
+		require.Empty(t, fields)
+	}
+}
