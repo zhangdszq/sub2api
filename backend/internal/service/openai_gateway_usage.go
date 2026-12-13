@@ -512,6 +512,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if traceUpstreamID := firstNonEmpty(strings.TrimSpace(result.RequestID), extractUpstreamRequestID(result.UpstreamHeaders)); traceUpstreamID != "" {
 		ctx = WithAnyTokenTraceUpstreamRequestID(ctx, traceUpstreamID)
 	}
+	ctx = withAnyTokenClientDisconnect(ctx, result.ClientDisconnect)
 
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
@@ -544,7 +545,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 
 	if billingErr != nil {
 		usageLog.ActualCost = 0
-		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+		writeUsageLogBestEffort(withAnyTokenBillingFailed(ctx), s.usageLogRepo, usageLog, "service.openai_gateway")
 		return billingErr
 	}
 	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")

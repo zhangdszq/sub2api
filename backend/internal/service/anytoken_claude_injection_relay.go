@@ -88,6 +88,9 @@ func withVerifiedClaudeInjectionModeFromRelay(ctx context.Context, headers http.
 	if !hmac.Equal(supplied, expected) {
 		return ctx
 	}
+	// Record the verified hop on the request trace ledger as well, so traces built from
+	// contexts detached from this one (usage workers) still carry relay_hop.
+	markAnyTokenRelayHop(ctx)
 	return context.WithValue(ctx, trustedClaudeInjectionModeContextKey{}, mode)
 }
 

@@ -247,14 +247,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				failoverClientGone(c)
 				return
 			default:
-				if fs.RiskGateTriggered {
-					status := http.StatusForbidden
-					if fs.LastFailoverErr != nil && fs.LastFailoverErr.StatusCode > 0 {
-						status = fs.LastFailoverErr.StatusCode
-					}
-					stickyBoundID, stickyHonored := fs.StickyTraceSnapshot(nil)
-					service.EmitAnyTokenErrorTraceWithSticky(apiKey, nil, nil, reqModel, c.ClientIP(), status, "", service.ResolveTraceSessionID(c, sessionHash), fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
-				}
+				emitFailoverErrorTrace(c, fs, apiKey, nil, reqModel, service.ResolveTraceSessionID(c, sessionHash), fs.LastFailoverErr, fs.RiskGateTriggered)
 				if fs.LastFailoverErr != nil {
 					h.handleResponsesFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
 				} else {
@@ -390,12 +383,12 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			if errors.As(err, &failoverErr) {
 				// Can't failover if streaming content already sent
 				if c.Writer.Size() != writerSizeBeforeForward {
+					emitFailoverErrorTrace(c, fs, apiKey, account, reqModel, service.ResolveTraceSessionID(c, sessionHash), failoverErr, false)
 					h.handleResponsesFailoverExhausted(c, failoverErr, true)
 					return
 				}
 				if fs.ApplyDualPoolRiskGate(account, failoverErr) || fs.RecordForbiddenAttempt(requestCtx, h.gatewayService, account, failoverErr) {
-					stickyBoundID, stickyHonored := fs.StickyTraceSnapshot(account)
-					service.EmitAnyTokenErrorTraceWithSticky(apiKey, account, nil, reqModel, c.ClientIP(), failoverErr.StatusCode, service.ExtractUpstreamRequestID(failoverErr.ResponseHeaders), service.ResolveTraceSessionID(c, sessionHash), fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
+					emitFailoverErrorTrace(c, fs, apiKey, account, reqModel, service.ResolveTraceSessionID(c, sessionHash), failoverErr, true)
 					setNoRetryHeaderIfApplicable(c, failoverErr.StatusCode, streamStarted, fs.Poison403Detected || fs.RiskGateTriggered)
 					h.handleResponsesFailoverExhausted(c, failoverErr, streamStarted)
 					return
@@ -405,10 +398,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				case FailoverContinue:
 					continue
 				case FailoverExhausted:
-					if fs.RiskGateTriggered {
-						stickyBoundID, stickyHonored := fs.StickyTraceSnapshot(account)
-						service.EmitAnyTokenErrorTraceWithSticky(apiKey, account, nil, reqModel, c.ClientIP(), failoverErr.StatusCode, service.ExtractUpstreamRequestID(failoverErr.ResponseHeaders), service.ResolveTraceSessionID(c, sessionHash), fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
+					finalErr := fs.LastFailoverErr
+					if finalErr == nil {
+						finalErr = failoverErr
 					}
+					emitFailoverErrorTrace(c, fs, apiKey, account, reqModel, service.ResolveTraceSessionID(c, sessionHash), finalErr, fs.RiskGateTriggered)
 					h.handleResponsesFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
 					return
 				case FailoverCanceled:
@@ -431,7 +425,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			// retry through scheduling again instead of back to this account.
 			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(requestCtx), selection.StickyGroupID, sessionHash, account.ID, err)
 			if result != nil {
+				service.MarkAnyTokenRequestStreamInterrupted(c)
 				submitForwardUsage(result)
+			} else {
+				service.EmitAnyTokenForwardError(c, apiKey, account, reqModel, fs.SwitchCount, err)
 			}
 			return
 		}

@@ -446,6 +446,10 @@ func setOpsRequestContext(c *gin.Context, model string, stream bool) {
 	model = strings.TrimSpace(model)
 	c.Set(opsModelKey, model)
 	c.Set(opsStreamKey, stream)
+	if model != "" {
+		// Placeholder calls before the body is parsed carry no model and no stream flag.
+		service.RecordAnyTokenRequestStream(c, stream)
+	}
 	if c.Request != nil && model != "" {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.Model, model)
 		c.Request = c.Request.WithContext(ctx)

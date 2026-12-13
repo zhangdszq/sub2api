@@ -259,7 +259,7 @@ func usageRecordContext(parent context.Context, base context.Context) context.Co
 	if requestID, _ := parent.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
 		base = context.WithValue(base, ctxkey.RequestID, strings.TrimSpace(requestID))
 	}
-	return base
+	return service.CarryAnyTokenRequestTrace(base, parent)
 }
 
 // wrapUsageRecordTaskContext 包装计费任务：复制请求级 context 值，并接管请求的在途余额预留引用。
@@ -272,6 +272,8 @@ func wrapUsageRecordTaskContext(parent context.Context, task service.UsageRecord
 	done := func() {}
 	if parent != nil {
 		done = service.InflightReservationFromContext(parent).Acquire()
+		// The usage record reports this request's terminal trace.
+		service.MarkAnyTokenRequestTraceReported(parent)
 	}
 	requestContext := usageRecordContext(parent, context.Background())
 	return func(ctx context.Context) {
@@ -893,6 +895,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			})
 		}
 		if err != nil {
+			if result != nil {
+				// A partial result returned with an error is a stream cut short.
+				service.MarkAnyTokenRequestStreamInterrupted(c)
+			}
 			if result != nil && result.ClientDisconnect {
 				reqLog.Info("openai.client_disconnected",
 					zap.Int64("account_id", account.ID),
@@ -1491,6 +1497,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			})
 		}
 		if err != nil {
+			if result != nil {
+				// A partial result returned with an error is a stream cut short.
+				service.MarkAnyTokenRequestStreamInterrupted(c)
+			}
 			if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai_messages.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),

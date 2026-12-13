@@ -735,21 +735,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					failoverClientGone(c)
 					return
 				default: // FailoverExhausted
-					sessionID := service.ResolveTraceSessionID(c, traceSessionFallback)
-					stickyBoundID, stickyHonored := fs.StickyTraceSnapshot(nil)
-					upstreamReqID := ""
-					if fs.LastFailoverErr != nil {
-						upstreamReqID = service.ExtractUpstreamRequestID(fs.LastFailoverErr.ResponseHeaders)
-					}
-					if fs.RiskGateTriggered {
-						status := http.StatusForbidden
-						if fs.LastFailoverErr != nil && fs.LastFailoverErr.StatusCode > 0 {
-							status = fs.LastFailoverErr.StatusCode
-						}
-						service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, nil, nil, reqModel, c.ClientIP(), status, upstreamReqID, sessionID, fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
-					} else if fs.LastFailoverErr != nil && upstreamReqID != "" {
-						service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, nil, nil, reqModel, c.ClientIP(), fs.LastFailoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, "", false, stickyBoundID, stickyHonored)
-					}
+					emitFailoverErrorTrace(c, fs, currentAPIKey, nil, reqModel, service.ResolveTraceSessionID(c, traceSessionFallback), fs.LastFailoverErr, fs.RiskGateTriggered)
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
 					} else {
@@ -1089,14 +1075,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					sessionID := service.ResolveTraceSessionID(c, traceSessionFallback)
-					stickyBoundID, stickyHonored := fs.StickyTraceSnapshot(account)
-					upstreamReqID := service.ExtractUpstreamRequestID(failoverErr.ResponseHeaders)
-					relaySource := service.ExtractAnyTokenRelaySourceFromHeaders(account, failoverErr.ResponseHeaders)
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
 					if c.Writer.Size() != writerSizeBeforeForward {
-						if upstreamReqID != "" {
-							service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, account, relaySource, reqModel, c.ClientIP(), failoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, "", false, stickyBoundID, stickyHonored)
-						}
+						emitFailoverErrorTrace(c, fs, currentAPIKey, account, reqModel, sessionID, failoverErr, false)
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
@@ -1107,7 +1088,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							zap.String("block_reason", fs.BlockReason),
 							zap.Bool("poison_403_detected", fs.Poison403Detected),
 						)
-						service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, account, relaySource, reqModel, c.ClientIP(), failoverErr.StatusCode, upstreamReqID, sessionID, fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
+						emitFailoverErrorTrace(c, fs, currentAPIKey, account, reqModel, sessionID, failoverErr, true)
 						setNoRetryHeaderIfApplicable(c, failoverErr.StatusCode, streamStarted, fs.Poison403Detected || fs.RiskGateTriggered)
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted)
 						return
@@ -1121,13 +1102,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						if finalErr == nil {
 							finalErr = failoverErr
 						}
-						finalUpstreamID := service.ExtractUpstreamRequestID(finalErr.ResponseHeaders)
-						finalRelaySource := service.ExtractAnyTokenRelaySourceFromHeaders(account, finalErr.ResponseHeaders)
-						if fs.RiskGateTriggered {
-							service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, account, finalRelaySource, reqModel, c.ClientIP(), finalErr.StatusCode, finalUpstreamID, sessionID, fs.SwitchCount, fs.BlockReason, true, stickyBoundID, stickyHonored)
-						} else if finalUpstreamID != "" {
-							service.EmitAnyTokenErrorTraceWithSticky(currentAPIKey, account, finalRelaySource, reqModel, c.ClientIP(), finalErr.StatusCode, finalUpstreamID, sessionID, fs.SwitchCount, "", false, stickyBoundID, stickyHonored)
-						}
+						emitFailoverErrorTrace(c, fs, currentAPIKey, account, reqModel, sessionID, finalErr, fs.RiskGateTriggered)
 						h.handleFailoverExhausted(c, finalErr, account.Platform, streamStarted)
 						return
 					case FailoverCanceled:
@@ -1163,6 +1138,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// 避免上游已产生消耗的请求完全漏记（#5148）。failover 错误恒定 result=nil，
 				// 不会走到这里重复计费。
 				if result != nil {
+					service.MarkAnyTokenRequestStreamInterrupted(c)
 					commitStickyAfterForward(result)
 					submitForwardUsage(result)
 				} else {
