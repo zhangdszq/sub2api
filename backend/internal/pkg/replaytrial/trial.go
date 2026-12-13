@@ -68,6 +68,7 @@ type Trial struct {
 	permits                         chan struct{}
 	queue                           chan *capture
 	recorded, busy, limited, failed atomic.Uint64
+	partial, bodyTooLarge           atomic.Uint64
 }
 
 // Arm enables dynamic activation only on selected ingress processes. Operators
@@ -219,6 +220,9 @@ func (t *Trial) Observe(c *gin.Context, body []byte, trace string, start time.Ti
 		return nil
 	}
 	r := &capture{generation: generation, Trace: trace, User: user, Route: c.FullPath(), Start: start.UTC(), RequestBytes: len(body)}
+	if t.rolling && len(body) > bodyLimit {
+		t.bodyTooLarge.Add(1)
+	}
 	if len(body) <= bodyLimit && !strings.HasPrefix(c.ContentType(), "multipart/") {
 		r.input = bytes.Clone(body)
 	}

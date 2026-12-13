@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,6 +60,63 @@ func TestRollingVisibleText(t *testing.T) {
 	out, _ := json.Marshal(c)
 	require.NotContains(t, string(out), "hidden")
 }
+
+func TestRollingKeepsLargeVisibleTextAndMarksOversize(t *testing.T) {
+	large := strings.Repeat("abc中文", 40000)
+	input, err := json.Marshal(map[string]any{"messages": []any{map[string]any{"role": "user", "content": large}}})
+	require.NoError(t, err)
+	c, _ := extractConversation(&capture{input: input})
+	require.False(t, c.Partial)
+	require.Equal(t, large, c.Messages[0].Text)
+
+	oversize := strings.Repeat("中", bodyLimit/3+1)
+	input, err = json.Marshal(map[string]any{"messages": []any{map[string]any{"role": "user", "content": oversize}}})
+	require.NoError(t, err)
+	c, _ = extractConversation(&capture{input: input})
+	require.True(t, c.Partial)
+	require.Contains(t, c.Reasons, "request_text_limit")
+	require.LessOrEqual(t, len(c.Messages[0].Text), bodyLimit)
+	require.True(t, strings.HasPrefix(oversize, c.Messages[0].Text))
+
+	c, _ = extractConversation(&capture{Interrupted: true, Partial: true})
+	require.True(t, c.Partial)
+	require.Contains(t, c.Reasons, "request_unavailable")
+	require.Contains(t, c.Reasons, "response_interrupted")
+}
+
+func TestRollingStopsAtFirstTextCut(t *testing.T) {
+	// Nested JSON is re-encoded by the scrubber, expanding each '<' to
+	// six bytes. The captured body itself stays well under the input limit.
+	for _, remaining := range []int{0, 1, 2} {
+		n := bodyLimit - remaining - len(`[""]`)
+		first := `["` + strings.Repeat("<", n/6) + strings.Repeat("x", n%6) + `"]`
+		raw := `{"messages":[{"role":"user","content":` + strconv.Quote(first)
+		c, _ := extractConversation(&capture{input: []byte(raw + `}]}`)})
+		require.False(t, c.Partial)
+		require.Len(t, c.Messages, 1)
+		require.Len(t, c.Messages[0].Text, bodyLimit-remaining)
+		input := raw + `}` + strings.Repeat(`,{"role":"assistant","content":"中"}`, 5) + `],"prompt":"x"}`
+		require.Less(t, len(input), bodyLimit)
+		c, _ = extractConversation(&capture{input: []byte(input), output: []byte(`{"content":[{"type":"text","text":"ok"}]}`)})
+		require.True(t, c.Partial)
+		require.Equal(t, []string{"request_text_limit"}, c.Reasons)
+		require.Len(t, c.Messages, 1)
+		require.Equal(t, "ok", c.Reply)
+	}
+}
+
+func TestRollingMessageLimitOnlyWhenOmittingMessages(t *testing.T) {
+	for _, count := range []int{128, 130} {
+		input := `{"messages":[` + strings.TrimSuffix(strings.Repeat(`{"role":"user","content":"x"},`, count), ",") + `]}`
+		c, _ := extractConversation(&capture{input: []byte(input)})
+		require.Len(t, c.Messages, 128)
+		require.Equal(t, count > 128, c.Partial)
+		if c.Partial {
+			require.Equal(t, []string{"message_limit"}, c.Reasons)
+		}
+	}
+}
+
 func TestRollingRetentionAndSwitchFence(t *testing.T) {
 	srv := miniredis.RunT(t)
 	now := time.Now().Truncate(time.Millisecond)

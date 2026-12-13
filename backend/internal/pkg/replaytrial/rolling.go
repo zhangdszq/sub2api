@@ -109,7 +109,7 @@ func (t *Trial) rollingWorker(client *redis.Client) {
 	for {
 		select {
 		case <-tick.C:
-			slog.Info("gateway rolling replay", "enabled", t.Active(), "saved", t.recorded.Load(), "busy", t.busy.Load(), "failed", t.failed.Load())
+			slog.Info("gateway rolling replay", "enabled", t.Active(), "saved", t.recorded.Load(), "busy", t.busy.Load(), "failed", t.failed.Load(), "partial_attempted", t.partial.Load(), "body_too_large", t.bodyTooLarge.Load())
 		case r := <-t.queue:
 			current := t.generation.Load()
 			if current != nil && *current == r.generation && time.Now().Before(r.Start.Add(keep)) {
@@ -123,6 +123,9 @@ func (t *Trial) rollingWorker(client *redis.Client) {
 }
 func (t *Trial) writeConversation(client *redis.Client, r *capture) error {
 	c, model := extractConversation(r)
+	if c.Partial {
+		t.partial.Add(1)
+	}
 	id := uuid.NewString()
 	meta, err := json.Marshal(recordMeta{id, r.Trace, r.Start.UnixMilli(), r.Status, model, r.Stream, c.Partial})
 	if err != nil {
