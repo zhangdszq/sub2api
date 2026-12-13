@@ -2,12 +2,8 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
-	"net"
-	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,112 +11,7 @@ import (
 
 	rmq_client "github.com/apache/rocketmq-clients/golang/v5"
 	"github.com/apache/rocketmq-clients/golang/v5/credentials"
-	v2 "github.com/apache/rocketmq-clients/golang/v5/protocol/v2"
-	"go.uber.org/zap"
 )
-
-const (
-	anyTokenRocketMQEndpointEnv   = "ANYTOKEN_ROCKETMQ_ENDPOINT"
-	anyTokenRocketMQTopicEnv      = "ANYTOKEN_ROCKETMQ_TOPIC"
-	anyTokenRocketMQAccessKeyEnv  = "ANYTOKEN_ROCKETMQ_ACCESS_KEY"
-	anyTokenRocketMQSecretKeyEnv  = "ANYTOKEN_ROCKETMQ_SECRET_KEY"
-	anyTokenRocketMQSSLEnabledEnv = "ANYTOKEN_ROCKETMQ_SSL_ENABLED"
-	defaultAnyTokenRocketMQTopic  = "anytoken_api_traces"
-
-	rmqMaxMessageKeyBytes         = 128
-	rmqTCPProbeTimeout            = 2 * time.Second
-	rmqStartTimeout               = 10 * time.Second
-	rmqInitialBackoff             = 5 * time.Second
-	rmqMaxBackoff                 = 5 * time.Minute
-	rmqConsecutiveErrsBeforeReset = 10
-	rmqMinResetInterval           = 60 * time.Second
-)
-
-var (
-	// errRocketMQFastFail indicates the RocketMQ sink is currently unavailable, cooling down,
-	// closed, or rejected with a non-retryable broker error; callers skip retries/sleeps and
-	// immediately fall back to HTTP if configured.
-	errRocketMQFastFail = errors.New("rocketmq trace sink fast-fail")
-
-	// errRocketMQStarting indicates another worker is currently initializing the producer.
-	// When HTTP fallback is enabled callers fail over immediately; in RocketMQ-only mode
-	// callers retry briefly to ride out the cold-start handshake without dropping bursts.
-	errRocketMQStarting = errors.New("rocketmq trace producer starting")
-
-	rocketMQSDKInitOnce sync.Once
-)
-
-type anyTokenTraceSink interface {
-	Send(ctx context.Context, payload AnyTokenTracePayload, body []byte) error
-	Close(ctx context.Context) error
-}
-
-type rocketMQTraceConfig struct {
-	Endpoint   string
-	Topic      string
-	AccessKey  string
-	SecretKey  string
-	SSLEnabled bool
-}
-
-func loadRocketMQTraceConfigFromEnv() *rocketMQTraceConfig {
-	endpoint := strings.TrimSpace(os.Getenv(anyTokenRocketMQEndpointEnv))
-	if endpoint == "" {
-		return nil
-	}
-	topic := strings.TrimSpace(os.Getenv(anyTokenRocketMQTopicEnv))
-	if topic == "" {
-		topic = defaultAnyTokenRocketMQTopic
-	}
-	sslEnabled := true
-	if rawSSL := strings.TrimSpace(os.Getenv(anyTokenRocketMQSSLEnabledEnv)); rawSSL != "" {
-		sslEnabled = !strings.EqualFold(rawSSL, "false") && rawSSL != "0"
-	}
-	return &rocketMQTraceConfig{
-		Endpoint:   endpoint,
-		Topic:      topic,
-		AccessKey:  strings.TrimSpace(os.Getenv(anyTokenRocketMQAccessKeyEnv)),
-		SecretKey:  strings.TrimSpace(os.Getenv(anyTokenRocketMQSecretKeyEnv)),
-		SSLEnabled: sslEnabled,
-	}
-}
-
-// configureRocketMQSDK applies process-level SDK settings once during startup before any
-// producer dials:
-//   - Directly assigns rmq_client.EnableSsl (the SDK only reads rocketmq.client.enableSsl in init())
-//   - Wraps rmq_client.NewRpcClient (invoked dynamically by client_manager.go) to prepend
-//     WithRpcClientConnOption(WithZapLogger(zap.NewNop())), preventing the SDK's gRPC interceptor
-//     from writing synchronous logs and full error payloads to /tmp/rocketmq-logger.log
-//   - Silences the SDK's file/console logger noise via ResetLogger()
-func configureRocketMQSDK(sslEnabled bool) {
-	rocketMQSDKInitOnce.Do(func() {
-		applyRocketMQSDKConfig(sslEnabled)
-	})
-}
-
-func applyRocketMQSDKConfig(sslEnabled bool) {
-	if strings.TrimSpace(os.Getenv(rmq_client.CLIENT_ENABLE_SSL)) == "" {
-		rmq_client.EnableSsl = sslEnabled
-	}
-	origNewRpcClient := rmq_client.NewRpcClient
-	nopLogger := zap.NewNop()
-	rmq_client.NewRpcClient = func(target string, opts ...rmq_client.RpcClientOption) (rmq_client.RpcClient, error) {
-		wrapped := make([]rmq_client.RpcClientOption, 0, len(opts)+1)
-		wrapped = append(wrapped, rmq_client.WithRpcClientConnOption(rmq_client.WithZapLogger(nopLogger)))
-		wrapped = append(wrapped, opts...)
-		return origNewRpcClient(target, wrapped...)
-	}
-	if os.Getenv("mq.consoleAppender.enabled") == "" {
-		_ = os.Setenv("mq.consoleAppender.enabled", "false")
-	}
-	if os.Getenv("rocketmq.client.logLevel") == "" {
-		_ = os.Setenv("rocketmq.client.logLevel", "warn")
-	}
-	if os.Getenv("rocketmq.client.logRoot") == "" {
-		_ = os.Setenv("rocketmq.client.logRoot", os.TempDir())
-	}
-	rmq_client.ResetLogger()
-}
 
 type managedRocketMQProducer struct {
 	producer rmq_client.Producer
@@ -205,7 +96,12 @@ func (s *rocketMQTraceSink) acquireProducer(ctx context.Context) (*managedRocket
 	// Initialize outside s.mu so concurrent workers never block on a slow dial or stalled
 	// telemetry handshake and Close() never deadlocks.
 	created, err := s.startProducerWithProbe(ctx)
+	return s.finishProducerStart(created, err)
+}
 
+// finishProducerStart records the outcome of a producer start attempt under s.mu and, on
+// success, publishes the new producer with its inFlight WaitGroup already incremented.
+func (s *rocketMQTraceSink) finishProducerStart(created rmq_client.Producer, err error) (*managedRocketMQProducer, error) {
 	s.mu.Lock()
 	s.starting = false
 	if err != nil {
@@ -376,112 +272,4 @@ func (s *rocketMQTraceSink) Close(ctx context.Context) error {
 		m.closeAsync(ctx)
 	}
 	return nil
-}
-
-// extractRocketMQTCPTargets normalizes RocketMQ 5.x endpoint strings (matching SDK
-// pkg/utils.ParseTarget: bare host:port, semicolon/comma lists, ip:///host:port, and
-// http(s)://host:port URLs) into host:port dial targets.
-func extractRocketMQTCPTargets(rawEndpoints string) []string {
-	cleaned := strings.TrimSpace(rawEndpoints)
-	cleaned = strings.TrimPrefix(cleaned, "ip:///")
-	parts := strings.FieldsFunc(cleaned, func(r rune) bool {
-		return r == ';' || r == ','
-	})
-	targets := make([]string, 0, len(parts))
-	for _, raw := range parts {
-		item := strings.TrimSpace(raw)
-		if item == "" {
-			continue
-		}
-		if strings.Contains(item, "://") {
-			if u, err := url.Parse(item); err == nil && u.Host != "" {
-				host := u.Host
-				if !strings.Contains(host, ":") {
-					if strings.EqualFold(u.Scheme, "https") {
-						host += ":443"
-					} else {
-						host += ":80"
-					}
-				}
-				targets = append(targets, host)
-				continue
-			}
-		}
-		targets = append(targets, item)
-	}
-	return targets
-}
-
-func probeRocketMQEndpointTCP(ctx context.Context, rawEndpoints string, timeout time.Duration) error {
-	targets := extractRocketMQTCPTargets(rawEndpoints)
-	if len(targets) == 0 {
-		return fmt.Errorf("empty rocketmq endpoint")
-	}
-	dialer := &net.Dialer{Timeout: timeout}
-	var lastErr error
-	for _, addr := range targets {
-		probeCtx, cancel := context.WithTimeout(ctx, timeout)
-		conn, err := dialer.DialContext(probeCtx, "tcp", addr)
-		cancel()
-		if err == nil {
-			_ = conn.Close()
-			return nil
-		}
-		lastErr = err
-	}
-	return lastErr
-}
-
-// sanitizeRocketMQMessageKey ensures the key contains only printable non-whitespace ASCII
-// characters and fits within RocketMQ 5.x broker limits so malformed IDs never trigger
-// ILLEGAL_MESSAGE_KEY and isolate healthy brokers.
-func sanitizeRocketMQMessageKey(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(min(len(trimmed), rmqMaxMessageKeyBytes))
-	for i := 0; i < len(trimmed) && b.Len() < rmqMaxMessageKeyBytes; i++ {
-		c := trimmed[i]
-		if c >= 0x21 && c <= 0x7e {
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
-}
-
-func isNonRetryableRocketMQError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, errRocketMQFastFail) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	if rpcErr, ok := rmq_client.AsErrRpcStatus(err); ok {
-		code := rpcErr.GetCode()
-		// RocketMQ 5.x gRPC status codes in 40000..49999 are client/auth/topic/key/size errors,
-		// except 42900 (TOO_MANY_REQUESTS) and 40800 (REQUEST_TIMEOUT) which are transient.
-		if code >= 40000 && code < 50000 &&
-			code != int32(v2.Code_TOO_MANY_REQUESTS) &&
-			code != int32(v2.Code_REQUEST_TIMEOUT) {
-			return true
-		}
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "exceeds the threshold") ||
-		strings.Contains(msg, "message type not match") ||
-		strings.Contains(msg, "illegal_message_key") ||
-		strings.Contains(msg, "unauthorized") ||
-		strings.Contains(msg, "topic_not_found")
-}
-
-func anyTokenTraceTag(payload AnyTokenTracePayload) string {
-	if payload.RiskGateBlocked {
-		return "blocked"
-	}
-	if payload.GatewayValidationRejected || payload.StatusCode >= 400 {
-		return "error"
-	}
-	return "usage"
 }
