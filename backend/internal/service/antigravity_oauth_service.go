@@ -105,13 +105,10 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 		return nil, fmt.Errorf("state 无效")
 	}
 
-	// 确定代理 URL
-	proxyURL := session.ProxyURL
-	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	// 确定代理 URL：指定的 proxy_id 查不到时直接失败，不静默直连。
+	proxyURL, err := resolveOAuthExchangeProxyURL(ctx, s.proxyRepo, input.ProxyID, session.ProxyURL)
+	if err != nil {
+		return nil, err
 	}
 
 	client, err := antigravity.NewClient(proxyURL)

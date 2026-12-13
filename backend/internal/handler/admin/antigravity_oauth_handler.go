@@ -1,6 +1,7 @@
 package admin
 
 import (
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -59,6 +60,11 @@ func (h *AntigravityOAuthHandler) ExchangeCode(c *gin.Context) {
 		ProxyID:   req.ProxyID,
 	})
 	if err != nil {
+		// 结构化错误（如 400 PROXY_NOT_FOUND）保留 reason 供调用方判定，其余维持原有 400 文案。
+		if infraerrors.FromError(err).Reason != "" {
+			response.ErrorFrom(c, err)
+			return
+		}
 		response.BadRequest(c, "Token 交换失败: "+err.Error())
 		return
 	}
