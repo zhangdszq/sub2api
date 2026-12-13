@@ -1866,6 +1866,11 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	iterationTotal, _, hasCompaction := anthropicIterationUsage(usageNode)
 	mergeRawAnthropicCacheCreationUsage(usageNode, &response.Usage)
 	normalizeAnthropicCompatiblePromptUsage(usageNode, &response.Usage)
+	output := response.Usage.OutputTokens
+	if hasCompaction {
+		output = iterationTotal.OutputTokens
+	}
+	observeMessagesResponse(c, account, resp, body, output)
 
 	// 兼容 Kimi cached_tokens → cache_read_input_tokens
 	if response.Usage.CacheReadInputTokens == 0 {

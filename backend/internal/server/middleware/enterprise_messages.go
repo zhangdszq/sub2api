@@ -34,6 +34,7 @@ func EnterpriseMessagesCompatibility() gin.HandlerFunc {
 		body, ok := c.Request.Body.(*httputil.PrereadBody)
 		if ok && enterpriseMessagesKey(key) {
 			raw := body.Bytes()
+			defer service.ObserveEnterpriseMessages(c, key.ID, raw)()
 			if clean := compatibleMessagesBody(raw); clean != nil {
 				c.Set(originalMessagesBytes, len(raw))
 				requestmodel.ResetRequestBody(c.Request, clean)

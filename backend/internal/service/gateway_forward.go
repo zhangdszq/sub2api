@@ -981,6 +981,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err != nil {
 			return nil, err
 		}
+		observeMessagesWire(c, lastWireBody, usage)
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && !clientDisconnect {
