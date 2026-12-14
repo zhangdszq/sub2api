@@ -217,7 +217,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 					return ""
 				}(),
 			})
-			return nil, s.anthropicForwardError(account, resp, respBody, false)
+			return nil, s.anthropicMessagesForwardError(c, account, resp, respBody)
 		}
 		return s.handleRetryExhaustedError(ctx, resp, c, account, input.RequestModel)
 	}
@@ -249,7 +249,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 				return ""
 			}(),
 		})
-		return nil, s.anthropicForwardError(account, resp, respBody, false)
+		return nil, s.anthropicMessagesForwardError(c, account, resp, respBody)
 	}
 
 	if resp.StatusCode >= 400 {
@@ -968,7 +968,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	if !refused {
+	if refused {
+		c.Header("X-Should-Retry", "false")
+	} else {
 		body = restoreCompositeClientModel(ctx, body)
 		body = reverseToolNamesIfPresent(c, body)
 	}
@@ -998,6 +1000,11 @@ func writeAnthropicPassthroughResponseHeaders(dst http.Header, src http.Header, 
 		return
 	}
 	responseheaders.WriteFilteredHeaders(dst, src, filter)
+	// Never expose an upstream marker via custom header allowlists. A local
+	// masked 401 has an empty source header set and its own trusted marker.
+	if len(src.Values(relayFailureHeader)) != 0 {
+		deleteHeaderAllForms(dst, relayFailureHeader)
+	}
 	writeAnthropicResponseIDs(dst, src, filter)
 }
 

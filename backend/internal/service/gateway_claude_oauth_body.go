@@ -1662,6 +1662,11 @@ func forceEphemeralCacheControlTTL(body []byte, ttl string) []byte {
 			contentIdx := -1
 			content.ForEach(func(_, block gjson.Result) bool {
 				contentIdx++
+				// Signed history is opaque, including any cache metadata.
+				switch block.Get("type").Str {
+				case "thinking", "redacted_thinking":
+					return true
+				}
 				addPath(fmt.Sprintf("messages.%d.content.%d", msgIdx, contentIdx), block)
 				return true
 			})

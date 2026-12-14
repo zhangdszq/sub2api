@@ -114,8 +114,9 @@ func (s *GatewayService) selectLegacyAccount(ctx context.Context, groupID *int64
 func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (selection *AccountSelectionResult, selectionErr error) {
 	// One selector can traverse several scheduling layers. Transfer ownership
 	// only when a hydrated selection leaves this call.
+	diag, _ := ctx.Value(selectionDiagnosticsKey{}).(*SelectionDiagnostics)
 	if sessionHash != "" && s.sessionLimitCache != nil {
-		state := &selectionSessionState{}
+		state := &selectionSessionState{diagnostics: diag}
 		ctx = context.WithValue(ctx, selectionSessionKey{}, state)
 		defer func() {
 			if state.pending == nil {
@@ -319,6 +320,10 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 	}
 	selectedPlatform = platform
 	selectedUseMixed = useMixed
+	if diag != nil {
+		diag.Listed += len(accounts)
+		diag.ThresholdBlocked += len(thresholdBlocked)
+	}
 	if len(accounts) == 0 {
 		return nil, ErrNoAvailableAccounts
 	}
@@ -888,6 +893,9 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 		// re-check schedulability here so recently rate-limited/overloaded accounts
 		// are not selected again before the bucket is rebuilt.
 		if !s.isAccountSchedulableForSelection(acc) {
+			if diag != nil {
+				diag.Unavailable++
+			}
 			if acc.isTemporarilyUnavailableForCapacity() && s.isEligibleForDualPoolCapacityFallback(ctx, acc, platform, useMixed, requestedModel, isChannelRestricted) {
 				capacityFallback.unavailable(acc, requestedModel)
 			}
@@ -907,6 +915,9 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 			continue
 		}
 		if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
+			if diag != nil {
+				diag.ModelBlocked++
+			}
 			if acc.IsAllowedByDualPoolRiskGate(ctx) {
 				capacityFallback.unavailable(acc, requestedModel)
 			}
@@ -938,6 +949,9 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 		candidates = append(candidates, acc)
 	}
 
+	if diag != nil {
+		diag.Candidates += len(candidates)
+	}
 	if len(candidates) == 0 {
 		if len(waitQueues.fullLimits) != 0 {
 			return nil, ErrAccountWaitQueueFull
@@ -2142,7 +2156,24 @@ func (s *GatewayService) IncrementAccountRPM(ctx context.Context, accountID int6
 
 // Each state belongs to one synchronous selector invocation.
 type selectionSessionKey struct{}
-type selectionSessionState struct{ pending *sessionReservation }
+
+// SelectionDiagnostics is owned by one synchronous Messages selection.
+// Counts are attempts across layers/groups, not unique account or session IDs.
+// Reuse the existing traversal; do not load another snapshot on failure.
+type SelectionDiagnostics struct {
+	Listed, ThresholdBlocked, Candidates, Unavailable, ModelBlocked int
+	SessionDenied, RelayDenied, SessionCacheErrors                  int
+}
+type selectionDiagnosticsKey struct{}
+
+func WithSelectionDiagnostics(ctx context.Context, d *SelectionDiagnostics) context.Context {
+	return context.WithValue(ctx, selectionDiagnosticsKey{}, d)
+}
+
+type selectionSessionState struct {
+	pending     *sessionReservation
+	diagnostics *SelectionDiagnostics
+}
 
 // A timed reservation tracks all owners, including requests on an established
 // session. The returned callback stops renewal and settles just this owner.
@@ -2221,7 +2252,11 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 	// A regional relay is an API key at ingress. Keep the regional
 	// OAuth account's own reservation and limits unchanged.
 	if !account.IsAnthropicOAuthOrSetupToken() {
-		return s.admitRelaySession(ctx, account, sessionID, true)
+		allowed := s.admitRelaySession(ctx, account, sessionID, true)
+		if !allowed && state != nil && state.diagnostics != nil {
+			state.diagnostics.RelayDenied++
+		}
+		return allowed
 	}
 
 	maxSessions := account.GetMaxSessions()
@@ -2251,6 +2286,13 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 			reserve = cache.ReserveStandInSession
 		}
 		allowed, pending, err = reserve(ctx, account.ID, sessionID, maxSessions, idleTimeout, lease.owner)
+	}
+	if state.diagnostics != nil {
+		if err != nil {
+			state.diagnostics.SessionCacheErrors++
+		} else if !allowed {
+			state.diagnostics.SessionDenied++
+		}
 	}
 	if err != nil {
 		// An interrupted Redis response may already have acquired the slot.

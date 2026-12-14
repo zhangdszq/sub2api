@@ -771,6 +771,30 @@ func (s *GatewayService) writeAnthropicRetryAfter(c *gin.Context, headers http.H
 	}
 }
 
+// A regional gateway masks an internal credential failure as 502. Distinguish
+// that hop's local stop from provider backoff without forwarding auth details.
+// The marker is never accepted from clients or ordinary API providers.
+const relayFailureHeader = "X-AnyToken-Relay-Failure"
+const relayAuthFailure = "regional-credential"
+
+func (s *GatewayService) anthropicMessagesForwardError(c *gin.Context, account *Account, resp *http.Response, body []byte) *UpstreamFailoverError {
+	failure := s.anthropicForwardError(account, resp, body, false)
+	deleteHeaderAllForms(failure.ResponseHeaders, relayFailureHeader)
+	if resp.StatusCode != http.StatusBadGateway || failure.Reason != AnthropicRetryStoppedReason ||
+		c == nil || c.Request == nil || c.Writer == nil || c.Writer.Written() || IsResponseCommitted(c) || c.Request.Context().Err() != nil ||
+		c.Request.URL.Path != "/v1/messages" || !isTrustedAnyTokenRelayTarget(account, resp.Request) ||
+		len(resp.Header.Values("Retry-After")) != 0 || len(resp.Header.Values(relayFailureHeader)) != 1 ||
+		resp.Header.Get(relayFailureHeader) != relayAuthFailure {
+		return failure
+	}
+	// Only a different eligible route may be tried. Normal group policy,
+	// exhausted budgets and the no-retry signal to the client still apply.
+	failure.NextAccountAction = NextAccountRetry
+	failure.Scope = GatewayFailureScopeAccount
+	failure.Reason = "anthropic_regional_credential"
+	return failure
+}
+
 // WritePreservedAnthropicErrorResponse forwards a final upstream error, except
 // for credential failures on our hop. Once SSE has started,
 // its status is fixed, so deliver the complete error object as an error event.
@@ -781,6 +805,12 @@ func (s *GatewayService) WritePreservedAnthropicErrorResponse(c *gin.Context, re
 	// Our caller already recorded the actual upstream status for operations.
 	// Never forward the challenge, provider details or a client auth failure.
 	if resp.StatusCode == http.StatusUnauthorized {
+		if !c.Writer.Written() && c.Request != nil && c.Request.URL.Path == "/v1/messages" &&
+			resolveAnyTokenRelayHop(c.Request.Context(), anyTokenAPIKeyFromGin(c)) &&
+			len(resp.Header.Values("X-Should-Retry")) == 0 && len(resp.Header.Values("Retry-After")) == 0 &&
+			c.Writer.Header().Get("X-Should-Retry") == "" {
+			c.Header(relayFailureHeader, relayAuthFailure)
+		}
 		c.Writer.Header().Del("WWW-Authenticate")
 		c.Writer.Header().Del("Retry-After")
 		c.Header("X-Should-Retry", "false")
@@ -792,6 +822,14 @@ func (s *GatewayService) WritePreservedAnthropicErrorResponse(c *gin.Context, re
 	}
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	s.writeAnthropicRetryAfter(c, resp.Header)
+	if resp.StatusCode == http.StatusBadRequest && !c.Writer.Written() {
+		// A deterministic history mismatch cannot be repaired by replaying
+		// or removing provider-signed blocks. Return the original error.
+		message := strings.ToLower(gjson.GetBytes(body, "error.message").Str)
+		if strings.Contains(message, "thinking") && strings.Contains(message, "cannot be modified") {
+			c.Header("X-Should-Retry", "false")
+		}
+	}
 	if streamStarted {
 		c.Header("Content-Type", "text/event-stream")
 		errType := gjson.GetBytes(body, "error.type").String()
@@ -1864,6 +1902,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 		}
 		writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		WriteAnyTokenUpstreamProofHeaders(ctx, c, account, resp.Header)
+		c.Header("X-Should-Retry", "false")
 		c.Data(resp.StatusCode, "application/json", body)
 		return usage, nil
 	}

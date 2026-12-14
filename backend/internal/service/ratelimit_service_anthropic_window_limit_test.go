@@ -207,21 +207,68 @@ func TestHandleUpstreamError_AnthropicFableCreditsRequiredFallsBackToRequestedMo
 	require.True(t, repo.lastModelRateLimitReset.After(startedAt))
 }
 
-func TestHandleUpstreamError_AnthropicNonFableCreditsRequiredKeepsLegacyBehavior(t *testing.T) {
-	resetAt := time.Now().Add(2 * time.Hour).Truncate(time.Second)
-	headers := http.Header{}
-	headers.Set("anthropic-ratelimit-unified-reset", strconv.FormatInt(resetAt.Unix(), 10))
+func TestAnthropicCreditScope(t *testing.T) {
+	for _, tc := range []struct{ requested, reported, canonical string }{
+		{"claude-opus-4-6", "claude-opus-4-6", "claude-opus-4-6"},
+		{"claude-sonnet-4-6", "", "claude-sonnet-4-6"},
+		{"claude-haiku-4-5[1m]", "claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"},
+		{"claude-opus-5", "claude-sonnet-5", ""},
+		{"", "", ""},
+		{"other", "other", ""},
+	} {
+		t.Run(tc.requested, func(t *testing.T) {
+			resetAt := time.Now().Add(18 * 24 * time.Hour).Truncate(time.Second)
+			headers := http.Header{}
+			headers.Set("anthropic-ratelimit-unified-reset", strconv.FormatInt(resetAt.Unix(), 10))
+			repo := &anthropicWindowLimitRepo{}
+			svc := NewRateLimitService(repo, nil, nil, nil, nil)
+			account := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic}
+			body := []byte(`{"error":{"message":"Usage credits are required for this model.","details":{"error_code":"credits_required","model":"` + tc.reported + `"}}}`)
+			svc.HandleUpstreamError(context.Background(), account, 429, headers, body, tc.requested)
+			if tc.canonical == "" {
+				require.Equal(t, 1, repo.rateLimitCalls)
+				require.Zero(t, repo.modelRateLimitCalls)
+				return
+			}
+			require.Zero(t, repo.rateLimitCalls)
+			require.Zero(t, repo.sessionWindowCalls)
+			require.Equal(t, 1, repo.modelRateLimitCalls)
+			require.Equal(t, anthropicCreditScopePrefix+tc.canonical, repo.lastModelRateLimitScope)
+			require.Equal(t, resetAt, repo.lastModelRateLimitReset)
+			account.Extra = map[string]any{modelRateLimitsKey: map[string]any{repo.lastModelRateLimitScope: map[string]any{"rate_limit_reset_at": resetAt.Format(time.RFC3339)}}}
+			require.Positive(t, account.GetModelRateLimitRemainingTime(tc.requested))
+			require.Positive(t, account.GetModelRateLimitRemainingTime(tc.canonical))
+			require.Zero(t, account.GetModelRateLimitRemainingTime("claude-opus-4-8"))
+			require.Zero(t, account.GetModelRateLimitRemainingTime("claude-fable-5"))
+		})
+	}
+}
 
-	repo := &anthropicWindowLimitRepo{}
-	svc := NewRateLimitService(repo, nil, nil, nil, nil)
-	account := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic}
-	body := []byte(`{"type":"error","error":{"details":{"error_code":"credits_required","model":"claude-opus-5"},"message":"Usage credits are required for this model."}}`)
-
-	svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, headers, body, "claude-opus-5")
-
-	require.Zero(t, repo.modelRateLimitCalls)
-	require.Equal(t, 1, repo.rateLimitCalls)
-	require.Equal(t, resetAt, repo.lastRateLimitReset)
+func TestAnthropicCreditScopeRespectsIndependentLimits(t *testing.T) {
+	for _, window := range []string{"", "5h", "7d"} {
+		t.Run(window, func(t *testing.T) {
+			repo := &anthropicWindowLimitRepo{}
+			svc := NewRateLimitService(repo, nil, nil, nil, nil)
+			account := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic}
+			h := http.Header{"Retry-After": {"600"}}
+			now := time.Now()
+			h.Set("anthropic-ratelimit-unified-reset", strconv.FormatInt(now.Add(time.Minute).Unix(), 10))
+			if window != "" {
+				h.Set("anthropic-ratelimit-unified-"+window+"-status", "rejected")
+				h.Set("anthropic-ratelimit-unified-"+window+"-reset", strconv.FormatInt(now.Add(time.Hour).Unix(), 10))
+			}
+			svc.HandleUpstreamError(context.Background(), account, 429, h, []byte(`{"error":{"message":"Usage credits are required for this model.","details":{"error_code":"credits_required"}}}`), "claude-opus-4-6")
+			require.Equal(t, 1, repo.modelRateLimitCalls)
+			require.True(t, repo.lastModelRateLimitReset.After(now.Add(599*time.Second)))
+			require.Zero(t, repo.sessionWindowCalls)
+			if window == "" {
+				require.Zero(t, repo.rateLimitCalls)
+			} else {
+				require.Equal(t, 1, repo.rateLimitCalls)
+				require.Equal(t, now.Add(time.Hour).Unix(), repo.lastRateLimitReset.Unix())
+			}
+		})
+	}
 }
 
 func TestHandleUpstreamError_AnthropicSharedWindowStillWinsWithFableCreditsRequired(t *testing.T) {
@@ -488,4 +535,64 @@ func TestAnthropic429FableWindowCreditsAndExplicitWaitRemainIndependent(t *testi
 	require.Equal(t, []string{anthropicFableWindowKey}, store.clearedScopes)
 	require.True(t, account.isModelRateLimitedWithContext(context.Background(), "claude-fable-5[1m]"))
 	require.False(t, account.isModelRateLimitedWithContext(context.Background(), "claude-sonnet-5"))
+}
+
+func TestAnthropicLongContextCreditScope(t *testing.T) {
+	for _, model := range []string{"claude-opus-4-6", "claude-sonnet-4-6"} {
+		t.Run(model, func(t *testing.T) {
+			resetAt := time.Now().Add(18 * 24 * time.Hour).Truncate(time.Second)
+			h := http.Header{}
+			h.Set("anthropic-ratelimit-unified-reset", strconv.FormatInt(resetAt.Unix(), 10))
+			repo := &anthropicWindowLimitRepo{}
+			svc := NewRateLimitService(repo, nil, nil, nil, nil)
+			a := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic, Status: StatusActive, Schedulable: true}
+			const denial = `{"error":{"message":"Usage credits are required for long context requests.","details":{"error_code":"credits_required","disabled_reason":"org_level_disabled","exhausted_included_allowance":false}}}`
+			ctx := context.Background()
+			svc.HandleUpstreamError(ctx, a, 429, h, []byte(denial), model)
+			require.Zero(t, repo.rateLimitCalls)
+			require.Zero(t, repo.sessionWindowCalls)
+			require.Equal(t, 1, repo.modelRateLimitCalls)
+			require.Equal(t, anthropicLongCreditScopePrefix+model, repo.lastModelRateLimitScope)
+			require.Equal(t, resetAt, repo.lastModelRateLimitReset)
+			a.Extra = map[string]any{modelRateLimitsKey: map[string]any{repo.lastModelRateLimitScope: map[string]any{"rate_limit_reset_at": resetAt.Format(time.RFC3339)}}}
+			for _, tc := range []struct {
+				suffix, beta string
+				want         bool
+			}{
+				{"", "", true}, {"", "other", true}, {"[1m][1m]", "", false}, {"", "other,context-1m-2025-08-07", false},
+			} {
+				parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(`{"model":"`+model+tc.suffix+`","max_tokens":42,"messages":[]}`)), PlatformAnthropic)
+				require.NoError(t, err)
+				require.Equal(t, model, parsed.Model)
+				selectCtx, _ := WithAnthropicContextSelection(ctx, parsed, http.Header{"Anthropic-Beta": {tc.beta}})
+				require.Equal(t, tc.want, a.IsSchedulableForModelWithContext(selectCtx, model))
+				require.True(t, a.IsSchedulableForModelWithContext(selectCtx, "claude-opus-5-5"))
+			}
+			require.Positive(t, a.GetModelRateLimitRemainingTime(model+"[1m]"))
+			h.Set("anthropic-ratelimit-unified-5h-status", "rejected")
+			h.Set("anthropic-ratelimit-unified-5h-reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+			svc.HandleUpstreamError(ctx, a, 429, h, []byte(denial), model)
+			require.Equal(t, 1, repo.rateLimitCalls)
+			require.Equal(t, 2, repo.modelRateLimitCalls)
+			require.True(t, repo.lastRateLimitReset.Before(resetAt))
+		})
+	}
+}
+
+func TestCreditsRequiredDoesNotReleaseUnknownAccountLimit(t *testing.T) {
+	for _, body := range []string{
+		`{"error":{"details":{"error_code":"credits_required"}}}`,
+		`{"error":{"message":"Usage credits are required for long context requests.","details":{"error_code":"credits_required","exhausted_included_allowance":true}}}`,
+		`{"error":{"message":"Usage credits are required for long context requests.","details":{"error_code":"credits_required"}}}`,
+		`{"error":{"details":{"error_code":"enforced_spend_limit_reached"}}}`,
+	} {
+		h := http.Header{}
+		h.Set("anthropic-ratelimit-unified-reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+		repo := &anthropicWindowLimitRepo{}
+		svc := NewRateLimitService(repo, nil, nil, nil, nil)
+		a := &Account{ID: 42, Type: AccountTypeOAuth, Platform: PlatformAnthropic}
+		svc.HandleUpstreamError(context.Background(), a, 429, h, []byte(body), "claude-opus-4-6")
+		require.Equal(t, 1, repo.rateLimitCalls)
+		require.Zero(t, repo.modelRateLimitCalls)
+	}
 }

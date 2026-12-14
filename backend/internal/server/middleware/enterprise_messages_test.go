@@ -203,3 +203,40 @@ func TestEnterpriseLargeStringChoiceBoundaries(t *testing.T) {
 		require.Empty(t, fields)
 	}
 }
+
+func TestEnterpriseLargeTokenLimit(t *testing.T) {
+	key := &service.APIKey{UserID: 4, User: &service.User{ID: 4, Email: "org-c@enterprise.anytoken.internal", RestrictPublicGroups: true}}
+	const template = `{ "model":"claude-opus-5-5", "max_output_tokens" : 64, "messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"keep","signature":"abc"},{"type":"redacted_thinking","data":"xyz"}]},{"role":"user","content":"PAD"}],"metadata":{"max_output_tokens":4}}`
+	raw := strings.Replace(template, "PAD", strings.Repeat("x", enterpriseAliasesMaxBytes), 1)
+	for _, name := range []string{"max_output_tokens", "max_completion_tokens"} {
+		original := strings.Replace(raw, "max_output_tokens", name, 1)
+		body := []byte(original)
+		clean, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, key, body)
+		require.NoError(t, err)
+		require.Equal(t, []string{name}, fields)
+		require.True(t, original == string(body))
+		require.True(t, strings.Replace(raw, "max_output_tokens", "max_tokens", 1) == string(clean))
+	}
+	for _, value := range []string{"0", "-1", "32001", "3.2e4", "null", `"16"`, `32,"unknown":1`, `32,"max_tokens":32`, `1,"max_completion_tokens":2`} {
+		clean, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, key, []byte(strings.Replace(raw, "64", value, 1)))
+		require.Error(t, err)
+		require.Nil(t, clean)
+		require.Empty(t, fields)
+	}
+	atLimit := strings.Replace(raw, "64", `32000,"tool_choice":"none"`, 1)
+	atLimit += strings.Repeat(" ", enterpriseMessagesMaxBytes-len(atLimit))
+	clean, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, key, []byte(atLimit))
+	require.NoError(t, err)
+	require.Equal(t, []string{"max_output_tokens", "tool_choice"}, fields)
+	require.True(t, strings.Contains(string(clean), `"max_tokens" : 32000`))
+	require.True(t, strings.Contains(string(clean), `"tool_choice":{"type":"none"}`))
+	for _, in := range []struct {
+		k *service.APIKey
+		b string
+	}{{key, atLimit + " "}, {nil, raw}} {
+		clean, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, in.k, []byte(in.b))
+		require.NoError(t, err)
+		require.Nil(t, clean)
+		require.Empty(t, fields)
+	}
+}

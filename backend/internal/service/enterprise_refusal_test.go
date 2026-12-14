@@ -61,6 +61,9 @@ func TestEnterpriseRefusalOnce(t *testing.T) {
 			require.Len(t, u.bodies, 1)
 			require.Equal(t, 200, rec.Code)
 			require.Equal(t, tc.raw, rec.Body.String())
+			if !tc.stream {
+				require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+			}
 			events := logs.FilterMessage("gateway.messages_refusal").All()
 			require.Len(t, events, 1)
 			fields := events[0].ContextMap()

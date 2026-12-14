@@ -856,7 +856,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					return ""
 				}(),
 			})
-			return nil, s.anthropicForwardError(account, resp, respBody, false)
+			return nil, s.anthropicMessagesForwardError(c, account, resp, respBody)
 		}
 		return s.handleRetryExhaustedError(ctx, resp, c, account, reqModel)
 	}
@@ -888,7 +888,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				return ""
 			}(),
 		})
-		return nil, s.anthropicForwardError(account, resp, respBody, false)
+		return nil, s.anthropicMessagesForwardError(c, account, resp, respBody)
 	}
 	if resp.StatusCode >= 400 {
 		// 可选：对部分 400 触发 failover（默认关闭以保持语义）

@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"maps"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 )
 
@@ -21,9 +23,24 @@ const (
 	anthropicFableRateLimitKey   = "claude-fable-5" // existing cooldowns and administrator thresholds
 	anthropicFableWindowKey      = "anthropic:fable:7d_oi"
 	anthropicFableRequiredKey    = "anthropic:fable:required"
+	anthropicCreditScopePrefix   = "anthropic:credits:"
 	anthropicOverloadScopePrefix = "anthropic:overload:"
 	anthropicOverloadReason      = "anthropic_529_overload"
 )
+
+const anthropicLongCreditScopePrefix = "anthropic:credits:long_context:"
+
+type anthropicLongContextKey struct{}
+
+// Capture the client opt-in before model normalization or any gateway-added
+// headers. Neither request size nor the model's context capacity proves use.
+func WithAnthropicContextSelection(ctx context.Context, p *ParsedRequest, h http.Header) (context.Context, bool) {
+	if (p != nil && p.Body != nil && p.Body.parsed != nil && p.Body.parsed.longContextSelected) ||
+		containsBetaToken(anthropicClientBetaHeader(h), claude.BetaContext1M) {
+		return context.WithValue(ctx, anthropicLongContextKey{}, true), true
+	}
+	return ctx, false
+}
 
 // isRateLimitActiveForKey 检查指定 key 的限流是否生效
 func (a *Account) isRateLimitActiveForKey(key string) bool {
@@ -98,6 +115,16 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 			}
 			keys = append(keys, anthropicFableWindowKey, anthropicFableRequiredKey)
 		}
+		if limits, ok := a.Extra[modelRateLimitsKey].(map[string]any); ok && len(limits) > 0 {
+			canonical := canonicalAnthropicCreditModel(modelKey)
+			if scope := anthropicCreditScopePrefix + canonical; limits[scope] != nil {
+				keys = append(keys, scope)
+			}
+			if scope := anthropicLongCreditScopePrefix + canonical; limits[scope] != nil &&
+				((ctx != nil && ctx.Value(anthropicLongContextKey{}) == true) || normalizeClaudeCodeLongContextModel(requestedModel) != requestedModel) {
+				keys = append(keys, scope)
+			}
+		}
 		if overloadScope := anthropicOverloadScopeForModel(modelKey); overloadScope != "" && overloadScope != modelKey {
 			keys = append(keys, overloadScope)
 		}
@@ -107,6 +134,10 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 		}
 	}
 	return keys
+}
+
+func canonicalAnthropicCreditModel(id string) string {
+	return claude.NormalizeModelID(normalizeClaudeCodeLongContextModel(strings.ToLower(strings.TrimSpace(id))))
 }
 
 // isAnthropicFableModel 判断是否为 Fable 模型家族（claude-fable-5、claude-fable-5[1m] 等变体）

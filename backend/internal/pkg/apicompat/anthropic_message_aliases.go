@@ -292,3 +292,135 @@ func enterpriseToolChoice(body []byte, choice gjson.Result, forced bool) ([]byte
 	}
 	return auto, nil
 }
+
+// RectifyLargeAnthropicMessageAliases only renames a single explicit token
+// budget before applying the existing large-body tool policy. This path runs
+// after duplicate-key rejection. Never expand metadata or other alias rules.
+func RectifyLargeAnthropicMessageAliases(body []byte) ([]byte, []string, error) {
+	alias := "max_output_tokens"
+	value := gjson.GetBytes(body, alias)
+	completion := gjson.GetBytes(body, "max_completion_tokens")
+	if !value.Exists() {
+		if !completion.Exists() {
+			return RectifyAnthropicToolChoice(body)
+		}
+		alias, value = "max_completion_tokens", completion
+	} else if completion.Exists() {
+		return nil, nil, errors.New("provide only one token limit on large Messages requests")
+	}
+	if gjson.GetBytes(body, "shared_space_id").Exists() {
+		return nil, nil, nil
+	}
+	if gjson.GetBytes(body, "max_tokens").Exists() {
+		return nil, nil, errors.New("provide only one token limit on large Messages requests")
+	}
+	if !validMessageAliasBudget(value) {
+		return nil, nil, errMessageAliasBudget
+	}
+	if !utf8.Valid(body) || !gjson.ValidBytes(body) {
+		return nil, nil, errors.New("invalid Messages JSON")
+	}
+	// The validated integer is unquoted. Walk back only over the colon
+	// and JSON whitespace. Require a literal key and leave nested fields alone.
+	end := value.Index
+	for end > 0 && (body[end-1] == ' ' || body[end-1] == '\r' || body[end-1] == '\n' || body[end-1] == '\t' || body[end-1] == ':') {
+		end--
+	}
+	start := end - len(alias) - 2
+	if start < 1 || string(body[start:end]) != `"`+alias+`"` {
+		return nil, nil, errors.New("invalid token limit key")
+	}
+	out := make([]byte, 0, len(body))
+	out = append(out, body[:start]...)
+	out = append(out, `"max_tokens"`...)
+	out = append(out, body[end:]...)
+	clean, fields, err := RectifyAnthropicToolChoice(out)
+	if err != nil {
+		return nil, nil, err
+	}
+	if clean != nil {
+		out = clean
+	}
+	if gjson.GetBytes(out, "max_tokens").Raw != value.Raw {
+		return nil, nil, errors.New("could not preserve the original token limit")
+	}
+	return out, append([]string{alias}, fields...), nil
+}
+
+// RectifyAnthropicFunctionTools accepts only lossless, explicit declarations.
+// Do not create tool results, infer schemas, drop strictness, or combine native
+// and foreign tool lists. The caller already rejected duplicate JSON fields.
+func RectifyAnthropicFunctionTools(body []byte) ([]byte, error) {
+	if gjson.GetBytes(body, "tools.0.type").Str != "function" {
+		return nil, nil
+	}
+	invalid := errors.New("function tools require a name and explicit object parameters without unsupported options")
+	if !validMessageAliasBudget(gjson.GetBytes(body, "max_tokens")) || !utf8.Valid(body) || !gjson.ValidBytes(body) {
+		return nil, invalid
+	}
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.IsArray() {
+		return nil, invalid
+	}
+	valid := true
+	names := make(map[string]bool)
+	out := []byte{'['}
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		if !tool.IsObject() || tool.Get("type").Str != "function" {
+			valid = false
+			return false
+		}
+		fn := tool.Get("function")
+		wrapped := fn.Exists()
+		if wrapped {
+			if !fn.IsObject() {
+				valid = false
+				return false
+			}
+			tool.ForEach(func(k, v gjson.Result) bool {
+				valid = k.Str == "type" || k.Str == "function"
+				return valid
+			})
+			if !valid {
+				return false
+			}
+		} else {
+			fn = tool
+		}
+		name := fn.Get("name")
+		schema := fn.Get("parameters")
+		if name.Type != gjson.String || name.Str == "" || names[name.Str] || !schema.IsObject() || schema.Get("type").Str != "object" {
+			valid = false
+			return false
+		}
+		names[name.Str] = true
+		if len(out) > 1 {
+			out = append(out, ',')
+		}
+		out = append(out, '{')
+		out = append(out, `"name":`...)
+		out = append(out, name.Raw...)
+		out = append(out, `,"input_schema":`...)
+		out = append(out, schema.Raw...)
+		fn.ForEach(func(k, v gjson.Result) bool {
+			switch k.Str {
+			case "name", "parameters":
+			case "type":
+				valid = !wrapped
+			case "description":
+				valid = v.Type == gjson.String
+				out = append(out, `,"description":`...)
+				out = append(out, v.Raw...)
+			default:
+				valid = false
+			}
+			return valid
+		})
+		out = append(out, '}')
+		return valid
+	})
+	if !valid || len(names) == 0 {
+		return nil, invalid
+	}
+	return sjson.SetRawBytes(body, "tools", append(out, ']'))
+}

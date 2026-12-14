@@ -391,11 +391,14 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	if statusCode == http.StatusTooManyRequests && account.Platform == PlatformAnthropic {
 		// 429 也携带最新用量；在窗口限流分支提前返回前保留耗尽时的周额度。
 		s.samplePassiveUsageFromHeaders(ctx, account, headers)
-		fableLimited := s.persistAnthropicFable429(ctx, account, headers, responseBody, firstRequestedModel(requestedModel))
+		scoped := s.persistAnthropicModel429(ctx, account, headers, responseBody, firstRequestedModel(requestedModel))
 		if s.persistAnthropicExhaustedWindowLimit(ctx, account, headers) {
 			return false
 		}
-		if fableLimited {
+		// An exhausted shared window without a usable reset must still
+		// fall through to the normal account-level fallback.
+		if scoped && !isAnthropicWindowRejected(headers, "5h") && !isAnthropicWindowRejected(headers, "7d") &&
+			!isAnthropicWindowExceeded(headers, "5h") && !isAnthropicWindowExceeded(headers, "7d") {
 			return false
 		}
 	}
@@ -1712,7 +1715,12 @@ type ModelRateLimitDeadline struct {
 	Reason string    `json:"reason"`
 }
 
-func (s *RateLimitService) persistAnthropicFable429(ctx context.Context, account *Account, headers http.Header, body []byte, requestedModel string) bool {
+// A credits error applies to the provider model that was actually sent.
+// Keep it independent from both shared quota windows and Fable's 7d_oi.
+// Bound scope names and reject unknown/mismatched provider identifiers.
+var anthropicCreditModelID = regexp.MustCompile(`^claude-(opus|sonnet|haiku)-[0-9]{1,2}(-[0-9]{1,2})?(-[0-9]{8})?$`)
+
+func (s *RateLimitService) persistAnthropicModel429(ctx context.Context, account *Account, headers http.Header, body []byte, requestedModel string) bool {
 	if s == nil || s.accountRepo == nil || account == nil {
 		return false
 	}
@@ -1720,7 +1728,33 @@ func (s *RateLimitService) persistAnthropicFable429(ctx context.Context, account
 	if model == "" {
 		model = requestedModel
 	}
-	creditsRequired := isAnthropicFableModel(model) && strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "error.details.error_code").String()), "credits_required")
+	creditsRequired := strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "error.details.error_code").String()), "credits_required")
+	scope := anthropicFableRequiredKey
+	if creditsRequired && !isAnthropicFableModel(model) {
+		canonical := canonicalAnthropicCreditModel(model)
+		if !anthropicCreditModelID.MatchString(canonical) || (requestedModel != "" && canonicalAnthropicCreditModel(requestedModel) != canonical) {
+			return false
+		}
+		if gjson.GetBytes(body, "error.details.exhausted_included_allowance").Type == gjson.True {
+			return false
+		}
+		switch strings.TrimSuffix(strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "error.message").Str)), ".") {
+		case "usage credits are required for long context requests":
+			// Only narrow a confirmed feature denial. An exhausted plan or
+			// ambiguous entitlement must retain the shared limit.
+			if gjson.GetBytes(body, "error.details.exhausted_included_allowance").Type != gjson.False {
+				return false
+			}
+			scope = anthropicLongCreditScopePrefix + canonical
+		case "usage credits are required for this model":
+			scope = anthropicCreditScopePrefix + canonical
+		default:
+			if gjson.GetBytes(body, "error.details.model").Str == "" {
+				return false
+			}
+			scope = anthropicCreditScopePrefix + canonical
+		}
+	}
 	now := time.Now()
 	window := selectAnthropicFableWindowLimit(headers, now)
 	retryAt := anthropicRetryDeadline(headers, now, time.Time{})
@@ -1738,6 +1772,11 @@ func (s *RateLimitService) persistAnthropicFable429(ctx context.Context, account
 	reason := "anthropic_fable_retry_after"
 	if creditsRequired {
 		reason = anthropicFableCreditsRequiredReason
+		if strings.HasPrefix(scope, anthropicLongCreditScopePrefix) {
+			reason = "anthropic_long_context_credits_required"
+		} else if scope != anthropicFableRequiredKey {
+			reason = "anthropic_model_credits_required"
+		}
 		creditReset, _ := parseAnthropicResetTimestamp(headers.Get("anthropic-ratelimit-unified-reset"), now, 366*24*time.Hour)
 		if creditReset.After(retryAt) {
 			retryAt = creditReset
@@ -1749,7 +1788,7 @@ func (s *RateLimitService) persistAnthropicFable429(ctx context.Context, account
 		}
 	}
 	if !retryAt.IsZero() {
-		deadlines = append(deadlines, ModelRateLimitDeadline{Scope: anthropicFableRequiredKey, Until: retryAt, Reason: reason})
+		deadlines = append(deadlines, ModelRateLimitDeadline{Scope: scope, Until: retryAt, Reason: reason})
 	}
 	if len(deadlines) == 0 {
 		return true
@@ -1758,13 +1797,15 @@ func (s *RateLimitService) persistAnthropicFable429(ctx context.Context, account
 		ExtendModelRateLimitDeadlines(context.Context, int64, []ModelRateLimitDeadline) error
 	}); ok {
 		if err := store.ExtendModelRateLimitDeadlines(ctx, account.ID, deadlines); err != nil {
-			slog.Warn("anthropic_fable_rate_limit_set_failed", "account_id", account.ID, "error", err)
+			slog.Warn("anthropic_model_rate_limit_set_failed", "account_id", account.ID, "error", err)
+			return false
 		}
 	} else {
 		// Compatibility for alternate account repositories without batch writes.
 		for _, limit := range deadlines {
 			if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, limit.Scope, limit.Until, limit.Reason); err != nil {
-				slog.Warn("anthropic_fable_rate_limit_set_failed", "account_id", account.ID, "scope", limit.Scope, "error", err)
+				slog.Warn("anthropic_model_rate_limit_set_failed", "account_id", account.ID, "scope", limit.Scope, "error", err)
+				return false
 			}
 		}
 	}

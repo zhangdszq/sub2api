@@ -176,6 +176,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	body = parsedReq.Body.Bytes()
 	reqModel := parsedReq.Model
+	if longCtx, selected := service.WithAnthropicContextSelection(c.Request.Context(), parsedReq, c.Request.Header); selected {
+		c.Request = c.Request.WithContext(longCtx)
+	}
 	reqStream := parsedReq.Stream
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	aliasFields, err := h.rectifyEnterpriseMessageAliases(c, apiKey, parsedReq)
@@ -712,6 +715,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			selCtx := service.WithStickyRequestContext(fs.SelectionContext(c.Request.Context()), service.StickyRequestContext{
 				AllowStandInBackSwitch: service.IsRealUserMessage(attemptParsedReq) && !hasClaudeThread,
 			})
+			var selectionStats service.SelectionDiagnostics
+			selCtx = service.WithSelectionDiagnostics(selCtx, &selectionStats)
 			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selCtx, currentAPIKey.GroupID, sessionKey, reqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
 			pendingSession = selection
 			if errors.Is(err, service.ErrAccountWaitQueueFull) {
@@ -733,6 +738,14 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Int64p("group_id", currentAPIKey.GroupID),
 						zap.String("platform", platform),
 						zap.Bool("fallback_used", fallbackUsed),
+						zap.Int("listed", selectionStats.Listed),
+						zap.Int("threshold_blocked", selectionStats.ThresholdBlocked),
+						zap.Int("fallback_candidates", selectionStats.Candidates),
+						zap.Int("unavailable", selectionStats.Unavailable),
+						zap.Int("model_blocked", selectionStats.ModelBlocked),
+						zap.Int("session_denied_attempts", selectionStats.SessionDenied),
+						zap.Int("relay_denied_attempts", selectionStats.RelayDenied),
+						zap.Int("session_cache_errors", selectionStats.SessionCacheErrors),
 						zap.Bool("model_not_found", cls.ModelNotFound),
 						zap.Error(err),
 					)

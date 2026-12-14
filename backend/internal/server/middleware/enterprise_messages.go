@@ -72,7 +72,7 @@ func EnterpriseMessagesBodySize(c *gin.Context, body []byte) int {
 }
 
 // RectifyEnterpriseMessagesAliases runs after duplicate rejection and platform
-// resolution. Large bodies only qualify for tool_choice normalization.
+// resolution. Large bodies only qualify for explicit limits and tool normalization.
 func RectifyEnterpriseMessagesAliases(c *gin.Context, key *service.APIKey, raw []byte) ([]byte, []string, error) {
 	size := EnterpriseMessagesBodySize(c, raw)
 	if size > enterpriseMessagesMaxBytes || !enterpriseMessagesKey(key) {
@@ -82,12 +82,25 @@ func RectifyEnterpriseMessagesAliases(c *gin.Context, key *service.APIKey, raw [
 	var fields []string
 	var err error
 	if size > enterpriseAliasesMaxBytes {
-		clean, fields, err = apicompat.RectifyAnthropicToolChoice(raw)
+		clean, fields, err = apicompat.RectifyLargeAnthropicMessageAliases(raw)
 	} else {
 		clean, fields, err = apicompat.RectifyAnthropicMessageAliases(raw, service.HasLegacyStructuredOutputBeta(c.Request.Header))
 	}
-	if err != nil || len(fields) == 0 {
+	if err != nil {
 		return nil, nil, err
+	}
+	normalized := clean
+	if normalized == nil {
+		normalized = raw
+	}
+	if converted, toolErr := apicompat.RectifyAnthropicFunctionTools(normalized); toolErr != nil {
+		return nil, nil, toolErr
+	} else if converted != nil {
+		clean = converted
+		fields = append(fields, "tools")
+	}
+	if len(fields) == 0 {
+		return nil, nil, nil
 	}
 	// Only the small-body path can remove aliases that originally prevented
 	// metadata cleanup. Never relax model, UID or unknown-field validation.

@@ -111,7 +111,7 @@ type gatewayRequestBodyState struct {
 	maxTokens                                                  int
 	protocol                                                   string
 	anthropicTopLevelErr                                       error
-	anthropicAliasCandidate                                    bool
+	anthropicAliasCandidate, longContextSelected               bool
 	systemRange, messagesRange, inputRange                     jsonRange
 	fingerprint                                                uint64
 }
@@ -245,6 +245,10 @@ func scanGatewayRequestRoot(body []byte, protocol string) gatewayRequestRootFiel
 		switch key.Str {
 		case "max_completion_tokens", "max_output_tokens", "stop", "reasoning_effort", "response_format", "output_format":
 			f.anthropicAliasCandidate = checkAnthropicFields
+		case "tools":
+			if checkAnthropicFields && value.IsArray() && value.Get("0.type").Str == "function" {
+				f.anthropicAliasCandidate = true
+			}
 		case "tool_choice":
 			if checkAnthropicFields && (value.Type == gjson.String || apicompat.IsForcedAnthropicToolChoice(value)) {
 				f.anthropicAliasCandidate = true
@@ -374,6 +378,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 	parsed.protocol = protocol
 
 	fields := scanGatewayRequestRoot(bodyBytes, protocol)
+	longContextSelected := false
 
 	if fields.model.Exists() {
 		if fields.model.Type != gjson.String {
@@ -383,6 +388,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 		if protocol == domain.PlatformAnthropic {
 			normalizedModel := normalizeClaudeCodeLongContextModel(parsed.Model)
 			if normalizedModel != parsed.Model {
+				longContextSelected = true
 				normalizedBody, err := sjson.SetBytes(bodyBytes, "model", normalizedModel)
 				if err != nil {
 					return fmt.Errorf("normalize model field: %w", err)
@@ -428,6 +434,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 	setGatewayRequestRangesFromFields(parsed, protocol, fields)
 	parsed.saveBodyState(fields.anthropicTopLevelErr)
 	parsed.Body.parsed.anthropicAliasCandidate = fields.anthropicAliasCandidate
+	parsed.Body.parsed.longContextSelected = longContextSelected
 	return nil
 }
 

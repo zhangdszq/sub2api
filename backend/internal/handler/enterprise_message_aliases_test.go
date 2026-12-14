@@ -74,8 +74,8 @@ func TestEnterpriseAliasesScopeAndParsedBody(t *testing.T) {
 			require.NoError(t, err)
 			ensureCompositeTargetPlatform(c, key, parsed.Model)
 			fields, err := h.rectifyEnterpriseMessageAliases(c, key, parsed)
-			if scenario == "oversize mixed" {
-				require.Error(t, err) // No native budget. Do not promote the alias.
+			if scenario == "oversize mixed" || scenario == "oversize" {
+				require.Error(t, err) // Large bodies do not qualify for stop normalization.
 			} else {
 				require.NoError(t, err)
 			}
@@ -262,5 +262,40 @@ func TestEnterpriseLargeChoiceAfterMetadata(t *testing.T) {
 			r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(raw)))
 			require.Equal(t, http.StatusOK, rec.Code)
 		})
+	}
+}
+
+func TestEnterpriseMessagesFunctionToolCompatibility(t *testing.T) {
+	const fields = `"name":"lookup","description":"test","parameters":{"type":"object","properties":{"a":{"type":"string"}}}`
+	for _, tc := range []struct {
+		spec string
+		ok   bool
+	}{
+		{`{"type":"function","function":{` + fields + `}}`, true},
+		{`{"type":"function",` + fields + `}`, true},
+		{`{"type":"function","function":{` + fields + `,"strict":true}}`, false},
+		{`{"type":"function","private":"x","function":{` + fields + `}}`, false},
+		{`{"type":"function","name":"lookup"}`, false},
+		{`{"type":"function",` + fields + `},{"type":"function",` + fields + `}`, false},
+		{`{"type":"function",` + fields + `},{"name":"two","input_schema":{"type":"object"}}`, false},
+	} {
+		for _, size := range []int{5, 600000} {
+			h, key, _ := enterpriseAliasFixture()
+			c, _ := nativeProtocolHandlerContext(t, true)
+			raw := []byte(`{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"` + strings.Repeat("x", size) + `"}],"tools":[` + tc.spec + `]}`)
+			parsed, err := service.ParseGatewayRequest(service.NewRequestBodyRef(raw), service.PlatformAnthropic)
+			require.NoError(t, err)
+			ensureCompositeTargetPlatform(c, key, parsed.Model)
+			fields, err := h.rectifyEnterpriseMessageAliases(c, key, parsed)
+			if !tc.ok {
+				require.Error(t, err)
+				require.True(t, bytes.Equal(raw, parsed.Body.Bytes()))
+				continue
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"tools"}, fields)
+			require.Equal(t, `{"name":"lookup","input_schema":{"type":"object","properties":{"a":{"type":"string"}}},"description":"test"}`, gjson.GetBytes(parsed.Body.Bytes(), "tools.0").Raw)
+			require.True(t, gjson.GetBytes(raw, "messages").Raw == gjson.GetBytes(parsed.Body.Bytes(), "messages").Raw)
+		}
 	}
 }
