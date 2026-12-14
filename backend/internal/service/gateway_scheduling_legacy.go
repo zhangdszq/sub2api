@@ -77,6 +77,9 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 				return nil, nil
 			}
 		} else {
+			if !sticky && !s.admitRelaySession(ctx, account, sessionHash, false) {
+				return nil, nil
+			}
 			s.recordLocalSelection(account.ID)
 		}
 		if !sticky && admit == nil && sessionHash != "" && s.cache != nil {

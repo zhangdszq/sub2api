@@ -1549,6 +1549,7 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		// 模型专线并发上限、账号级粘性 TTL、软休眠水位与风控闸门会在缓存路径失效。
 		"anytoken_dual_pool_enabled",
 		"anytoken_pool_tier",
+		"anytoken_relay_node_code",
 		"account_scheduling_threshold",
 		"sticky_session_ttl_minutes",
 		"risk_gate_max_priority",

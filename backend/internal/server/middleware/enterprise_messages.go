@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"fmt"
 	"net/http"
 	"regexp"
 
@@ -24,9 +25,9 @@ func enterpriseMessagesKey(key *service.APIKey) bool {
 
 // EnterpriseMessagesCompatibility runs after authentication, original-body
 // observation and duplicate-field rejection. Scheduling remains unchanged.
-func EnterpriseMessagesCompatibility() gin.HandlerFunc {
+func EnterpriseMessagesCompatibility(settings ...*service.SettingService) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Request.Method != http.MethodPost || c.Request.URL.EscapedPath() != "/v1/messages" {
+		if c.Request.Method != http.MethodPost || c.Request.URL.Path != "/v1/messages" {
 			c.Next()
 			return
 		}
@@ -34,6 +35,16 @@ func EnterpriseMessagesCompatibility() gin.HandlerFunc {
 		body, ok := c.Request.Body.(*httputil.PrereadBody)
 		if ok && enterpriseMessagesKey(key) {
 			raw := body.Bytes()
+			if len(settings) > 0 && settings[0] != nil {
+				p, err := settings[0].EnterprisePolicy(c.Request.Context(), false)
+				if err != nil {
+					c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"type": "error", "error": gin.H{"type": "api_error", "message": "Request policy unavailable"}})
+					return
+				}
+				if rejectEnterpriseMessages(c, raw, p) {
+					return
+				}
+			}
 			defer service.ObserveEnterpriseMessages(c, key.ID, raw)()
 			if clean := compatibleMessagesBody(raw); clean != nil {
 				c.Set(originalMessagesBytes, len(raw))
@@ -96,4 +107,25 @@ func compatibleMessagesBody(raw []byte) []byte {
 		return nil
 	}
 	return service.StripEnterpriseMessagesMetadata(raw)
+}
+
+// Run on the unmodified, duplicate-checked body before model routing or any
+// compatibility rewrite. JSON keys are decoded, values and nested keys ignored.
+func rejectEnterpriseMessages(c *gin.Context, raw []byte, policy service.EnterpriseMessagesPolicy) bool {
+	if policy.LimitBody && len(raw) > policy.MaxMiB<<20 {
+		MarkIngressRejected(c, "enterprise_body_limit")
+		c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"type": "error", "error": gin.H{"type": "request_too_large", "message": fmt.Sprintf("Request body exceeds the enterprise limit of %d MiB", policy.MaxMiB)}})
+		return true
+	}
+	if !policy.BlockFields {
+		return false
+	}
+	blocked := policy.BlockedField(raw)
+	if blocked == "" {
+		return false
+	}
+	MarkIngressRejected(c, "enterprise_field_blocked")
+	writeGatewayInvalidRequest(c, http.StatusBadRequest, "Top-level field "+blocked+" is disabled by enterprise policy")
+	c.Abort()
+	return true
 }

@@ -16,6 +16,8 @@ const messagesDiagnosticKey = "anytoken.enterprise_messages_diagnostic"
 // Only fixed keys, bounded counters and allowlisted constants can enter this
 // event. Never store a gjson.Result (a borrowed view of a body) in the context.
 type messagesDiagnostic struct {
+	keyID             int64
+	refused           bool
 	response          map[string]any
 	wire              map[string]any
 	accountID, poolID int64
@@ -26,7 +28,7 @@ type messagesDiagnostic struct {
 // The caller defers the returned function until the request completes. No payload
 // is sent to a worker, and normal responses never need a diagnostic JSON scan.
 func ObserveEnterpriseMessages(c *gin.Context, keyID int64, original []byte) func() {
-	d := &messagesDiagnostic{}
+	d := &messagesDiagnostic{keyID: keyID}
 	c.Set(messagesDiagnosticKey, d)
 	return func() {
 		if d.response == nil || d.wire == nil || c.Writer.Status() != http.StatusOK {
@@ -62,15 +64,7 @@ func observeMessagesResponse(c *gin.Context, account *Account, resp *http.Respon
 	if d == nil || account == nil {
 		return
 	}
-	d.accountID = account.ID
-	d.relay = account.Type == AccountTypeAPIKey && account.GetExtraString("anytoken_relay_node_code") != ""
-	if d.relay {
-		if src := ExtractAnyTokenRelaySourceFromHeaders(account, resp.Header); src != nil && src.AccountID != nil {
-			d.poolID = *src.AccountID
-		}
-	} else {
-		d.poolID, _ = anyTokenExtraInt64(account.Extra, "anytoken_account_id")
-	}
+	d.identify(account, resp)
 	root := parseRawJSONView(raw)
 	usage, content := root.Get("usage"), root.Get("content")
 	fields := map[string]any{
@@ -81,6 +75,9 @@ func observeMessagesResponse(c *gin.Context, account *Account, resp *http.Respon
 		"content_kind":      diagnosticKind(content),
 		"usage_kind":        diagnosticKind(usage),
 		"iterations":        usage.Get("iterations").IsArray(),
+	}
+	if isRefusal(root) {
+		fields["refusal_category"], fields["refusal_reason"], fields["explanation_state"] = refusalSummary(root.Get("stop_details"))
 	}
 	for _, name := range []string{"input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "completion_tokens"} {
 		fields[name] = diagnosticCounter(usage.Get(name))

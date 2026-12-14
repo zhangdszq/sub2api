@@ -6,11 +6,13 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 )
 
 const anyTokenBridgeTokenEnv = "ANYTOKEN_BRIDGE_TOKEN"
@@ -87,7 +89,7 @@ func parseAnyTokenUserIDQuery(c *gin.Context) (int64, bool) {
 
 // RegisterAnyTokenBridgeRoutes mounts internal B2B control-plane bridge routes
 // exclusively when ANYTOKEN_BRIDGE_TOKEN is configured in the environment.
-func RegisterAnyTokenBridgeRoutes(v1 *gin.RouterGroup, apiKeyService *service.APIKeyService) {
+func RegisterAnyTokenBridgeRoutes(v1 *gin.RouterGroup, apiKeyService *service.APIKeyService, clients ...*redis.Client) {
 	expectedToken := strings.TrimSpace(os.Getenv(anyTokenBridgeTokenEnv))
 	if expectedToken == "" || apiKeyService == nil {
 		return
@@ -104,6 +106,21 @@ func RegisterAnyTokenBridgeRoutes(v1 *gin.RouterGroup, apiKeyService *service.AP
 		c.Next()
 	})
 
+	if len(clients) > 0 && clients[0] != nil {
+		bridge.POST("/relay-sessions", func(c *gin.Context) {
+			var sample service.RelaySessionSample
+			if c.ShouldBindJSON(&sample) != nil || sample.ObservedMS < time.Now().Add(-15*time.Second).UnixMilli() || sample.ObservedMS > time.Now().Add(2*time.Second).UnixMilli() {
+				response.BadRequest(c, "invalid relay sample")
+				return
+			}
+			applied, err := service.PublishRelaySessions(c.Request.Context(), clients[0], sample)
+			if err != nil {
+				response.Error(c, 503, "relay session cache unavailable")
+				return
+			}
+			response.Success(c, gin.H{"applied": applied})
+		})
+	}
 	bridge.GET("/health", func(c *gin.Context) {
 		response.Success(c, gin.H{"status": "ok", "bridge": "anytoken"})
 	})

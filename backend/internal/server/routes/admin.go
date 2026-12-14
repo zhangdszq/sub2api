@@ -580,6 +580,8 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 	adminSettings := admin.Group("/settings")
 	registerScopedAdminKeyRoutes(adminSettings, h, stepUpAuth)
 	{
+		adminSettings.GET("/enterprise-messages-policy", h.Admin.Setting.EnterpriseMessagesPolicy)
+		adminSettings.PUT("/enterprise-messages-policy", h.Admin.Setting.EnterpriseMessagesPolicy)
 		adminSettings.GET("", h.Admin.Setting.GetSettings)
 		adminSettings.PUT("", h.Admin.Setting.UpdateSettings)
 		adminSettings.POST("/test-smtp", h.Admin.Setting.TestSMTPConnection)

@@ -641,7 +641,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				observer.ObserveAnthropic([]byte(trimmed))
-				if anthropicStreamEventIsTerminal("", trimmed) {
+				if observeRefusalEvent(c, account, resp, trimmed) || anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
 				}
 				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
@@ -688,7 +688,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					// Single-line usage was already recorded on arrival.
 					parseSSEUsagePassthrough(data, usage)
 				}
-				if anthropicStreamEventIsTerminal(preservedEvent, data) {
+				if (len(preservedData) > 1 && observeRefusalEvent(c, account, resp, data)) || anthropicStreamEventIsTerminal(preservedEvent, data) {
 					sawTerminalEvent = true
 				}
 				if streamErr := preservedStreamError(); streamErr != nil {
@@ -954,7 +954,8 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 
 	usage := parseClaudeUsageFromResponseBody(body)
 	observeMessagesResponse(c, account, resp, body, usage.OutputTokens)
-	if IsForceCacheBilling(ctx) && !preserveAnthropicClientSemantics(ctx) {
+	refused := bytes.Contains(body, []byte("refusal")) && observeRefusal(c, account, resp, parseRawJSONView(body), false)
+	if !refused && IsForceCacheBilling(ctx) && !preserveAnthropicClientSemantics(ctx) {
 		body, err = classifyAnthropicResponseInputAsCacheRead(body)
 		if err != nil {
 			return nil, err
@@ -967,8 +968,10 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	body = restoreCompositeClientModel(ctx, body)
-	body = reverseToolNamesIfPresent(c, body)
+	if !refused {
+		body = restoreCompositeClientModel(ctx, body)
+		body = reverseToolNamesIfPresent(c, body)
+	}
 	c.Data(resp.StatusCode, contentType, body)
 	return usage, nil
 }

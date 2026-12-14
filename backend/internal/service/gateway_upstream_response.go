@@ -1174,6 +1174,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		eventType, _ := event["type"].(string)
 		observer.ObserveAnthropic([]byte(dataLine))
+		if observeRefusalEvent(c, account, resp, dataLine) {
+			sawTerminalEvent = true
+			return []string{strings.Join(lines, "\n") + "\n\n"}, dataLine, s.extractSSEUsagePatch(event, dataLine), nil
+		}
 		if eventName == "" {
 			eventName = eventType
 		}
@@ -1850,6 +1854,19 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	observer.ObserveAnthropic(body)
+	// Keep the original HTTP success and JSON bytes, including unknown provider
+	// fields. Never turn an explicit refusal into a retry due to usage schema drift.
+	if bytes.Contains(body, []byte("refusal")) && gjson.ValidBytes(body) && observeRefusal(c, account, resp, parseRawJSONView(body), false) {
+		usage := parseClaudeUsageFromResponseBody(body)
+		observeMessagesResponse(c, account, resp, body, usage.OutputTokens)
+		if target, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, account); ok {
+			applyCacheTTLOverride(usage, target)
+		}
+		writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		WriteAnyTokenUpstreamProofHeaders(ctx, c, account, resp.Header)
+		c.Data(resp.StatusCode, "application/json", body)
+		return usage, nil
+	}
 
 	// 解析usage
 	var response struct {

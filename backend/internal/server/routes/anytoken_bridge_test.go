@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,7 +83,7 @@ type bridgeTestResponse struct {
 	Data   map[string]any `json:"data"`
 }
 
-func newBridgeTestRouter(t *testing.T) (*gin.Engine, *bridgeAPIKeyRepo) {
+func newBridgeTestRouter(t *testing.T, clients ...*redis.Client) (*gin.Engine, *bridgeAPIKeyRepo) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	t.Setenv(anyTokenBridgeTokenEnv, bridgeTestToken)
@@ -94,7 +97,7 @@ func newBridgeTestRouter(t *testing.T) (*gin.Engine, *bridgeAPIKeyRepo) {
 	cfg.APIKeyCreate.MaxPerUserPerHour = 60
 	svc := service.NewAPIKeyService(repo, bridgeUserRepo{}, groups, nil, nil, nil, cfg)
 	router := gin.New()
-	RegisterAnyTokenBridgeRoutes(router.Group("/api/v1"), svc)
+	RegisterAnyTokenBridgeRoutes(router.Group("/api/v1"), svc, clients...)
 	return router, repo
 }
 
@@ -178,4 +181,26 @@ func TestAnyTokenBridgeRejectsInvalidOverflowGroup(t *testing.T) {
 		require.Equal(t, "API_KEY_OVERFLOW_GROUP_INVALID", resp.Reason)
 	}
 	require.Empty(t, repo.keys)
+}
+
+func TestAnyTokenBridgeRelaySessions(t *testing.T) {
+	srv := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	defer client.Close()
+	router, _ := newBridgeTestRouter(t, client)
+	const path = "/api/v1/internal/anytoken/relay-sessions"
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest("POST", path, nil))
+	require.Equal(t, 401, rec.Code)
+	for _, left := range []int{-2, -1, 0, 3} {
+		code, _ := callBridge(t, router, "POST", path, gin.H{"relay_id": 10 + left, "remaining": left, "observed_ms": time.Now().UnixMilli()})
+		if left < -1 {
+			require.Equal(t, 400, code)
+			continue
+		}
+		require.Equal(t, 200, code)
+		ok, err := service.CheckRelaySession(context.Background(), client, int64(10+left), "session", true)
+		require.NoError(t, err)
+		require.Equal(t, left != 0, ok)
+	}
 }

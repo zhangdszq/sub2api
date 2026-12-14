@@ -439,3 +439,7 @@ func (c *sessionLimitCache) GetWindowCostBatch(ctx context.Context, accountIDs [
 
 	return results, nil
 }
+
+func (c *sessionLimitCache) CheckRelaySession(ctx context.Context, id int64, session string, reserve bool) (bool, error) {
+	return service.CheckRelaySession(ctx, c.rdb, id, session, reserve)
+}

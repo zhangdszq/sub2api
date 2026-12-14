@@ -223,6 +223,9 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 		}
 	}
 
+	if sessionHash != "" && stickyAccountID > 0 {
+		ctx = context.WithValue(ctx, relayStickyKey{}, stickyAccountID)
+	}
 	// [DEBUG-STICKY] 调度器入口日志
 	slog.Info("sticky.scheduler_entry",
 		"group_id", derefGroupID(groupID),
@@ -2191,7 +2194,7 @@ func (s *GatewayService) releaseStandIn(ctx context.Context, sel *AccountSelecti
 }
 
 // checkAndRegisterSession 检查并注册会话，用于会话数量限制
-// 仅适用于 Anthropic OAuth/SetupToken 账号
+// Applies to Anthropic regional relays and OAuth/SetupToken accounts.
 // sessionID: 会话标识符（使用粘性会话的 hash）
 // 返回 true 表示允许（在限制内或会话已存在），false 表示拒绝（超出限制且是新会话）
 func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *Account, sessionID string) bool {
@@ -2201,9 +2204,10 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 		state.pending = nil
 	}
 
-	// 只检查 Anthropic OAuth/SetupToken 账号
+	// A regional relay is an API key at ingress. Keep the regional
+	// OAuth account's own reservation and limits unchanged.
 	if !account.IsAnthropicOAuthOrSetupToken() {
-		return true
+		return s.admitRelaySession(ctx, account, sessionID, true)
 	}
 
 	maxSessions := account.GetMaxSessions()
