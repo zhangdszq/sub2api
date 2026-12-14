@@ -4,6 +4,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"reflect"
@@ -3175,6 +3176,17 @@ func (a *Account) GetMaxSessions() int {
 		return parseExtraInt(v)
 	}
 	return 0
+}
+
+// SessionIdleTimeout distinguishes explicit zero (release on completion) from
+// older minute-only accounts and malformed values, which keep legacy behavior.
+func (a *Account) SessionIdleTimeout() (time.Duration, bool) {
+	if raw, ok := a.Extra["session_idle_timeout_seconds"]; ok {
+		if seconds, err := strconv.Atoi(strings.TrimSpace(fmt.Sprint(raw))); err == nil && seconds >= 0 && seconds <= 86400 {
+			return time.Duration(seconds) * time.Second, true
+		}
+	}
+	return time.Duration(a.GetSessionIdleTimeoutMinutes()) * time.Minute, false
 }
 
 // GetSessionIdleTimeoutMinutes 获取会话空闲超时分钟数

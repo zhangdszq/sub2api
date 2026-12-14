@@ -2144,7 +2144,14 @@ func (s *GatewayService) IncrementAccountRPM(ctx context.Context, accountID int6
 type selectionSessionKey struct{}
 type selectionSessionState struct{ pending *sessionReservation }
 
+// A timed reservation tracks all owners, including requests on an established
+// session. The returned callback stops renewal and settles just this owner.
+type timedSessionCache interface {
+	ReserveTimedSession(context.Context, int64, string, int, time.Duration, string) (bool, func(context.Context, bool) error, error)
+}
+
 type sessionReservation struct {
+	finishTimed    func(context.Context, bool) error
 	cache          SessionLimitCache
 	accountID      int64
 	session, owner string
@@ -2153,7 +2160,13 @@ type sessionReservation struct {
 func (r *sessionReservation) finish(served bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := r.cache.FinishSession(ctx, r.accountID, r.session, r.owner, served); err != nil {
+	var err error
+	if r.finishTimed != nil {
+		err = r.finishTimed(ctx, served)
+	} else {
+		err = r.cache.FinishSession(ctx, r.accountID, r.session, r.owner, served)
+	}
+	if err != nil {
 		slog.Warn("session_limit.finish_failed", "account_id", r.accountID, "error", err)
 	}
 }
@@ -2178,7 +2191,8 @@ func (s *GatewayService) prepareStandInRelease(ctx context.Context, a *Account, 
 	if !ok || !a.IsAnthropicOAuthOrSetupToken() || a.GetMaxSessions() <= 0 {
 		return ""
 	}
-	token, err := cache.PrepareStandInRelease(ctx, a.ID, key, uuid.NewString(), time.Duration(a.GetSessionIdleTimeoutMinutes())*time.Minute)
+	idle, _ := a.SessionIdleTimeout()
+	token, err := cache.PrepareStandInRelease(ctx, a.ID, key, uuid.NewString(), idle)
 	if err != nil {
 		slog.Warn("session_limit.prepare_standin_release_failed", "account_id", a.ID, "error", err)
 		return ""
@@ -2219,18 +2233,25 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 		return true // 缓存不可用时允许通过
 	}
 
-	idleTimeout := time.Duration(account.GetSessionIdleTimeoutMinutes()) * time.Minute
+	idleTimeout, timed := account.SessionIdleTimeout()
 
 	if state == nil {
 		allowed, err := s.sessionLimitCache.RegisterSession(ctx, account.ID, sessionID, maxSessions, idleTimeout)
 		return allowed || err != nil
 	}
 	lease := &sessionReservation{cache: s.sessionLimitCache, accountID: account.ID, session: sessionID, owner: uuid.NewString()}
-	reserve := s.sessionLimitCache.ReserveSession
-	if cache, ok := s.sessionLimitCache.(standInSessionCache); ok && account.IsDualPoolEnabled() && account.GetPoolTier() == "MAX" {
-		reserve = cache.ReserveStandInSession
+	var allowed, pending bool
+	var err error
+	if cache, ok := s.sessionLimitCache.(timedSessionCache); timed && ok {
+		allowed, lease.finishTimed, err = cache.ReserveTimedSession(ctx, account.ID, sessionID, maxSessions, idleTimeout, lease.owner)
+		pending = lease.finishTimed != nil
+	} else {
+		reserve := s.sessionLimitCache.ReserveSession
+		if cache, ok := s.sessionLimitCache.(standInSessionCache); ok && account.IsDualPoolEnabled() && account.GetPoolTier() == "MAX" {
+			reserve = cache.ReserveStandInSession
+		}
+		allowed, pending, err = reserve(ctx, account.ID, sessionID, maxSessions, idleTimeout, lease.owner)
 	}
-	allowed, pending, err := reserve(ctx, account.ID, sessionID, maxSessions, idleTimeout, lease.owner)
 	if err != nil {
 		// An interrupted Redis response may already have acquired the slot.
 		// Release asynchronously so fail-open requests never stall inline during Redis outages.

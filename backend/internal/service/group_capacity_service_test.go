@@ -110,6 +110,7 @@ func TestGetAllGroupCapacityBatchAggregatesRuntimeAndLimits(t *testing.T) {
 				Extra: map[string]any{
 					"max_sessions":                 1,
 					"session_idle_timeout_minutes": 9,
+					"session_idle_timeout_seconds": 0,
 					"base_rpm":                     13,
 				},
 			},
@@ -136,7 +137,8 @@ func TestGetAllGroupCapacityBatchAggregatesRuntimeAndLimits(t *testing.T) {
 	require.ElementsMatch(t, []int64{1, 2}, sessionCache.requested)
 	require.ElementsMatch(t, []int64{1, 2}, rpmCache.requested)
 	require.Equal(t, 7*time.Minute, sessionCache.idleTimeouts[1])
-	require.Equal(t, 9*time.Minute, sessionCache.idleTimeouts[2])
+	require.Contains(t, sessionCache.idleTimeouts, int64(2))
+	require.Zero(t, sessionCache.idleTimeouts[2])
 
 	require.Equal(t, []GroupCapacitySummary{
 		{

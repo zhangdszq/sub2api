@@ -17,7 +17,7 @@ import (
 // 使用 Redis 有序集合（Sorted Set）跟踪每个账号的活跃会话：
 // - Key: session_limit:account:{accountID}
 // - Member: sessionUUID（从 metadata.user_id 中提取）
-// - Score: Unix 时间戳（会话最后活跃时间）
+// - Score: Unix 时间戳（最后活跃时间，秒级策略下在途请求使用租约到期时间）
 //
 // 按时间范围统计活跃成员，每次新增最多回收一个过期成员。
 const (
@@ -61,21 +61,25 @@ var (
         -- A score-zero token fences release of an idle Max binding. Every
         -- successful admission invalidates it, even within the same second.
         redis.call('ZREMRANGEBYSCORE',owners,0,0)
-		local value = now
-		local status = 1
+		-- With second-level policies, a renewable lease keeps active streams
+        -- counted independently of idle (including idle=0).
+        local lease = tonumber(ARGV[6] or "0")
+        local value = now + lease
+        local status = 1
         local provisional = not score or score ~= math.floor(score)
 		if owner ~= '' and (provisional or ARGV[5] == '1') then
 			-- A crashed gateway's owner expires independently even if other
 			-- requests keep refreshing this same provisional session.
 			local stale = redis.call('ZRANGEBYSCORE', owners, '-inf', now, 'LIMIT', 0, 1)
 			if #stale > 0 then redis.call('ZREM', owners, stale[1]) end
-			redis.call('ZADD', owners, now + idle, owner)
-			redis.call('EXPIRE', owners, idle + 60)
-            if provisional then value = now - 0.5 end
+			local lifetime = lease > 0 and lease or idle
+            redis.call('ZADD', owners, now + lifetime, owner)
+            redis.call('EXPIRE', owners, lifetime + 60)
+            if provisional then value = value - 0.5 end
 			status = 2
 		end
 		redis.call('ZADD', key, value, session)
-		redis.call('EXPIRE', key, idle + 60)
+		redis.call('EXPIRE', key, idle + lease + 60)
 		return status
 	`)
 
@@ -90,7 +94,23 @@ var (
 		redis.call('ZREM', owners, owner)
 		local now = tonumber(redis.call('TIME')[1])
 		local score = tonumber(redis.call('ZSCORE', key, session))
-		if score and score ~= math.floor(score) then
+		if ARGV[4] then
+            if not score or expiry <= now then return 0 end
+            local provisional = score ~= math.floor(score)
+            if redis.call('ZCOUNT', owners, '(' .. now, '+inf') == 0 then
+                if tonumber(ARGV[4]) == 0 or (provisional and ARGV[3] ~= '1') then
+                    redis.call('ZREM', key, session)
+                else
+                    -- Idle begins at last completion, never at first admission.
+                    redis.call('ZADD', key, now, session)
+                end
+                redis.call('UNLINK', owners)
+            elseif provisional and ARGV[3] == '1' then
+                redis.call('ZADD', key, math.ceil(score), session)
+            end
+            return 1
+        end
+        if score and score ~= math.floor(score) then
 			if ARGV[3] == '1' then
 				-- Preserve last admission time, including concurrent refreshes.
                 -- Sibling requests can still be using this Max session.
@@ -262,6 +282,69 @@ func (c *sessionLimitCache) FinishSession(ctx context.Context, accountID int64, 
 	return finishSessionScript.Run(ctx, c.rdb, sessionReservationKeys(accountID, session), session, owner, served).Err()
 }
 
+const sessionLeaseSeconds = 90
+
+// The same owner must still exist. A delayed renew cannot resurrect a finished
+// session, extend a replacement reservation, or invalidate a sticky release.
+var renewTimedSessionScript = redis.NewScript(`
+    redis.replicate_commands()
+    local key, owners = KEYS[1], KEYS[2]
+    local session, owner = ARGV[1], ARGV[2]
+    local now = tonumber(redis.call('TIME')[1])
+    local score = tonumber(redis.call('ZSCORE', key, session))
+    local expiry = tonumber(redis.call('ZSCORE', owners, owner))
+    if not score or not expiry or expiry <= now then return 0 end
+    local lease = tonumber(ARGV[3])
+    local value = now + lease
+    if score ~= math.floor(score) then value = value - 0.5 end
+    redis.call('ZADD', owners, now + lease, owner)
+    redis.call('EXPIRE', owners, lease + 60)
+    redis.call('ZADD', key, value, session)
+    redis.call('EXPIRE', key, lease + tonumber(ARGV[4]) + 60)
+    return 1
+`)
+
+// ReserveTimedSession keeps one slot per session across gateway replicas. A
+// crashed gateway loses its lease automatically. A normal finish stops the
+// heartbeat and settles only its own request, even after a lost Redis reply.
+func (c *sessionLimitCache) ReserveTimedSession(ctx context.Context, id int64, session string, limit int, idle time.Duration, owner string) (bool, func(context.Context, bool) error, error) {
+	keys := sessionReservationKeys(id, session)
+	seconds := int(idle / time.Second)
+	status, err := registerSessionScript.Run(ctx, c.rdb, keys, limit, seconds, session, owner, true, sessionLeaseSeconds).Int()
+	if err == nil && status == 0 {
+		return false, nil, nil
+	}
+	live, cancel := context.WithCancel(ctx)
+	if err == nil {
+		go c.renewTimedSession(live, keys, session, owner, seconds)
+	}
+	return true, func(finishCtx context.Context, served bool) error {
+		cancel()
+		return finishSessionScript.Run(finishCtx, c.rdb, keys, session, owner, served, seconds).Err()
+	}, err
+}
+
+func (c *sessionLimitCache) renewTimedSession(ctx context.Context, keys []string, session, owner string, idle int) {
+	ticker := time.NewTicker(sessionLeaseSeconds * time.Second / 3)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tick, cancel := context.WithTimeout(ctx, 2*time.Second)
+			ok, err := renewTimedSessionScript.Run(tick, c.rdb, keys, session, owner, sessionLeaseSeconds, idle).Int()
+			cancel()
+			if err == nil && ok == 0 {
+				return
+			}
+			if err != nil && ctx.Err() == nil {
+				log.Printf("session_limit.renew_failed: %v", err)
+			}
+		}
+	}
+}
+
 // A Max slot and its ownership set share a Redis slot, while the sticky key
 // lives elsewhere. Fence the cleanup before forwarding, then consume the token
 // only after a successful sticky CAS. A crashed gateway leaves only a TTL.
@@ -346,7 +429,7 @@ func (c *sessionLimitCache) GetActiveSessionCountBatch(ctx context.Context, acco
 		// 使用各账号自己的 idleTimeout，如果没有则用默认值
 		idleTimeout := c.defaultIdleTimeout
 		if idleTimeouts != nil {
-			if t, ok := idleTimeouts[accountID]; ok && t > 0 {
+			if t, ok := idleTimeouts[accountID]; ok && t >= 0 {
 				idleTimeout = t
 			}
 		}

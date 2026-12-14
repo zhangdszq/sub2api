@@ -110,3 +110,94 @@ func TestSessionLimitReservationOwnership(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, active, "RefreshSession must not resurrect a lazily-retained expired session")
 }
+
+func TestTimedSessionOnlyReleasesLastOwner(t *testing.T) {
+	server := miniredis.RunT(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	defer client.Close()
+	cache := NewSessionLimitCache(client, 5).(*sessionLimitCache)
+	now := time.Unix(1800000000, 0)
+	server.SetTime(now)
+	reserve := func(s, owner string, idle time.Duration, expected bool) func(context.Context, bool) error {
+		t.Helper()
+		ok, finish, err := cache.ReserveTimedSession(ctx, 42, s, 1, idle, owner)
+		require.NoError(t, err)
+		require.Equal(t, expected, ok)
+		if !expected {
+			require.Nil(t, finish)
+		}
+		return finish
+	}
+	check := func(idle time.Duration, want int) {
+		t.Helper()
+		result, err := cache.GetActiveSessionCountBatch(ctx, []int64{42}, map[int64]time.Duration{42: idle})
+		require.NoError(t, err)
+		require.Contains(t, result, int64(42))
+		require.Equal(t, want, result[42])
+	}
+	first := reserve("same", "a", 0, true)
+	second := reserve("same", "b", 0, true)
+	require.NoError(t, first(ctx, true))
+	check(0, 1)
+	token, err := cache.PrepareStandInRelease(ctx, 42, "same", "token", 0)
+	require.NoError(t, err)
+	require.Empty(t, token)
+	reserve("other", "c", 0, false)
+	require.NoError(t, second(ctx, false))
+	check(0, 0)
+	next := reserve("same", "d", 0, true)
+	require.NoError(t, second(ctx, true))
+	check(0, 1)
+	require.NoError(t, next(ctx, true))
+	check(0, 0)
+	failed := reserve("retry", "fail", time.Minute, true)
+	require.NoError(t, failed(ctx, false))
+	check(time.Minute, 0)
+
+	// A long stream outlives both the 60s idle period and an initial lease.
+	stream := reserve("stream", "live", time.Minute, true)
+	keys := sessionReservationKeys(42, "stream")
+	renew := func(want int) {
+		t.Helper()
+		n, err := renewTimedSessionScript.Run(ctx, client, keys, "stream", "live", sessionLeaseSeconds, 60).Int()
+		require.NoError(t, err)
+		require.Equal(t, want, n)
+	}
+	server.SetTime(now.Add(75 * time.Second))
+	renew(1)
+	server.SetTime(now.Add(110 * time.Second))
+	sibling := reserve("stream", "second", time.Minute, true)
+	require.NoError(t, sibling(ctx, true))
+	reserve("other", "blocked", time.Minute, false)
+	server.SetTime(now.Add(150 * time.Second))
+	require.NoError(t, stream(ctx, false))
+	renew(0)
+	check(0, 0)
+	server.SetTime(now.Add(209 * time.Second))
+	check(time.Minute, 1)
+	reserve("other", "blocked2", time.Minute, false)
+	server.SetTime(now.Add(210 * time.Second))
+	check(time.Minute, 0)
+	last := reserve("other", "accepted", time.Minute, true)
+	require.NoError(t, last(ctx, true))
+	check(time.Minute, 1)
+
+	// Switching from a nonzero policy to immediate ignores already idle slots.
+	gone := reserve("crash", "old", 0, true)
+	server.SetTime(now.Add(301 * time.Second))
+	check(0, 0)
+	replacement := reserve("crash", "new", 0, true)
+	require.NoError(t, gone(ctx, true))
+	check(0, 1)
+	require.NoError(t, replacement(ctx, true))
+	check(0, 0)
+}
+
+func TestSessionIdleSecondsInSchedulerMetadata(t *testing.T) {
+	for _, v := range []int{0, 30, 60, 123, 86400} {
+		extra := filterSchedulerExtra(map[string]any{"session_idle_timeout_seconds": v})
+		require.Equal(t, v, extra["session_idle_timeout_seconds"])
+	}
+}

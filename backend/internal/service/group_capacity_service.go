@@ -178,11 +178,7 @@ func (s *GroupCapacityService) getGroupCapacitiesBatch(ctx context.Context, grou
 
 		if maxSessions := acc.GetMaxSessions(); maxSessions > 0 {
 			results[idx].SessionsMax += maxSessions
-			timeout := time.Duration(acc.GetSessionIdleTimeoutMinutes()) * time.Minute
-			if timeout <= 0 {
-				timeout = 5 * time.Minute
-			}
-			sessionTimeouts[acc.ID] = timeout
+			sessionTimeouts[acc.ID], _ = acc.SessionIdleTimeout()
 		}
 
 		if rpm := acc.GetBaseRPM(); rpm > 0 {
@@ -266,11 +262,7 @@ func (s *GroupCapacityService) getGroupCapacity(ctx context.Context, groupID int
 
 		if ms := acc.GetMaxSessions(); ms > 0 {
 			sessionsMax += ms
-			timeout := time.Duration(acc.GetSessionIdleTimeoutMinutes()) * time.Minute
-			if timeout <= 0 {
-				timeout = 5 * time.Minute
-			}
-			sessionTimeouts[acc.ID] = timeout
+			sessionTimeouts[acc.ID], _ = acc.SessionIdleTimeout()
 		}
 
 		if rpm := acc.GetBaseRPM(); rpm > 0 {
