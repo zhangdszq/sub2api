@@ -1938,10 +1938,20 @@ func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequ
 	if len(generations) > 0 {
 		generation = generations[0]
 	}
+	remaining := total
+	if remaining < 0 {
+		remaining = 0
+	}
 	staleTarget := false
 	defer func() {
 		if ap, ok := p.getAccountPool(accountID); ok && ap != nil {
 			ap.mu.Lock()
+			if remaining > 0 {
+				ap.creating -= remaining
+				if ap.creating < 0 {
+					ap.creating = 0
+				}
+			}
 			ap.prewarmActive = false
 			ap.signalChangedLocked()
 			ap.mu.Unlock()
@@ -1967,6 +1977,9 @@ func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequ
 			return
 		}
 		ap.mu.Lock()
+		if remaining > 0 {
+			remaining--
+		}
 		if ap.creating > 0 {
 			ap.creating--
 		}

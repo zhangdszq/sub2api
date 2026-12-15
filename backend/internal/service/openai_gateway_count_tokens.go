@@ -94,6 +94,14 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			if managedRelay(account) && s.rateLimitService != nil {
+				s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, prepared.UpstreamModel)
+			}
+			c.Writer.Header().Del("WWW-Authenticate")
+			c.Writer.Header().Del("Retry-After")
+			c.Header("X-Should-Retry", "false")
+		}
 		writeOpenAIResponsesInputTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to read response")
 		return fmt.Errorf("responses input_tokens: read upstream response: %w", err)
 	}
@@ -339,6 +347,14 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			if managedRelay(account) && s.rateLimitService != nil {
+				s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, prepared.UpstreamModel)
+			}
+			c.Writer.Header().Del("WWW-Authenticate")
+			c.Writer.Header().Del("Retry-After")
+			c.Header("X-Should-Retry", "false")
+		}
 		writeAnthropicCountTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to read response")
 		return fmt.Errorf("read input_tokens response: %w", err)
 	}

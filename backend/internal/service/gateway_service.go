@@ -1676,12 +1676,18 @@ func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account 
 	defer func() { _ = resp.Body.Close() }()
 	respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if readErr != nil {
+		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) && s.rateLimitService != nil {
+			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBytes, "")
+		}
 		return nil, &UpstreamFailoverError{
 			StatusCode: http.StatusBadGateway,
 			Reason:     GatewayFailureReason("grok_search_read"),
 		}
 	}
 	if resp.StatusCode >= 400 {
+		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) && s.rateLimitService != nil {
+			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBytes, "")
+		}
 		msg := string(respBytes)
 		if len(msg) > 200 {
 			msg = msg[:200]

@@ -62,6 +62,66 @@ func lockLiveGroups(ctx context.Context, exec sqlExecutor, groupIDs []int64) err
 	return nil
 }
 
+// lockAccountsForGroupMutation enforces a global lock ordering across all
+// account/group mutation paths: live groups (ORDER BY id) -> parent accounts
+// (ORDER BY id, FOR NO KEY UPDATE) -> account_groups junction rows.
+// Because the AFTER INSERT/DELETE/UPDATE trigger on account_groups updates the
+// parent accounts row for relay accounts, acquiring the parent row lock before
+// mutating account_groups prevents cross-writer 40P01 deadlocks with single-account PUTs.
+func lockAccountsForGroupMutation(ctx context.Context, exec sqlExecutor, accountIDs []int64) error {
+	if len(accountIDs) == 0 {
+		return nil
+	}
+	unique := make([]int64, 0, len(accountIDs))
+	seen := make(map[int64]struct{}, len(accountIDs))
+	for _, id := range accountIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	rows, err := exec.QueryContext(ctx, `/* account_group_parent_account_lock */
+		SELECT id FROM accounts
+		WHERE id = ANY($1) AND deleted_at IS NULL
+		ORDER BY id
+		FOR NO KEY UPDATE`, pq.Array(unique))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+	}
+	return rows.Err()
+}
+
+// lockGroupAccountsForGroupMutation locks all live parent accounts currently
+// bound to groupID in deterministic ID order before bulk junction-table writes.
+func lockGroupAccountsForGroupMutation(ctx context.Context, exec sqlExecutor, groupID int64) error {
+	if groupID <= 0 {
+		return nil
+	}
+	rows, err := exec.QueryContext(ctx, `/* account_group_group_accounts_lock */
+		SELECT id FROM accounts
+		WHERE id IN (SELECT account_id FROM account_groups WHERE group_id = $1)
+		  AND deleted_at IS NULL
+		ORDER BY id
+		FOR NO KEY UPDATE`, groupID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+	}
+	return rows.Err()
+}
+
 func NewGroupRepository(client *dbent.Client, sqlDB *sql.DB) service.GroupRepository {
 	return newGroupRepositoryWithSQL(client, sqlDB)
 }
@@ -222,6 +282,9 @@ func (r *groupRepository) CreateFromSource(ctx context.Context, groupIn *service
 	}
 
 	if err := createGroupRecord(ctx, txClient, groupIn); err != nil {
+		return err
+	}
+	if err := lockGroupAccountsForGroupMutation(ctx, txClient, sourceGroupID); err != nil {
 		return err
 	}
 	result, err := txClient.ExecContext(
@@ -851,13 +914,44 @@ func (r *groupRepository) GetAccountCount(ctx context.Context, groupID int64) (t
 }
 
 func (r *groupRepository) DeleteAccountGroupsByGroupID(ctx context.Context, groupID int64) (int64, error) {
-	res, err := r.sql.ExecContext(ctx, "DELETE FROM account_groups WHERE group_id = $1", groupID)
+	tx, err := r.client.Tx(ctx)
+	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+		return 0, err
+	}
+	exec := sqlExecutor(r.client)
+	if tx != nil {
+		defer func() { _ = tx.Rollback() }()
+		exec = tx.Client()
+	}
+	// Follow global lock order: groups -> accounts -> account_groups.
+	rows, err := exec.QueryContext(ctx, `/* account_group_live_group_lock */
+		SELECT id FROM groups WHERE id = $1 AND deleted_at IS NULL FOR SHARE`, groupID)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return 0, closeErr
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if err := lockGroupAccountsForGroupMutation(ctx, exec, groupID); err != nil {
+		return 0, err
+	}
+	res, err := exec.ExecContext(ctx, "DELETE FROM account_groups WHERE group_id = $1", groupID)
 	if err != nil {
 		return 0, err
 	}
 	affected, _ := res.RowsAffected()
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupID, nil); err != nil {
+	if err := enqueueSchedulerOutbox(ctx, exec, service.SchedulerOutboxEventGroupChanged, nil, &groupID, nil); err != nil {
 		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group account clear failed: group=%d err=%v", groupID, err)
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
 	}
 	return affected, nil
 }
@@ -957,7 +1051,10 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 		return nil, err
 	}
 
-	// 3. Delete account_groups join rows.
+	// 3. Lock affected parent accounts in deterministic ID order, then delete account_groups join rows.
+	if err := lockGroupAccountsForGroupMutation(ctx, exec, id); err != nil {
+		return nil, err
+	}
 	if _, err := exec.ExecContext(ctx, "DELETE FROM account_groups WHERE group_id = $1", id); err != nil {
 		return nil, err
 	}
@@ -1125,6 +1222,9 @@ func (r *groupRepository) BindAccountsToGroup(ctx context.Context, groupID int64
 		exec = tx.Client()
 	}
 	if err := lockLiveGroups(ctx, exec, []int64{groupID}); err != nil {
+		return err
+	}
+	if err := lockAccountsForGroupMutation(ctx, exec, accountIDs); err != nil {
 		return err
 	}
 

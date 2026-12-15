@@ -613,13 +613,15 @@ func (s *GatewayService) handleRetryExhaustedSideEffects(ctx context.Context, re
 	}
 }
 
-func (s *GatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account, requestedModel ...string) {
+func (s *GatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account, requestedModel ...string) bool {
+	if s.rateLimitService == nil {
+		return false
+	}
 	body, _ := s.readUpstreamErrorBody(resp)
 	if len(requestedModel) > 0 {
-		s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, requestedModel[0])
-		return
+		return s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, requestedModel[0])
 	}
-	s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
+	return s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
 }
 
 // handleRetryExhaustedError 处理重试耗尽后的错误
@@ -747,6 +749,9 @@ func anthropicStopMessage(account *Account, resp *http.Response, body []byte) st
 }
 
 func (s *GatewayService) anthropicForwardError(account *Account, resp *http.Response, body []byte, disabled bool) *UpstreamFailoverError {
+	if resp != nil && resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+		disabled = true
+	}
 	headers := resp.Header.Clone()
 	if s.responseHeaderFilter.IsRemoved("Retry-After") || responseheaders.SafeRetryAfter(headers) == "" {
 		headers.Del("Retry-After")
@@ -777,8 +782,9 @@ func (s *GatewayService) writeAnthropicRetryAfter(c *gin.Context, headers http.H
 const relayFailureHeader = "X-AnyToken-Relay-Failure"
 const relayAuthFailure = "regional-credential"
 
-func (s *GatewayService) anthropicMessagesForwardError(c *gin.Context, account *Account, resp *http.Response, body []byte) *UpstreamFailoverError {
-	failure := s.anthropicForwardError(account, resp, body, false)
+func (s *GatewayService) anthropicMessagesForwardError(c *gin.Context, account *Account, resp *http.Response, body []byte, disabled ...bool) *UpstreamFailoverError {
+	isDisabled := len(disabled) > 0 && disabled[0]
+	failure := s.anthropicForwardError(account, resp, body, isDisabled)
 	deleteHeaderAllForms(failure.ResponseHeaders, relayFailureHeader)
 	if resp.StatusCode != http.StatusBadGateway || failure.Reason != AnthropicRetryStoppedReason ||
 		c == nil || c.Request == nil || c.Writer == nil || c.Writer.Written() || IsResponseCommitted(c) || c.Request.Context().Err() != nil ||

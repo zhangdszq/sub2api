@@ -277,6 +277,14 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, countTokensTooLarge)
 	_ = resp.Body.Close()
 	if err != nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			if managedRelay(account) && s.rateLimitService != nil {
+				s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, reqModel)
+			}
+			c.Writer.Header().Del("WWW-Authenticate")
+			c.Writer.Header().Del("Retry-After")
+			c.Header("X-Should-Retry", "false")
+		}
 		if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
 			s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to read response")
 		}
@@ -300,6 +308,14 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 				respBody, err = ReadUpstreamResponseBody(resp.Body, s.cfg, c, countTokensTooLarge)
 				_ = resp.Body.Close()
 				if err != nil {
+					if resp.StatusCode == http.StatusUnauthorized {
+						if managedRelay(account) && s.rateLimitService != nil {
+							s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, reqModel)
+						}
+						c.Writer.Header().Del("WWW-Authenticate")
+						c.Writer.Header().Del("Retry-After")
+						c.Header("X-Should-Retry", "false")
+					}
 					if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
 						s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to read response")
 					}
@@ -428,6 +444,14 @@ func (s *GatewayService) forwardCountTokensAnthropicAPIKeyPassthrough(ctx contex
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, countTokensTooLarge)
 	_ = resp.Body.Close()
 	if err != nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			if managedRelay(account) && s.rateLimitService != nil {
+				s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
+			}
+			c.Writer.Header().Del("WWW-Authenticate")
+			c.Writer.Header().Del("Retry-After")
+			c.Header("X-Should-Retry", "false")
+		}
 		if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
 			s.countTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to read response")
 		}

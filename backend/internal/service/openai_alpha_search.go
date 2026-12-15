@@ -86,6 +86,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
+		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+			_ = s.handleFailoverSideEffects(ctx, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
+		}
 		return nil, fmt.Errorf("read alpha search response: %w", err)
 	}
 
@@ -176,6 +179,9 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
+		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+			_ = s.handleFailoverSideEffects(ctx, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
+		}
 		return nil, fmt.Errorf("read alpha search responses fallback response: %w", err)
 	}
 

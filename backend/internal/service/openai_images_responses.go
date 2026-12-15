@@ -956,6 +956,13 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 		"upstream_error",
 		"Upstream request failed",
 	); matched {
+		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+			var modelForCooldown string
+			if len(requestedModel) > 0 {
+				modelForCooldown = strings.TrimSpace(requestedModel[0])
+			}
+			_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, modelForCooldown)
+		}
 		upErr := &OpenAIImagesUpstreamError{
 			StatusCode:        status,
 			ErrorType:         errType,
@@ -1129,6 +1136,22 @@ func writeOpenAIImagesUpstreamErrorResponse(c *gin.Context, err *OpenAIImagesUps
 		return false
 	}
 	StopOpenAIImagesJSONKeepaliveCommitted(c)
+	// Never expose an upstream or SSE-semantic 401 downstream as HTTP 401.
+	// Doing so would make an upstream regional member failure look like a relay
+	// credential failure to SG. Keep err.StatusCode intact for internal ops and
+	// member attribution, and write a sanitized 502 externally.
+	if err.StatusCode == http.StatusUnauthorized || err.clientStatusCode() == http.StatusUnauthorized {
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+		c.JSON(http.StatusBadGateway, gin.H{
+			"error": gin.H{
+				"type":    "upstream_error",
+				"message": "Upstream authentication failed",
+			},
+		})
+		return true
+	}
 	errorObj := gin.H{
 		"type":    err.clientErrorType(),
 		"message": err.clientMessage(),

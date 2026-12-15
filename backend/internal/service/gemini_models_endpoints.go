@@ -321,6 +321,9 @@ func (s *GeminiMessagesCompatService) doGeminiModelsGET(req *http.Request, accou
 	bodyLimit := resolveModelsListReadLimit(s.cfg)
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
 	if int64(len(body)) > bodyLimit {
+		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+			s.HandleManagedRelayModelsUnauthorized(req.Context(), account, resp.Header, body[:min(len(body), 4096)])
+		}
 		return nil, fmt.Errorf("upstream model list response exceeds %d bytes", bodyLimit)
 	}
 	wwwAuthenticate := resp.Header.Get("Www-Authenticate")

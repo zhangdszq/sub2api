@@ -27,6 +27,7 @@ const (
 	schedulerOutboxWatermarkKey    = "sched:outbox:watermark"
 	schedulerAccountPrefix         = "sched:acc:"
 	schedulerAccountMetaPrefix     = "sched:meta:"
+	schedulerAccountVerPrefix      = "sched:acc:ver:"
 	schedulerAccountLastUsedPrefix = "sched:acc:last_used:"
 	schedulerActivePrefix          = "sched:active:"
 	schedulerReadyPrefix           = "sched:ready:"
@@ -91,6 +92,29 @@ for index = 1, #ARGV do
     end
 end
 return updated
+`)
+
+// setSchedulerAccountIfNewerScript atomically publishes full + metadata account
+// records only when the candidate publication token ("%020d:%020d" of
+// relay_cache_ver and updated_at_nano) is >= the current token stored for the
+// account (while both full and meta payloads still exist). Returns:
+//   - 0 if skipped because a strictly newer version is already cached
+//   - 1 if written and no previous metadata existed
+//   - previous metadata string if written and replaced an existing metadata key
+var setSchedulerAccountIfNewerScript = redis.NewScript(`
+local candidate = ARGV[3]
+local current = redis.call('GET', KEYS[3])
+if current ~= false and candidate < current and redis.call('EXISTS', KEYS[1]) == 1 and redis.call('EXISTS', KEYS[2]) == 1 then
+    return 0
+end
+local prevMeta = redis.call('GET', KEYS[2])
+redis.call('SET', KEYS[1], ARGV[1])
+redis.call('SET', KEYS[2], ARGV[2])
+redis.call('SET', KEYS[3], candidate)
+if prevMeta == false then
+    return 1
+end
+return prevMeta
 `)
 
 var (
@@ -991,7 +1015,7 @@ func (c *schedulerCache) DeleteAccount(ctx context.Context, accountID int64) err
 	// 删除精简记录与推进全局修订号在同一个 MULTI 中原子执行：读到删除结果的读者也读到新修订号，
 	// 进程内快照缓存不会给出已删除的账号。
 	pipe := c.rdb.TxPipeline()
-	pipe.Del(ctx, schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerLastUsedKey(id))
+	pipe.Del(ctx, schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerAccountVerKey(id), schedulerLastUsedKey(id))
 	pipe.Set(ctx, schedulerAccountMetaRevisionKey, newSchedulerAccountMetaRevision(), 0)
 	_, err := pipe.Exec(ctx)
 	return err
@@ -1027,7 +1051,7 @@ func (c *schedulerCache) UpdateLastUsed(ctx context.Context, updates map[int64]t
 				"error", err,
 			)
 			idText := strconv.FormatInt(id, 10)
-			pipe.Del(ctx, schedulerAccountKey(idText), schedulerAccountMetaKey(idText), schedulerLastUsedKey(idText))
+			pipe.Del(ctx, schedulerAccountKey(idText), schedulerAccountMetaKey(idText), schedulerAccountVerKey(idText), schedulerLastUsedKey(idText))
 			queued++
 			metaDeleted = true
 			continue
@@ -1211,6 +1235,7 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 	type metaWrite struct {
 		platform string
 		previous *redis.StatusCmd
+		cas      *redis.Cmd
 	}
 	pipe := c.rdb.Pipeline()
 	accountIDs := make([]int64, 0, len(accounts))
@@ -1238,6 +1263,12 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 			}
 		}
 		for _, write := range writes {
+			if write.cas != nil {
+				if schedulerCASMetaPlatformChanged(write.cas, write.platform) {
+					platformChanged = true
+				}
+				continue
+			}
 			if schedulerMetaPlatformChanged(write.previous, write.platform) {
 				platformChanged = true
 			}
@@ -1264,11 +1295,25 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 		}
 
 		id := strconv.FormatInt(account.ID, 10)
-		pipe.Set(ctx, schedulerAccountKey(id), fullPayload, 0)
-		writes = append(writes, metaWrite{
-			platform: account.Platform,
-			previous: pipe.SetArgs(ctx, schedulerAccountMetaKey(id), metaPayload, redis.SetArgs{Get: true}),
-		})
+		if token, ok := schedulerAccountVersionToken(account); ok {
+			writes = append(writes, metaWrite{
+				platform: account.Platform,
+				cas: setSchedulerAccountIfNewerScript.Eval(
+					ctx,
+					pipe,
+					[]string{schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerAccountVerKey(id)},
+					fullPayload,
+					metaPayload,
+					token,
+				),
+			})
+		} else {
+			pipe.Set(ctx, schedulerAccountKey(id), fullPayload, 0)
+			writes = append(writes, metaWrite{
+				platform: account.Platform,
+				previous: pipe.SetArgs(ctx, schedulerAccountMetaKey(id), metaPayload, redis.SetArgs{Get: true}),
+			})
+		}
 		// Keep the hot LastUsedAt side key untouched: a lagging snapshot rebuild
 		// must not overwrite a newer scheduler update.
 		accountIDs = append(accountIDs, account.ID)
@@ -1300,11 +1345,46 @@ func schedulerMetaPlatformChanged(previous *redis.StatusCmd, platform string) bo
 	if err != nil {
 		return false
 	}
+	return schedulerMetaRawPlatformChanged(raw, platform)
+}
+
+func schedulerCASMetaPlatformChanged(cmd *redis.Cmd, platform string) bool {
+	res, err := cmd.Result()
+	if err != nil {
+		return false
+	}
+	raw, ok := res.(string)
+	if !ok {
+		return false
+	}
+	return schedulerMetaRawPlatformChanged(raw, platform)
+}
+
+func schedulerMetaRawPlatformChanged(raw, platform string) bool {
 	if !gjson.Valid(raw) {
 		return true
 	}
 	old := gjson.Get(raw, "Platform")
 	return old.Type != gjson.String || old.Str != platform
+}
+
+func schedulerAccountVersionToken(account service.Account) (string, bool) {
+	ver := account.RelayCacheVersion()
+	var ts int64
+	if !account.UpdatedAt.IsZero() {
+		ts = account.UpdatedAt.UTC().UnixNano()
+		if ts < 0 {
+			ts = 0
+		}
+	}
+	if ver <= 0 && ts <= 0 {
+		return "", false
+	}
+	return fmt.Sprintf("%020d:%020d", ver, ts), true
+}
+
+func schedulerAccountVerKey(id string) string {
+	return schedulerAccountVerPrefix + id
 }
 
 // scheduleGlobalAccountMetaRevision 在后台写入全局修订号，不阻塞调用方。
@@ -1551,6 +1631,9 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"anytoken_dual_pool_enabled",
 		"anytoken_pool_tier",
 		"anytoken_relay_node_code",
+		"anytoken_cluster_code",
+		"anytoken_relay_auth_epoch",
+		"anytoken_relay_cache_ver",
 		"account_scheduling_threshold",
 		"sticky_session_ttl_minutes",
 		"risk_gate_max_priority",

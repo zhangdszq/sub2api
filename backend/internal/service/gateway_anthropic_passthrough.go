@@ -231,7 +231,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		logger.LegacyPrintf("service.gateway", "[Anthropic Passthrough] Upstream error (failover): Account=%d(%s) Status=%d RequestID=%s Body=%s",
 			account.ID, account.Name, resp.StatusCode, extractUpstreamRequestID(resp.Header), truncateString(string(respBody), 1000))
 
-		s.handleFailoverSideEffects(ctx, resp, account, input.RequestModel)
+		shouldDisable := s.handleFailoverSideEffects(ctx, resp, account, input.RequestModel)
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID:            opsUpstreamProxyID(account),
 			ProxyName:          opsUpstreamProxyName(account),
@@ -250,7 +250,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 				return ""
 			}(),
 		})
-		return nil, s.anthropicMessagesForwardError(c, account, resp, respBody)
+		return nil, s.anthropicMessagesForwardError(c, account, resp, respBody, shouldDisable)
 	}
 
 	if resp.StatusCode >= 400 {

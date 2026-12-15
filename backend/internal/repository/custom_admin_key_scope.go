@@ -191,17 +191,23 @@ func (r *accountRepository) scopedAdminBindGroups(ctx context.Context, accountID
 	if err != nil {
 		return err
 	}
-	added, removed := []int64{}, []int64{}
-	for _, id := range groupIDs {
-		if !slices.Contains(existing, id) && !slices.Contains(added, id) {
-			added = append(added, id)
-		}
+	added, removed := diffScopedAdminGroups(existing, groupIDs)
+	if len(added) == 0 && len(removed) == 0 {
+		return nil
 	}
-	for _, id := range existing {
-		if !slices.Contains(groupIDs, id) {
-			removed = append(removed, id)
-		}
+	if err := lockLiveGroups(ctx, r.client, added); err != nil {
+		return err
 	}
+	if err := lockAccountsForGroupMutation(ctx, r.client, []int64{accountID}); err != nil {
+		return err
+	}
+	// Re-read current bindings under the parent account lock so concurrent group
+	// writers cannot leave stale diffs.
+	existing, err = r.loadAccountGroupIDs(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	added, removed = diffScopedAdminGroups(existing, groupIDs)
 	if len(added) == 0 && len(removed) == 0 {
 		return nil
 	}
@@ -219,6 +225,20 @@ func (r *accountRepository) scopedAdminBindGroups(ctx context.Context, accountID
 		}
 	}
 	return enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountGroupsChanged, &accountID, nil, buildSchedulerGroupPayload(mergeGroupIDs(existing, groupIDs)))
+}
+
+func diffScopedAdminGroups(existing, groupIDs []int64) (added, removed []int64) {
+	for _, id := range groupIDs {
+		if !slices.Contains(existing, id) && !slices.Contains(added, id) {
+			added = append(added, id)
+		}
+	}
+	for _, id := range existing {
+		if !slices.Contains(groupIDs, id) {
+			removed = append(removed, id)
+		}
+	}
+	return added, removed
 }
 
 // scopedAdminAccountPredicates 保证读取和导入候选查询使用相同的范围语义。

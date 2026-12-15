@@ -222,12 +222,66 @@ func TestGeminiV1BetaModelsUnauthorizedHoldsRelayAndSanitizesResponse(t *testing
 		})
 	}
 
-	t.Run("insufficient_scope_still_falls_back_without_holding", func(t *testing.T) {
-		h, repo := makeHandler(
-			http.StatusUnauthorized,
-			http.Header{"Www-Authenticate": []string{`Bearer error="insufficient_scope"`}},
-			`{"error":{"message":"insufficient authentication scopes"}}`,
-		)
+	t.Run("managed_relay_401_with_insufficient_scope_still_holds_and_sanitizes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			call func(h *GatewayHandler, c *gin.Context)
+		}{
+			{
+				name: "list_models",
+				call: func(h *GatewayHandler, c *gin.Context) {
+					c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
+					h.GeminiV1BetaListModels(c)
+				},
+			},
+			{
+				name: "get_model",
+				call: func(h *GatewayHandler, c *gin.Context) {
+					c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models/gemini-2.5-pro", nil)
+					c.Params = gin.Params{{Key: "model", Value: "gemini-2.5-pro"}}
+					h.GeminiV1BetaGetModel(c)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, repo := makeHandler(
+					http.StatusUnauthorized,
+					http.Header{"Www-Authenticate": []string{`Bearer error="insufficient_scope"`}},
+					`{"error":{"message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
+				)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+					ID: 1, GroupID: &groupID, Group: &service.Group{ID: groupID, Platform: service.PlatformGemini},
+				})
+				tc.call(h, c)
+
+				require.Equal(t, http.StatusBadGateway, rec.Code)
+				require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+				require.Empty(t, rec.Header().Get("WWW-Authenticate"))
+				require.Empty(t, rec.Header().Get("Retry-After"))
+				require.Equal(t, 1, repo.holds, "managed Gemini relay 401 must hold even with insufficient_scope payload")
+			})
+		}
+	})
+
+	t.Run("ordinary_account_401_with_insufficient_scope_still_falls_back_without_holding", func(t *testing.T) {
+		acc := &service.Account{
+			ID: 6, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey,
+			Status: service.StatusActive, Schedulable: true,
+			Credentials: map[string]any{"api_key": "direct-key", "base_url": "https://generativelanguage.googleapis.com"},
+		}
+		repo := &geminiModelsRelayAccountRepoStub{account: acc}
+		cfg := &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}}
+		rl := service.NewRateLimitService(repo, nil, cfg, nil, nil)
+		up := &geminiModelsHTTPUpstreamStub{
+			status:  http.StatusUnauthorized,
+			headers: http.Header{"Www-Authenticate": []string{`Bearer error="insufficient_scope"`}},
+			body:    `{"error":{"message":"insufficient authentication scopes"}}`,
+		}
+		compat := service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, rl, up, nil, cfg)
+		h := &GatewayHandler{geminiCompatService: compat}
+
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
@@ -239,4 +293,57 @@ func TestGeminiV1BetaModelsUnauthorizedHoldsRelayAndSanitizesResponse(t *testing
 		require.Equal(t, http.StatusOK, rec.Code)
 		require.Zero(t, repo.holds)
 	})
+}
+
+func TestAnthropicPoolModeManagedRelay401ExcludesAccountAtFailoverLoopBoundary(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("ANYTOKEN_BRIDGE_TOKEN", "test-bridge-token")
+	relay := &service.Account{
+		ID: 42, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true,
+		Credentials: map[string]any{
+			"api_key":               "relay-secret",
+			"base_url":              "https://region.example.com",
+			"pool_mode":             true,
+			"pool_mode_retry_count": 3,
+		},
+		Extra: map[string]any{
+			"anytoken_relay_node_code": "jp-node",
+			"anytoken_cluster_code":    "CLAUDE",
+		},
+	}
+	repo := &geminiModelsRelayAccountRepoStub{account: relay}
+	cfg := &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}}
+	rl := service.NewRateLimitService(repo, nil, cfg, nil, nil)
+	up := &geminiModelsHTTPUpstreamStub{
+		status:  http.StatusUnauthorized,
+		headers: http.Header{"Www-Authenticate": []string{"Bearer"}},
+		body:    `{"error":{"type":"authentication_error","message":"invalid key"}}`,
+	}
+	gw := service.NewGatewayService(
+		repo, nil, nil, nil, nil, nil, nil, nil, cfg,
+		nil, nil, nil, rl, nil, nil,
+		up, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	reqBody := []byte(`{"model":"claude-sonnet-4","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(reqBody)))
+	parsed, parseErr := service.ParseGatewayRequest(service.NewRequestBodyRef(reqBody), service.PlatformAnthropic)
+	require.NoError(t, parseErr)
+	_, err := gw.Forward(c.Request.Context(), c, relay, parsed)
+	var failoverErr *service.UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusUnauthorized, failoverErr.StatusCode)
+	require.False(t, failoverErr.RetryableOnSameAccount)
+	require.Equal(t, 1, repo.holds)
+
+	state := NewFailoverState(3, false)
+	action := state.HandleFailoverError(c.Request.Context(), &mockTempUnscheduler{}, relay.ID, relay.Platform, relay.GetPoolModeRetryCount(), failoverErr)
+	require.Equal(t, FailoverContinue, action)
+	require.Zero(t, state.SameAccountRetryCount[relay.ID], "failover loop must not retry managed relay on same account after 401")
+	_, excluded := state.FailedAccountIDs[relay.ID]
+	require.True(t, excluded, "failover loop must immediately exclude managed relay after 401")
+	require.Equal(t, 1, state.SwitchCount, "failover loop must charge an account switch")
 }

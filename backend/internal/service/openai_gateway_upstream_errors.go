@@ -310,6 +310,12 @@ func (s *OpenAIGatewayService) shouldFailoverUpstreamError(statusCode int) bool 
 }
 
 func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Account, statusCode int, upstreamMsg string, upstreamBody []byte) bool {
+	// An authoritative HTTP 401 from a managed regional relay always indicates
+	// relay credential rejection and must enter failover/auth-hold regardless of
+	// body heuristics such as cyber_policy or context-window patterns.
+	if statusCode == http.StatusUnauthorized && managedRelay(account) {
+		return true
+	}
 	// cyber_policy is request-scoped even when an intermediary wraps the
 	// provider response in a retryable 5xx status. Never punish or rotate the
 	// selected credential for it.
@@ -595,37 +601,47 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// cyber_policy 硬阻断：透传上游原始错误体给客户端（不重包成通用 502），不冷却账号。
 	// 当前请求恒透传（需求1）；标记供 handler 事后写风控/邮件。400 cyber 不可 failover
 	// （shouldFailoverUpstreamError(400)=false），故走到此处即可安全早返回。
-	if hit, code, cyberMsg := detectOpenAICyberPolicy(body); hit {
-		MarkOpsCyberPolicy(c, CyberPolicyMark{
-			Code:           code,
-			Message:        cyberMsg,
-			Body:           truncateString(string(body), 4096),
-			UpstreamStatus: resp.StatusCode,
-		})
-		setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(body), 2048))
-		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-		contentType := resp.Header.Get("Content-Type")
-		if contentType == "" {
-			contentType = "application/json"
+	// Authoritative managed-relay 401 always takes precedence over body heuristics.
+	if !(resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) {
+		if hit, code, cyberMsg := detectOpenAICyberPolicy(body); hit {
+			MarkOpsCyberPolicy(c, CyberPolicyMark{
+				Code:           code,
+				Message:        cyberMsg,
+				Body:           truncateString(string(body), 4096),
+				UpstreamStatus: resp.StatusCode,
+			})
+			setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(body), 2048))
+			writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+			contentType := resp.Header.Get("Content-Type")
+			if contentType == "" {
+				contentType = "application/json"
+			}
+			downstreamStatus := resp.StatusCode
+			if downstreamStatus == http.StatusUnauthorized {
+				downstreamStatus = http.StatusBadGateway
+				c.Writer.Header().Del("WWW-Authenticate")
+				c.Writer.Header().Del("Retry-After")
+				c.Header("X-Should-Retry", "false")
+			}
+			c.Data(downstreamStatus, contentType, body)
+			if cyberMsg == "" {
+				return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
+			}
+			return nil, fmt.Errorf("openai cyber_policy: %s", cyberMsg)
 		}
-		c.Data(resp.StatusCode, contentType, body)
-		if cyberMsg == "" {
-			return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
+		if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
+			clientMsg := grokContentPolicyClientMessage(body)
+			setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
+			writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+			MarkResponseCommitted(c)
+			c.JSON(http.StatusForbidden, gin.H{
+				"error": gin.H{
+					"type":    "invalid_request_error",
+					"message": clientMsg,
+				},
+			})
+			return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 		}
-		return nil, fmt.Errorf("openai cyber_policy: %s", cyberMsg)
-	}
-	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
-		clientMsg := grokContentPolicyClientMessage(body)
-		setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
-		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-		MarkResponseCommitted(c)
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": gin.H{
-				"type":    "invalid_request_error",
-				"message": clientMsg,
-			},
-		})
-		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
@@ -684,6 +700,13 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		"upstream_error",
 		"Upstream request failed",
 	); matched {
+		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+			var modelForCooldown string
+			if len(requestedModel) > 0 {
+				modelForCooldown = strings.TrimSpace(requestedModel[0])
+			}
+			_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, modelForCooldown)
+		}
 		MarkResponseCommitted(c)
 		c.JSON(status, gin.H{
 			"error": gin.H{
@@ -847,30 +870,40 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	// 不原样透传 responses 格式的 cyber body（否则对下游格式不合法）。cyber 是上游网络
 	// 安全策略拦截，不冷却账号，故标记后直接以兼容格式回写错误并返回，跳过下方
 	// handleOpenAIAccountUpstreamError（避免自定义 temp-unschedulable 规则误冷却）。
-	if hit, code, cyberMsg := detectOpenAICyberPolicy(body); hit {
-		MarkOpsCyberPolicy(c, CyberPolicyMark{
-			Code:           code,
-			Message:        cyberMsg,
-			Body:           truncateString(string(body), 4096),
-			UpstreamStatus: resp.StatusCode,
-		})
-		setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(body), 2048))
-		clientMsg := cyberMsg
-		if clientMsg == "" {
-			clientMsg = "Request blocked by upstream cyber-security policy"
+	// Authoritative managed-relay 401 always takes precedence over body heuristics.
+	if !(resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) {
+		if hit, code, cyberMsg := detectOpenAICyberPolicy(body); hit {
+			MarkOpsCyberPolicy(c, CyberPolicyMark{
+				Code:           code,
+				Message:        cyberMsg,
+				Body:           truncateString(string(body), 4096),
+				UpstreamStatus: resp.StatusCode,
+			})
+			setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(body), 2048))
+			clientMsg := cyberMsg
+			if clientMsg == "" {
+				clientMsg = "Request blocked by upstream cyber-security policy"
+			}
+			downstreamStatus := resp.StatusCode
+			if downstreamStatus == http.StatusUnauthorized {
+				downstreamStatus = http.StatusBadGateway
+				c.Writer.Header().Del("WWW-Authenticate")
+				c.Writer.Header().Del("Retry-After")
+				c.Header("X-Should-Retry", "false")
+			}
+			writeError(c, downstreamStatus, "invalid_request_error", clientMsg)
+			if cyberMsg == "" {
+				return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
+			}
+			return nil, fmt.Errorf("openai cyber_policy: %s", cyberMsg)
 		}
-		writeError(c, resp.StatusCode, "invalid_request_error", clientMsg)
-		if cyberMsg == "" {
-			return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
+		if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
+			clientMsg := grokContentPolicyClientMessage(body)
+			setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
+			MarkResponseCommitted(c)
+			writeError(c, http.StatusForbidden, "invalid_request_error", clientMsg)
+			return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 		}
-		return nil, fmt.Errorf("openai cyber_policy: %s", cyberMsg)
-	}
-	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
-		clientMsg := grokContentPolicyClientMessage(body)
-		setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
-		MarkResponseCommitted(c)
-		writeError(c, http.StatusForbidden, "invalid_request_error", clientMsg)
-		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
@@ -894,6 +927,17 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		c, account.Platform, resp.StatusCode, body,
 		http.StatusBadGateway, "api_error", "Upstream request failed",
 	); matched {
+		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+			var modelForCooldown string
+			if len(requestedModel) > 0 {
+				modelForCooldown = strings.TrimSpace(requestedModel[0])
+			}
+			reqCtx := context.Background()
+			if c != nil && c.Request != nil {
+				reqCtx = c.Request.Context()
+			}
+			_ = s.handleOpenAIAccountUpstreamError(reqCtx, account, resp.StatusCode, resp.Header, body, modelForCooldown)
+		}
 		MarkResponseCommitted(c)
 		writeError(c, status, errType, errMsg)
 		if upstreamMsg == "" {

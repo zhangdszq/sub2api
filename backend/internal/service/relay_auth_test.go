@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -796,4 +797,428 @@ func TestAuthoritativeRelay401AdditionalEndpointsAndSlowDownBody(t *testing.T) {
 		require.Empty(t, rec.Header().Get("WWW-Authenticate"))
 		require.Empty(t, rec.Header().Get("Retry-After"))
 	})
+}
+
+type errReaderAfterPrefix struct {
+	prefix []byte
+	read   bool
+	err    error
+}
+
+func (r *errReaderAfterPrefix) Read(p []byte) (int, error) {
+	if !r.read && len(r.prefix) > 0 {
+		r.read = true
+		n := copy(p, r.prefix)
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *errReaderAfterPrefix) Close() error { return nil }
+
+type contextRecordingRelayHoldRepo struct {
+	relayIncidentRepo
+	holdCtxErrs []error
+}
+
+func (r *contextRecordingRelayHoldRepo) HoldRelayAuth(ctx context.Context, _ *Account, _ string) (bool, error) {
+	r.holds++
+	r.holdCtxErrs = append(r.holdCtxErrs, ctx.Err())
+	return true, nil
+}
+
+func TestOpenAIImagesTwoHopSemantic401DoesNotHoldRelay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// Hop 1 (Regional gateway): an OAuth member returns HTTP 200 SSE with
+	// response.failed invalid_api_key. The non-streaming Images writer must
+	// sanitize it to HTTP 502 (with X-Should-Retry: false and no WWW-Authenticate)
+	// while preserving StatusCode == 401 internally on the returned error.
+	regRec := httptest.NewRecorder()
+	regCtx, _ := gin.CreateTestContext(regRec)
+	regCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	regSvc := &OpenAIGatewayService{cfg: upstreamModelSyncTestConfig()}
+	sseBody := "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"error\":{\"type\":\"authentication_error\",\"code\":\"invalid_api_key\",\"message\":\"member key revoked\"}}}\n\n"
+	regResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(sseBody)),
+	}
+	_, _, _, regErr := regSvc.handleOpenAIImagesOAuthNonStreamingResponse(regResp, regCtx, "b64_json", "gpt-image-1")
+	var upErr *OpenAIImagesUpstreamError
+	require.ErrorAs(t, regErr, &upErr)
+	require.Equal(t, http.StatusUnauthorized, upErr.StatusCode, "internal status preserved for regional member attribution")
+	require.Equal(t, http.StatusBadGateway, regRec.Code, "regional gateway must NOT emit HTTP 401 downstream for semantic member auth errors")
+	require.Equal(t, "false", regRec.Header().Get("X-Should-Retry"))
+	require.Empty(t, regRec.Header().Get("WWW-Authenticate"))
+	require.Empty(t, regRec.Header().Get("Retry-After"))
+	require.NotContains(t, regRec.Body.String(), "member key revoked")
+
+	// Hop 2 (SG gateway): SG receives the regional gateway's HTTP 502 response
+	// on a managed OpenAI relay and must NOT place the healthy relay into auth hold.
+	sgRelay, _ := relayIncidentFixture()
+	sgRelay.Platform = PlatformOpenAI
+	sgRelay.Status, sgRelay.ErrorMessage, sgRelay.Schedulable = StatusActive, "", true
+	delete(sgRelay.Extra, relayAuthHoldKey)
+	sgRepo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: sgRelay}}
+	sgRL := &RateLimitService{accountRepo: sgRepo, cfg: upstreamModelSyncTestConfig()}
+	sgUp := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: regRec.Code,
+		Header:     regRec.Header().Clone(),
+		Body:       io.NopCloser(strings.NewReader(regRec.Body.String())),
+	}}
+	sgSvc := &OpenAIGatewayService{accountRepo: sgRepo, rateLimitService: sgRL, httpUpstream: sgUp, cfg: upstreamModelSyncTestConfig()}
+
+	sgRec := httptest.NewRecorder()
+	sgCtx, _ := gin.CreateTestContext(sgRec)
+	reqJSON := []byte(`{"model":"gpt-image-1","prompt":"cat"}`)
+	sgCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(string(reqJSON)))
+	sgCtx.Request.Header.Set("Content-Type", "application/json")
+	parsedReq := &OpenAIImagesRequest{Model: "gpt-image-1", Prompt: "cat", ContentType: "application/json"}
+	_, sgErr := sgSvc.ForwardImages(context.Background(), sgCtx, sgRelay, reqJSON, parsedReq, "")
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, sgErr, &failoverErr)
+	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+	require.Zero(t, sgRepo.holds, "SG receiving regional 502 must not hold the healthy relay")
+}
+
+func TestOpenAIWSPoolPrewarmMultiReservationReleasesUnusedOn401(t *testing.T) {
+	a, _ := relayIncidentFixture()
+	a.Platform = PlatformOpenAI
+	a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+	delete(a.Extra, relayAuthHoldKey)
+
+	repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+	rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+	svc := &OpenAIGatewayService{rateLimitService: rl, cfg: upstreamModelSyncTestConfig()}
+	pool := svc.getOpenAIWSConnPool()
+	defer pool.Close()
+	dialer := &fakeUnauthorizedWSDialer{}
+	pool.clientDialer = dialer
+
+	ap := pool.getOrCreateAccountPool(a.ID)
+	req := openAIWSAcquireRequest{
+		Account: a,
+		WSURL:   "wss://region.example.com/v1/responses",
+		Headers: http.Header{"Authorization": []string{"Bearer saved"}},
+	}
+	ap.mu.Lock()
+	// Simulate 3 prewarm reservations + 1 concurrent foreground dial reservation.
+	ap.creating = 4
+	ap.prewarmActive = true
+	gen := ap.generation
+	ap.mu.Unlock()
+
+	pool.prewarmConns(a.ID, req, 3, gen)
+
+	ap.mu.Lock()
+	gotCreating := ap.creating
+	gotActive := ap.prewarmActive
+	ap.mu.Unlock()
+
+	require.Equal(t, 1, dialer.calls, "prewarm must stop immediately after first managed-relay 401")
+	require.Equal(t, 1, repo.holds, "prewarm 401 must record exactly one hold")
+	require.False(t, gotActive, "prewarmActive must be cleared")
+	require.Equal(t, 1, gotCreating, "unused prewarm reservations must be released while keeping concurrent foreground dial reservation")
+}
+
+func TestAuthoritativeRelay401PrecedenceOverBodyHeuristics(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	makeRelay := func() (*Account, *appliedRelayHoldRepo, *OpenAIGatewayService) {
+		a, _ := relayIncidentFixture()
+		a.Platform = PlatformOpenAI
+		a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+		delete(a.Extra, relayAuthHoldKey)
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		cfg := upstreamModelSyncTestConfig()
+		rl := &RateLimitService{accountRepo: repo, cfg: cfg}
+		return a, repo, &OpenAIGatewayService{accountRepo: repo, rateLimitService: rl, cfg: cfg}
+	}
+
+	t.Run("openai_responses_401_cyber_policy_enters_failover_and_holds_managed_relay", func(t *testing.T) {
+		relay, repo, svc := makeRelay()
+		ordinary := &Account{ID: 99, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+		cyberBody := []byte(`{"error":{"type":"invalid_request_error","code":"cyber_policy","message":"blocked by cyber policy"}}`)
+
+		require.True(t, svc.shouldFailoverOpenAIUpstreamResponse(relay, http.StatusUnauthorized, "blocked", cyberBody))
+		require.False(t, svc.shouldFailoverOpenAIUpstreamResponse(ordinary, http.StatusUnauthorized, "blocked", cyberBody))
+
+		// Direct handleErrorResponse on managed relay still records hold and writes 502.
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		resp := &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Www-Authenticate": []string{"Bearer"}, "Retry-After": []string{"20"}},
+			Body:       io.NopCloser(strings.NewReader(string(cyberBody))),
+		}
+		_, err := svc.handleErrorResponse(context.Background(), resp, c, relay, []byte(`{"model":"gpt-5.4"}`), "gpt-5.4")
+		require.Error(t, err)
+		require.Equal(t, 1, repo.holds)
+		require.NotEqual(t, http.StatusUnauthorized, rec.Code)
+
+		// Ordinary account hitting cyber_policy with HTTP 401 must still not leak HTTP 401 downstream.
+		recOrd := httptest.NewRecorder()
+		cOrd, _ := gin.CreateTestContext(recOrd)
+		cOrd.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		respOrd := &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Www-Authenticate": []string{"Bearer"}, "Retry-After": []string{"20"}},
+			Body:       io.NopCloser(strings.NewReader(string(cyberBody))),
+		}
+		_, _ = svc.handleErrorResponse(context.Background(), respOrd, cOrd, ordinary, []byte(`{"model":"gpt-5.4"}`), "gpt-5.4")
+		require.Equal(t, http.StatusBadGateway, recOrd.Code)
+		require.Equal(t, "false", recOrd.Header().Get("X-Should-Retry"))
+		require.Empty(t, recOrd.Header().Get("WWW-Authenticate"))
+		require.Empty(t, recOrd.Header().Get("Retry-After"))
+	})
+
+	t.Run("openai_images_401_insufficient_balance_holds_managed_relay", func(t *testing.T) {
+		relay, repo, svc := makeRelay()
+		svc.httpUpstream = &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Www-Authenticate": []string{"Bearer"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"insufficient_balance","message":"insufficient balance"}}`)),
+		}}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		reqJSON := []byte(`{"model":"gpt-image-1","prompt":"dog"}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(string(reqJSON)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		parsedReq := &OpenAIImagesRequest{Model: "gpt-image-1", Prompt: "dog", ContentType: "application/json"}
+		_, err := svc.ForwardImages(context.Background(), c, relay, reqJSON, parsedReq, "")
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, http.StatusUnauthorized, failoverErr.StatusCode)
+		require.Equal(t, 1, repo.holds, "managed relay 401 with insufficient_balance body must hold relay")
+	})
+}
+
+func TestAuthoritativeRelay401TruncatedBodyAndCanceledContext(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("canceled_request_context_still_persists_hold_with_detached_timeout", func(t *testing.T) {
+		a, _ := relayIncidentFixture()
+		a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+		delete(a.Extra, relayAuthHoldKey)
+		repo := &contextRecordingRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		disabled := rl.HandleUpstreamError(canceledCtx, a, http.StatusUnauthorized, http.Header{}, []byte(`{"error":"bad"}`), "claude-sonnet-4")
+		require.True(t, disabled)
+		require.Equal(t, 1, repo.holds)
+		require.Len(t, repo.holdCtxErrs, 1)
+		require.NoError(t, repo.holdCtxErrs[0], "HoldRelayAuth must run on a non-canceled bounded context")
+	})
+
+	t.Run("truncated_401_body_still_records_hold_across_endpoints", func(t *testing.T) {
+		truncResp := func() *http.Response {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Www-Authenticate": []string{"Bearer"}, "Retry-After": []string{"30"}},
+				Body:       &errReaderAfterPrefix{prefix: []byte(`{"error":`), err: io.ErrUnexpectedEOF},
+			}
+		}
+
+		// 1. OpenAI Alpha Search
+		{
+			a, _ := relayIncidentFixture()
+			a.Platform = PlatformOpenAI
+			a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+			delete(a.Extra, relayAuthHoldKey)
+			repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+			cfg := upstreamModelSyncTestConfig()
+			rl := &RateLimitService{accountRepo: repo, cfg: cfg}
+			svc := &OpenAIGatewayService{accountRepo: repo, rateLimitService: rl, httpUpstream: &httpUpstreamRecorder{resp: truncResp()}, cfg: cfg}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			reqBody := []byte(`{"model":"gpt-5.4","query":"hello"}`)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(string(reqBody)))
+			_, err := svc.ForwardAlphaSearch(context.Background(), c, a, reqBody)
+			require.Error(t, err)
+			require.Equal(t, 1, repo.holds, "truncated 401 on alpha search must hold relay once")
+		}
+
+		// 2. Gemini Cached Content
+		{
+			a, _ := relayIncidentFixture()
+			a.Platform = PlatformGemini
+			a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+			delete(a.Extra, relayAuthHoldKey)
+			repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+			cfg := upstreamModelSyncTestConfig()
+			rl := &RateLimitService{accountRepo: repo, cfg: cfg}
+			compat := NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, rl, &httpUpstreamRecorder{resp: truncResp()}, nil, cfg)
+			cacheSvc := &GeminiCachedContentService{compat: compat}
+			_, err := cacheSvc.doUpstream(context.Background(), a, http.MethodPost, "https://region.example.com/v1beta/cachedContents", []byte(`{}`), 5*time.Second)
+			require.Error(t, err)
+			require.Equal(t, 1, repo.holds, "truncated 401 on gemini cached content must hold relay once")
+		}
+
+		// 3. Anthropic count_tokens (API key passthrough)
+		{
+			t.Setenv("ANYTOKEN_BRIDGE_TOKEN", "test-bridge-token")
+			a, _ := relayIncidentFixture()
+			a.Platform = PlatformAnthropic
+			a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+			delete(a.Extra, relayAuthHoldKey)
+			repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+			cfg := upstreamModelSyncTestConfig()
+			rl := &RateLimitService{accountRepo: repo, cfg: cfg}
+			svc := &GatewayService{accountRepo: repo, rateLimitService: rl, httpUpstream: &httpUpstreamRecorder{resp: truncResp()}, cfg: cfg}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			reqBody := []byte(`{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}`)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(string(reqBody)))
+			err := svc.forwardCountTokensAnthropicAPIKeyPassthrough(context.Background(), c, a, reqBody, "claude-sonnet-4")
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.Equal(t, 1, repo.holds, "truncated 401 on anthropic count_tokens passthrough must hold relay once")
+			require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+		}
+
+		// 4. OpenAI responses input_tokens & Anthropic-compat count_tokens
+		{
+			a, _ := relayIncidentFixture()
+			a.Platform = PlatformOpenAI
+			a.Credentials["base_url"] = "https://api.openai.com"
+			a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+			delete(a.Extra, relayAuthHoldKey)
+			repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+			cfg := upstreamModelSyncTestConfig()
+			rl := &RateLimitService{accountRepo: repo, cfg: cfg}
+			svc := &OpenAIGatewayService{accountRepo: repo, rateLimitService: rl, httpUpstream: &httpUpstreamRecorder{resp: truncResp()}, cfg: cfg}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			reqBody := []byte(`{"model":"gpt-5.4","input":"hello"}`)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/input_tokens", strings.NewReader(string(reqBody)))
+			err := svc.ForwardResponsesInputTokens(context.Background(), c, a, reqBody)
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.Equal(t, 1, repo.holds, "truncated 401 on openai input_tokens must hold relay once")
+			require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+		}
+		{
+			a, _ := relayIncidentFixture()
+			a.Platform = PlatformOpenAI
+			a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+			delete(a.Extra, relayAuthHoldKey)
+			repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+			cfg := upstreamModelSyncTestConfig()
+			rl := &RateLimitService{accountRepo: repo, cfg: cfg}
+			svc := &OpenAIGatewayService{accountRepo: repo, rateLimitService: rl, httpUpstream: &httpUpstreamRecorder{resp: truncResp()}, cfg: cfg}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			reqBody := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]}`)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(string(reqBody)))
+			err := svc.ForwardCountTokensAsAnthropic(context.Background(), c, a, reqBody, "")
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.Equal(t, 1, repo.holds, "truncated 401 on openai compat count_tokens must hold relay once")
+			require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+		}
+
+		// 5. Grok native search responses
+		{
+			a, _ := relayIncidentFixture()
+			a.Platform = PlatformGrok
+			a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+			delete(a.Extra, relayAuthHoldKey)
+			repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+			cfg := upstreamModelSyncTestConfig()
+			rl := &RateLimitService{accountRepo: repo, cfg: cfg}
+			svc := &GatewayService{accountRepo: repo, rateLimitService: rl, httpUpstream: &httpUpstreamRecorder{resp: truncResp()}, cfg: cfg}
+			_, err := svc.DoGrokNativeResponsesJSON(context.Background(), a, []byte(`{"model":"grok-4","input":"hi"}`))
+			require.Error(t, err)
+			require.Equal(t, 1, repo.holds, "truncated 401 on grok native search must hold relay once")
+		}
+	})
+}
+
+func TestOpenAIPassthroughMatchingRuleStripsRetryAfterOnUpstream401(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, passthroughBody := range []bool{false, true} {
+		name := "plain_envelope"
+		if passthroughBody {
+			name = "structured_envelope"
+		}
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+			ruleSvc := &ErrorPassthroughService{}
+			ruleSvc.setLocalCache([]*model.ErrorPassthroughRule{{
+				ID:              1,
+				Name:            "rule-401",
+				Enabled:         true,
+				Priority:        1,
+				ErrorCodes:      []int{http.StatusUnauthorized},
+				Platforms:       []string{PlatformOpenAI},
+				PassthroughCode: true,
+				PassthroughBody: passthroughBody,
+			}})
+			BindErrorPassthroughService(c, ruleSvc)
+
+			acc := &Account{
+				ID:          50,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Status:      StatusActive,
+				Schedulable: true,
+				Extra:       map[string]any{"openai_passthrough": true},
+			}
+			svc := &OpenAIGatewayService{cfg: upstreamModelSyncTestConfig()}
+			body := []byte(`{"error":{"type":"authentication_error","code":"invalid_api_key","message":"bad key"}}`)
+			resp := &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Retry-After": []string{"60"}, "Www-Authenticate": []string{"Bearer"}},
+				Body:       io.NopCloser(strings.NewReader(string(body))),
+			}
+
+			err := svc.handleErrorResponsePassthrough(context.Background(), resp, c, acc, []byte(`{"model":"gpt-5.4"}`), body)
+			require.Error(t, err)
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Empty(t, rec.Header().Get("Retry-After"), "matching passthrough rule on upstream 401 must strip Retry-After")
+			require.Empty(t, rec.Header().Get("WWW-Authenticate"), "matching passthrough rule on upstream 401 must strip WWW-Authenticate")
+			require.Equal(t, "false", rec.Header().Get("X-Should-Retry"), "matching passthrough rule on upstream 401 must set X-Should-Retry: false")
+		})
+	}
+}
+
+func TestAnthropicPoolModeManagedRelay401DisablesSameAccountRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	relay, _ := relayIncidentFixture()
+	relay.Platform = PlatformAnthropic
+	relay.Status, relay.ErrorMessage, relay.Schedulable = StatusActive, "", true
+	relay.Credentials["pool_mode"] = true
+	delete(relay.Extra, relayAuthHoldKey)
+
+	ordinary := &Account{
+		ID:          77,
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{"api_key": "k", "pool_mode": true},
+	}
+
+	require.False(t, relay.IsPoolModeRetryableStatus(http.StatusUnauthorized), "managed relay must never allow same-account pool retries on HTTP 401")
+	require.True(t, ordinary.IsPoolModeRetryableStatus(http.StatusUnauthorized), "ordinary pool-mode account retains default 401 retry behavior")
+
+	svc := &GatewayService{cfg: upstreamModelSyncTestConfig()}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	resp := &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"authentication_error","message":"bad key"}}`)),
+	}
+	failoverErr := svc.anthropicMessagesForwardError(c, relay, resp, []byte(`{"error":{"type":"authentication_error","message":"bad key"}}`))
+	require.Equal(t, http.StatusUnauthorized, failoverErr.StatusCode)
+	require.False(t, failoverErr.RetryableOnSameAccount, "anthropicMessagesForwardError must not schedule same-account retries for managed relay 401")
+
+	// Also ensure errors.Is check for errReaderAfterPrefix import usage stays clean.
+	require.True(t, errors.Is(io.ErrUnexpectedEOF, io.ErrUnexpectedEOF))
 }

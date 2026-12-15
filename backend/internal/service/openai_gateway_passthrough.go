@@ -829,20 +829,21 @@ func writeSanitizedOpenAIPassthroughError(c *gin.Context, upstreamStatus int, up
 		}
 	}
 	if upstreamAuthFailure {
-		writeOpenAIPassthroughErrorEnvelope(c, http.StatusUnauthorized, upstreamHeaders, message)
+		writeOpenAIPassthroughErrorEnvelope(c, downstreamStatus, upstreamHeaders, message, http.StatusUnauthorized)
 		return
 	}
-	writeOpenAIPassthroughErrorEnvelope(c, downstreamStatus, upstreamHeaders, message)
+	writeOpenAIPassthroughErrorEnvelope(c, downstreamStatus, upstreamHeaders, message, upstreamStatus)
 }
 
 // writeOpenAIPassthroughErrorEnvelope 以本地 JSON 信封 + 净化后的头策略写出
 // 错误响应；message 由调用方决定（净化通用文案或脱敏后的上游消息）。
-func writeOpenAIPassthroughErrorEnvelope(c *gin.Context, downstreamStatus int, upstreamHeaders http.Header, message string) {
+func writeOpenAIPassthroughErrorEnvelope(c *gin.Context, downstreamStatus int, upstreamHeaders http.Header, message string, upstreamStatus ...int) {
 	if c == nil {
 		return
 	}
-	upstreamAuthFailure := downstreamStatus == http.StatusUnauthorized
-	if upstreamAuthFailure {
+	upstreamAuthFailure := downstreamStatus == http.StatusUnauthorized ||
+		(len(upstreamStatus) > 0 && upstreamStatus[0] == http.StatusUnauthorized)
+	if downstreamStatus == http.StatusUnauthorized {
 		downstreamStatus = http.StatusBadGateway
 	}
 	body, _ := json.Marshal(gin.H{
@@ -980,12 +981,14 @@ func writeOpenAIPassthroughStructuredErrorEnvelope(
 	fallbackType string,
 	upstreamMsg string,
 	fallbackMessage string,
+	upstreamStatus ...int,
 ) {
 	if c == nil {
 		return
 	}
-	upstreamAuthFailure := downstreamStatus == http.StatusUnauthorized
-	if upstreamAuthFailure {
+	upstreamAuthFailure := downstreamStatus == http.StatusUnauthorized ||
+		(len(upstreamStatus) > 0 && upstreamStatus[0] == http.StatusUnauthorized)
+	if downstreamStatus == http.StatusUnauthorized {
 		downstreamStatus = http.StatusBadGateway
 	}
 	errType := openAIPassthroughClientErrorField(account, gjson.GetBytes(body, "error.type"))
@@ -1159,7 +1162,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	); matched {
 		if rule != nil && rule.PassthroughBody {
 			writeOpenAIPassthroughStructuredErrorEnvelope(
-				c, status, resp.Header, body, account, errType, errMsg, "Upstream request failed",
+				c, status, resp.Header, body, account, errType, errMsg, "Upstream request failed", resp.StatusCode,
 			)
 		} else {
 			// 管理员自定义文案原样输出；未配置自定义文案时 errMsg 是上游原始消息，
@@ -1170,7 +1173,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 					errMsg = "Upstream request failed"
 				}
 			}
-			writeOpenAIPassthroughErrorEnvelope(c, status, resp.Header, errMsg)
+			writeOpenAIPassthroughErrorEnvelope(c, status, resp.Header, errMsg, resp.StatusCode)
 		}
 		return fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
 	}

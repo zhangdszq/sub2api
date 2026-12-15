@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -19,8 +20,10 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/migrations"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,12 +88,17 @@ func TestRelayAuthPostgres(t *testing.T) {
 		require.Equal(t, "keep", operator)
 	}
 	reload := func() {
-		var epoch int64
-		require.NoError(t, tx.QueryRow("SELECT updated_at, relay_auth_epoch FROM accounts WHERE id=42").Scan(&a.UpdatedAt, &epoch))
+		var epoch, cacheVer int64
+		require.NoError(t, tx.QueryRow("SELECT updated_at, relay_auth_epoch, relay_cache_ver FROM accounts WHERE id=42").Scan(&a.UpdatedAt, &epoch, &cacheVer))
 		if epoch > 0 {
 			a.Extra["anytoken_relay_auth_epoch"] = float64(epoch)
 		} else {
 			delete(a.Extra, "anytoken_relay_auth_epoch")
+		}
+		if cacheVer > 0 {
+			a.Extra["anytoken_relay_cache_ver"] = float64(cacheVer)
+		} else {
+			delete(a.Extra, "anytoken_relay_cache_ver")
 		}
 	}
 	// INSERT trigger must strip both spoofed hold and spoofed epoch.
@@ -254,10 +262,15 @@ func TestRelayAuthPostgres(t *testing.T) {
 	require.Empty(t, bEvent, "destination account hold must clear on reassignment")
 	require.Greater(t, epoch43After, epoch43Before, "destination account epoch must advance on reassignment")
 	// Re-activate after reassignment; cluster code change in extra still clears relay_auth_hold.
+	verBeforeReactivate := a.RelayCacheVersion()
 	exec("UPDATE accounts SET schedulable=true,status='active',error_message='' WHERE id=42")
 	reload()
+	require.Greater(t, a.RelayCacheVersion(), verBeforeReactivate, "relay_cache_ver must advance on reactivation")
+	verBeforeHold := a.RelayCacheVersion()
 	hold(true)
 	check(false, q.EventID, false)
+	reload()
+	require.Greater(t, a.RelayCacheVersion(), verBeforeHold, "relay_cache_ver must advance on hold")
 	exec(`UPDATE accounts SET extra=extra || '{"anytoken_cluster_code":"other"}' WHERE id=42`)
 	check(false, "", false)
 }
@@ -539,4 +552,235 @@ func TestAPIKeyUpdateConditionalCAS(t *testing.T) {
 	})
 	require.ErrorIs(t, err, service.ErrAPIKeyConcurrentUpdate)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSchedulerCacheMonotonicVersionFence(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	cache := NewSchedulerCache(rdb).(*schedulerCache)
+	ctx := context.Background()
+
+	t1 := time.Now().UTC().Add(-2 * time.Second).Truncate(time.Microsecond)
+	t2 := t1.Add(time.Second)
+	t3 := t2.Add(time.Second)
+
+	activeOld := service.Account{
+		ID: 42, Name: "relay-active", Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, UpdatedAt: t1,
+		Extra: map[string]any{
+			"anytoken_relay_node_code":  "jp-1",
+			"anytoken_cluster_code":     "CLAUDE",
+			"anytoken_relay_auth_epoch": float64(1),
+			"anytoken_relay_cache_ver":  float64(1),
+		},
+	}
+	heldMid := service.Account{
+		ID: 42, Name: "relay-held", Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
+		Status: service.StatusError, Schedulable: false, ErrorMessage: service.RelayAuthError, UpdatedAt: t2,
+		Extra: map[string]any{
+			"anytoken_relay_node_code":  "jp-1",
+			"anytoken_cluster_code":     "CLAUDE",
+			"anytoken_relay_auth_epoch": float64(1),
+			"anytoken_relay_cache_ver":  float64(2),
+			"anytoken_relay_auth_hold":  map[string]any{"event_id": "evt-1"},
+		},
+	}
+	recoveredNew := service.Account{
+		ID: 42, Name: "relay-recovered", Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, UpdatedAt: t3,
+		Extra: map[string]any{
+			"anytoken_relay_node_code":  "jp-1",
+			"anytoken_cluster_code":     "CLAUDE",
+			"anytoken_relay_auth_epoch": float64(2),
+			"anytoken_relay_cache_ver":  float64(3),
+		},
+	}
+
+	// 1. Newer hold published first; stale active snapshot rebuild & SetAccount must NOT roll it back.
+	require.NoError(t, cache.SetAccount(ctx, &heldMid))
+	require.NoError(t, cache.SetAccount(ctx, &activeOld))
+	got, err := cache.GetAccount(ctx, 42)
+	require.NoError(t, err)
+	require.NotNil(t, got, "skipping a stale SetAccount must not delete the newer cached account")
+	require.False(t, got.IsSchedulable())
+	require.Equal(t, int64(2), got.RelayCacheVersion())
+
+	bucket := service.SchedulerBucket{GroupID: 10, Platform: service.PlatformAnthropic, Mode: service.SchedulerModeSingle}
+	token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+	require.NoError(t, err)
+	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, []service.Account{activeOld}))
+	gotAfterSnap, err := cache.GetAccount(ctx, 42)
+	require.NoError(t, err)
+	require.NotNil(t, gotAfterSnap)
+	require.False(t, gotAfterSnap.IsSchedulable(), "stale SetSnapshot must not overwrite newer held account")
+	metaList, _, err := cache.GetSnapshot(ctx, bucket)
+	require.NoError(t, err)
+	require.Len(t, metaList, 1)
+	require.False(t, metaList[0].IsSchedulable(), "stale SetSnapshot must not overwrite newer held metadata")
+
+	// 2. Newer recovery published; stale held snapshot must NOT roll back recovery or epoch.
+	require.NoError(t, cache.SetAccount(ctx, &recoveredNew))
+	require.NoError(t, cache.SetAccount(ctx, &heldMid))
+	gotRecovered, err := cache.GetAccount(ctx, 42)
+	require.NoError(t, err)
+	require.NotNil(t, gotRecovered)
+	require.True(t, gotRecovered.IsSchedulable())
+	require.Equal(t, int64(2), gotRecovered.RelayAuthEpoch())
+	require.Equal(t, int64(3), gotRecovered.RelayCacheVersion())
+
+	// 3. DeleteAccount clears the version key cleanly.
+	require.NoError(t, cache.DeleteAccount(ctx, 42))
+	require.False(t, mr.Exists(schedulerAccountVerKey("42")))
+}
+
+// Verifies two concurrent PostgreSQL sessions racing single-account PUT (with
+// group replacement) against standalone BindGroups on a relay account do not
+// trigger 40P01 deadlocks when the AFTER DELETE/INSERT account_groups trigger
+// updates the parent accounts row.
+func TestRelayGroupMutationLockOrderConcurrencyPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_RELAY_AUTH_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_RELAY_AUTH_POSTGRES_DSN for the PostgreSQL lock-order regression")
+	}
+	ctx := context.Background()
+	schemaName := "relay_lock_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	adminDB, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	defer adminDB.Close()
+	_, err = adminDB.ExecContext(ctx, "CREATE SCHEMA "+pq.QuoteIdentifier(schemaName))
+	require.NoError(t, err)
+	defer func() {
+		_, _ = adminDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+pq.QuoteIdentifier(schemaName)+" CASCADE")
+	}()
+
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	schemaDB, err := sql.Open("postgres", dsn+sep+"search_path="+schemaName)
+	require.NoError(t, err)
+	defer schemaDB.Close()
+	schemaDB.SetMaxOpenConns(8)
+
+	_, err = schemaDB.ExecContext(ctx, `
+		CREATE TABLE groups(id bigint PRIMARY KEY, deleted_at timestamptz);
+		CREATE TABLE accounts(
+			id bigint PRIMARY KEY,
+			status text NOT NULL,
+			schedulable boolean NOT NULL,
+			error_message text NOT NULL DEFAULT '',
+			deleted_at timestamptz,
+			platform text NOT NULL,
+			type text NOT NULL,
+			credentials jsonb NOT NULL DEFAULT '{}'::jsonb,
+			extra jsonb NOT NULL DEFAULT '{}'::jsonb,
+			proxy_id bigint,
+			updated_at timestamptz NOT NULL DEFAULT now()
+		);
+		CREATE TABLE account_groups(
+			account_id bigint NOT NULL REFERENCES accounts(id),
+			group_id bigint NOT NULL REFERENCES groups(id),
+			priority int NOT NULL DEFAULT 1,
+			created_at timestamptz NOT NULL DEFAULT now(),
+			PRIMARY KEY (account_id, group_id)
+		);
+		CREATE TABLE scheduler_outbox(
+			id bigserial PRIMARY KEY,
+			event_type text NOT NULL,
+			account_id bigint,
+			group_id bigint,
+			payload jsonb,
+			created_at timestamptz NOT NULL DEFAULT now()
+		);
+	`)
+	require.NoError(t, err)
+
+	m258, err := migrations.FS.ReadFile("258_relay_auth_hold.sql")
+	require.NoError(t, err)
+	m259, err := migrations.FS.ReadFile("259_relay_auth_hold_epoch_and_key_fp.sql")
+	require.NoError(t, err)
+	_, err = schemaDB.ExecContext(ctx, string(m258))
+	require.NoError(t, err)
+	_, err = schemaDB.ExecContext(ctx, string(m259))
+	require.NoError(t, err)
+
+	_, err = schemaDB.ExecContext(ctx, `
+		INSERT INTO groups(id) VALUES (101), (102), (103);
+		INSERT INTO accounts(id, status, schedulable, platform, type, credentials, extra)
+		VALUES (42, 'active', true, 'anthropic', 'apikey', '{"base_url":"https://region","api_key":"saved"}',
+		        '{"anytoken_relay_node_code":"N","anytoken_cluster_code":"P"}');
+		INSERT INTO account_groups(account_id, group_id, priority) VALUES (42, 101, 1);
+	`)
+	require.NoError(t, err)
+
+	entClient := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, schemaDB)))
+	repo := newAccountRepositoryWithSQL(entClient, schemaDB, nil)
+
+	const iterations = 40
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Session A: simulates single-account PUT lock order: groups -> accounts FOR NO KEY UPDATE -> bindGroupsInTx.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			targetGroups := []int64{101, 102}
+			if i%2 == 1 {
+				targetGroups = []int64{102, 103}
+			}
+			tx, txErr := entClient.Tx(ctx)
+			if txErr != nil {
+				errCh <- txErr
+				return
+			}
+			txClient := tx.Client()
+			if err := lockLiveGroups(ctx, txClient, targetGroups); err != nil {
+				_ = tx.Rollback()
+				errCh <- err
+				return
+			}
+			if err := lockAccountsForGroupMutation(ctx, txClient, []int64{42}); err != nil {
+				_ = tx.Rollback()
+				errCh <- err
+				return
+			}
+			if _, err := txClient.ExecContext(ctx, "UPDATE accounts SET updated_at = clock_timestamp() WHERE id = 42"); err != nil {
+				_ = tx.Rollback()
+				errCh <- err
+				return
+			}
+			if err := repo.bindGroupsInTx(ctx, txClient, 42, targetGroups); err != nil {
+				_ = tx.Rollback()
+				errCh <- err
+				return
+			}
+			if err := tx.Commit(); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	// Session B: exercises real repository BindGroups concurrently on the same account and overlapping groups.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			targetGroups := []int64{101, 103}
+			if i%2 == 1 {
+				targetGroups = []int64{101}
+			}
+			if err := repo.BindGroups(ctx, 42, targetGroups); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err, "concurrent single-account PUT and standalone BindGroups must never deadlock (40P01)")
+	}
 }

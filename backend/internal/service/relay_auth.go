@@ -19,6 +19,7 @@ import (
 const RelayAuthError = "Relay authentication failed (401)"
 const relayAuthHoldKey = "anytoken_relay_auth_hold"
 const relayAuthEpochKey = "anytoken_relay_auth_epoch"
+const relayCacheVerKey = "anytoken_relay_cache_ver"
 
 // RelayKeyFingerprintPrefix domain-separates the diagnostic key fingerprint
 // projected into admin GET responses from key_proof (which proves possession
@@ -42,13 +43,11 @@ func isNonAuthoritativeRelayAuthError(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(relayNonAuthoritativeAuthKey{}) == true
 }
 
-// RelayAuthEpoch returns the monotonic recovery/activation epoch projected into
-// extra by PostgreSQL triggers. Missing or non-numeric values return 0.
-func (a *Account) RelayAuthEpoch() int64 {
-	if a == nil || a.Extra == nil {
+func parsePositiveExtraInt64(extra map[string]any, key string) int64 {
+	if extra == nil {
 		return 0
 	}
-	switch v := a.Extra[relayAuthEpochKey].(type) {
+	switch v := extra[key].(type) {
 	case int64:
 		if v > 0 {
 			return v
@@ -67,6 +66,25 @@ func (a *Account) RelayAuthEpoch() int64 {
 		}
 	}
 	return 0
+}
+
+// RelayAuthEpoch returns the monotonic recovery/activation epoch projected into
+// extra by PostgreSQL triggers. Missing or non-numeric values return 0.
+func (a *Account) RelayAuthEpoch() int64 {
+	if a == nil {
+		return 0
+	}
+	return parsePositiveExtraInt64(a.Extra, relayAuthEpochKey)
+}
+
+// RelayCacheVersion returns the monotonic account state publication version
+// projected into extra by PostgreSQL triggers so stale scheduler cache writes
+// cannot roll back newer holds, recoveries, or group changes.
+func (a *Account) RelayCacheVersion() int64 {
+	if a == nil {
+		return 0
+	}
+	return parsePositiveExtraInt64(a.Extra, relayCacheVerKey)
 }
 
 func normalizeRelayBaseURL(raw string) string {
@@ -91,6 +109,11 @@ type relayAuthStore interface {
 	RecoverRelayAuth(context.Context, *Account, RelayAuthCheck) (bool, error)
 }
 
+// IsManagedRelayAccount reports whether the account is an AnyToken managed regional relay.
+func IsManagedRelayAccount(a *Account) bool {
+	return managedRelay(a)
+}
+
 func managedRelay(a *Account) bool {
 	return a != nil && a.ID > 0 && a.Type == AccountTypeAPIKey &&
 		strings.TrimSpace(a.GetExtraString("anytoken_relay_node_code")) != "" &&
@@ -105,8 +128,13 @@ func (s *RateLimitService) holdRelayAuth(ctx context.Context, a *Account) {
 		slog.Error("relay_auth_storage_unavailable", "relay", a.ID)
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	holdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	event := uuid.NewString()
-	applied, err := store.HoldRelayAuth(ctx, a, event)
+	applied, err := store.HoldRelayAuth(holdCtx, a, event)
 	if err != nil {
 		slog.Error("relay_auth_hold_failed", "relay", a.ID)
 		return

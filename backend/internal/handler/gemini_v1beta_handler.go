@@ -111,12 +111,21 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		googleError(c, http.StatusBadGateway, err.Error())
 		return
 	}
+	// Authoritative HTTP 401 on a managed relay must trigger relay auth hold
+	// even if the body/headers resemble an OAuth insufficient_scope response.
+	if res != nil && res.StatusCode == http.StatusUnauthorized && service.IsManagedRelayAccount(account) {
+		h.geminiCompatService.HandleManagedRelayModelsUnauthorized(c.Request.Context(), account, res.Headers, res.Body)
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+		googleError(c, http.StatusBadGateway, "Upstream authentication failed")
+		return
+	}
 	if shouldFallbackGeminiModels(res) {
 		c.JSON(http.StatusOK, gemini.ModelsListResponse{Models: filterGeminiModels(mergeGeminiModelLists(gemini.DefaultModels(), agModels))})
 		return
 	}
 	if res.StatusCode == http.StatusUnauthorized {
-		h.geminiCompatService.HandleManagedRelayModelsUnauthorized(c.Request.Context(), account, res.Headers, res.Body)
 		c.Writer.Header().Del("WWW-Authenticate")
 		c.Writer.Header().Del("Retry-After")
 		c.Header("X-Should-Retry", "false")
@@ -336,12 +345,21 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 		googleError(c, http.StatusBadGateway, err.Error())
 		return
 	}
+	// Authoritative HTTP 401 on a managed relay must trigger relay auth hold
+	// even if the body/headers resemble an OAuth insufficient_scope response.
+	if res != nil && res.StatusCode == http.StatusUnauthorized && service.IsManagedRelayAccount(account) {
+		h.geminiCompatService.HandleManagedRelayModelsUnauthorized(c.Request.Context(), account, res.Headers, res.Body)
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+		googleError(c, http.StatusBadGateway, "Upstream authentication failed")
+		return
+	}
 	if shouldFallbackGeminiModel(modelName, res) {
 		c.JSON(http.StatusOK, gemini.FallbackModel(modelName))
 		return
 	}
 	if res.StatusCode == http.StatusUnauthorized {
-		h.geminiCompatService.HandleManagedRelayModelsUnauthorized(c.Request.Context(), account, res.Headers, res.Body)
 		c.Writer.Header().Del("WWW-Authenticate")
 		c.Writer.Header().Del("Retry-After")
 		c.Header("X-Should-Retry", "false")

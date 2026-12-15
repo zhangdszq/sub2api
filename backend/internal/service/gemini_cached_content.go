@@ -1102,6 +1102,9 @@ func (s *GeminiCachedContentService) doUpstream(ctx context.Context, account *Ac
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, geminiCachedContentResponseMaxBytes))
 	success := resp.StatusCode >= 200 && resp.StatusCode < 300
 	if err != nil {
+		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) && s.compat != nil {
+			s.compat.HandleManagedRelayModelsUnauthorized(ctx, account, resp.Header, respBody)
+		}
 		if success {
 			return nil, &GeminiCachedContentMalformedResponseError{Err: err}
 		}

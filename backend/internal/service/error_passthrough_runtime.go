@@ -111,8 +111,14 @@ func applyErrorPassthroughRuleDetailed(
 	}
 	// Upstream auth failures must never be exposed as HTTP 401 to downstream
 	// callers (including SG relays), even when an error passthrough rule matches.
+	// Suppress auth/retry headers independently of the mapped response status.
 	if upstreamStatus == http.StatusUnauthorized || status == http.StatusUnauthorized {
 		status = http.StatusBadGateway
+		if c != nil && c.Writer != nil {
+			c.Writer.Header().Del("WWW-Authenticate")
+			c.Writer.Header().Del("Retry-After")
+			c.Header("X-Should-Retry", "false")
+		}
 	}
 
 	errMsg = extractMessage(responseBody)
