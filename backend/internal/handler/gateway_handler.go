@@ -186,6 +186,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		setOpsRequestContext(c, reqModel, reqStream)
 		setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
 		reqLog.Info("gateway.messages_alias_rejected", zap.String("model", reqModel))
+		service.MarkAnthropicValidationFailure(c)
 		service.EmitAnyTokenLocalValidationError(c, apiKey, reqModel, service.AnyTokenRequestMessages)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
@@ -264,6 +265,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	} else if err != nil {
 		reqLog.Warn("gateway.messages_unknown_top_level_field", zap.Error(err), zap.Int("body_bytes", len(body)))
+		service.MarkAnthropicValidationFailure(c)
 		service.EmitAnyTokenLocalValidationError(c, apiKey, reqModel, service.AnyTokenRequestMessages)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
@@ -1061,8 +1063,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// Beta policy block: return 400 immediately, no failover
 				var betaBlockedErr *service.BetaBlockedError
 				if errors.As(err, &betaBlockedErr) {
-					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
-					h.handleBetaPolicyError(c, betaBlockedErr, streamStarted)
+					h.handleBetaPolicyError(c, currentAPIKey, reqModel, fs.SwitchCount, betaBlockedErr, streamStarted)
 					return
 				}
 
@@ -2334,6 +2335,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		return
 	} else if err != nil {
 		reqLog.Warn("gateway.count_tokens_unknown_top_level_field", zap.Error(err))
+		service.MarkAnthropicValidationFailure(c)
 		service.EmitAnyTokenLocalValidationError(c, apiKey, parsedReq.Model, service.AnyTokenRequestCountTokens)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return

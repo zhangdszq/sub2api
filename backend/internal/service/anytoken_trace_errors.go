@@ -36,7 +36,10 @@ func (e *gatewayRequestValidationError) Unwrap() error { return e.error }
 
 func IsGatewayRequestValidationError(err error) bool {
 	var local *gatewayRequestValidationError
-	return errors.As(err, &local)
+	// Beta policy is evaluated for the selected route, before any upstream
+	// request. A provider's own HTTP 400 must not match this classification.
+	var blocked *BetaBlockedError
+	return errors.As(err, &local) || errors.As(err, &blocked)
 }
 
 // EmitAnyTokenRequestErrorTrace reports t as the terminal trace of the request bound to c.

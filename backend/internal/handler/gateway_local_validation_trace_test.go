@@ -62,18 +62,21 @@ func TestGatewayLocalValidationTrace(t *testing.T) {
 
 	clientChosenID := uuid.NewString()
 	var previousID string
-	for _, tc := range []struct{ path, kind string }{
-		{"/v1/messages", "messages"},
-		{"/v1/messages/count_tokens", "count_tokens"},
+	for _, tc := range []struct{ path, kind, field string }{
+		{"/v1/messages", "messages", "unsupported_field"},
+		{"/v1/messages/count_tokens", "count_tokens", "unsupported_field"},
+		{"/v1/messages", "messages", "safeguards"},
 	} {
 		start := time.Now()
 		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(
-			`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"test"}],"max_tokens":8,"unsupported_field":true}`))
+			`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"test"}],"max_tokens":8,"`+tc.field+`":true}`))
 		req.Header.Set(service.AnyTokenTraceIDHeader, clientChosenID)
 		req.Header.Set("X-Client-Request-ID", clientChosenID)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Contains(t, rec.Body.String(), tc.field+": Extra inputs are not permitted")
+		require.Equal(t, "false", rec.Result().Header.Get("X-Should-Retry"))
 		publicID := rec.Result().Header.Get(service.AnyTokenTraceIDHeader)
 		require.NoError(t, uuid.Validate(publicID))
 		require.NotEqual(t, clientChosenID, publicID)
@@ -103,5 +106,58 @@ func TestGatewayLocalValidationTrace(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("missing validation trace for %s", tc.path)
 		}
+	}
+	for _, state := range []string{"unwritten", "passthrough", "heartbeat"} {
+		t.Run(state, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			id, _ := service.BeginAnyTokenRequestTrace(c)
+			service.RecordAnyTokenRequestStream(c, true)
+			switch state {
+			case "passthrough":
+				service.MarkResponseCommitted(c)
+				c.JSON(400, gin.H{"type": "error", "error": gin.H{"message": "original"}})
+			case "heartbeat":
+				c.Header("Content-Type", "text/event-stream")
+				c.Writer.WriteString(": ping\n\n")
+				c.Writer.Flush()
+			}
+			h.handleBetaPolicyError(c, key, "claude-opus-5-5", 2, &service.BetaBlockedError{Message: "beta rejected"}, state == "heartbeat")
+			switch state {
+			case "passthrough":
+				require.JSONEq(t, `{"type":"error","error":{"message":"original"}}`, rec.Body.String())
+			case "heartbeat":
+				require.Equal(t, 200, rec.Code)
+				require.Equal(t, 1, strings.Count(rec.Body.String(), `data: {"type":"error"`))
+				require.Empty(t, rec.Header().Get("X-Should-Retry"))
+			default:
+				require.Equal(t, 400, rec.Code)
+				require.Equal(t, "false", rec.Result().Header.Get("X-Should-Retry"))
+			}
+			// A generic terminal fallback must not produce a second report.
+			service.EmitAnyTokenRequestErrorTrace(c, service.AnyTokenErrorTrace{APIKey: key, StatusCode: 502})
+			select {
+			case tr := <-traces:
+				require.Equal(t, id, tr.TraceID)
+				require.Equal(t, id, tr.ClientTraceID)
+				require.Equal(t, 400, tr.StatusCode)
+				require.True(t, tr.GatewayValidationRejected)
+				require.Equal(t, "messages", tr.RequestKind)
+				require.Equal(t, "claude-opus-5-5", tr.Model)
+				require.Equal(t, key.ID, tr.Sub2ApiAPIKeyID)
+				require.NotNil(t, tr.IsStream)
+				require.True(t, *tr.IsStream)
+				require.Equal(t, 2, tr.FailoverCount)
+				require.Empty(t, tr.UpstreamRequestID)
+				require.Nil(t, tr.SourceAccountID)
+				require.Zero(t, tr.Sub2ApiAccountID)
+				require.Zero(t, tr.Sub2ApiUsageID)
+				require.Zero(t, tr.TotalTokens)
+				require.Zero(t, tr.CostUSD)
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing local beta rejection trace")
+			}
+		})
 	}
 }

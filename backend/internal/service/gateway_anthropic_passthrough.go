@@ -105,6 +105,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		if err != nil {
 			var blocked *BetaBlockedError
 			if preserveAnthropicClientSemantics(ctx) && errors.As(err, &blocked) {
+				MarkAnthropicValidationFailure(c)
 				MarkResponseCommitted(c)
 				writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", blocked.Message)
 			}

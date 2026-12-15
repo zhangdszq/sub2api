@@ -795,6 +795,41 @@ func (s *GatewayService) anthropicMessagesForwardError(c *gin.Context, account *
 	return failure
 }
 
+// Match only deterministic signed-history failures. Other 400s (including
+// authentication signatures) must keep their own retry semantics.
+func signedThinkingHistoryMismatch(body []byte) bool {
+	message := strings.ToLower(gjson.GetBytes(body, "error.message").Str)
+	if !strings.Contains(message, "thinking") {
+		return false
+	}
+	return strings.Contains(message, "cannot be modified") ||
+		strings.Contains(message, "invalid `signature` in `thinking` block") ||
+		strings.Contains(message, "invalid signature in thinking block") ||
+		strings.Contains(message, "invalid 'signature' in 'thinking' block")
+}
+
+// The default response allowlist omits X-Should-Retry. For signed history
+// errors preserve an explicit boolean from the provider or regional hop, and
+// supply a stop hint only when neither hop has specified a retry policy.
+func (s *GatewayService) writeThinkingRetryHint(c *gin.Context, src http.Header) {
+	const name = "X-Should-Retry"
+	dst := c.Writer.Header()
+	if s.responseHeaderFilter.IsRemoved(name) || dst.Get(name) != "" {
+		return
+	}
+	if hints := anthropicProtocolHeaderValues(src, name); len(hints) != 0 {
+		if len(hints) == 1 {
+			if v := strings.ToLower(strings.TrimSpace(hints[0])); v == "false" || v == "true" {
+				dst.Set(name, v)
+			}
+		}
+		return
+	}
+	if len(anthropicProtocolHeaderValues(src, "Retry-After")) == 0 && dst.Get("Retry-After") == "" {
+		dst.Set(name, "false")
+	}
+}
+
 // WritePreservedAnthropicErrorResponse forwards a final upstream error, except
 // for credential failures on our hop. Once SSE has started,
 // its status is fixed, so deliver the complete error object as an error event.
@@ -822,13 +857,8 @@ func (s *GatewayService) WritePreservedAnthropicErrorResponse(c *gin.Context, re
 	}
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	s.writeAnthropicRetryAfter(c, resp.Header)
-	if resp.StatusCode == http.StatusBadRequest && !c.Writer.Written() {
-		// A deterministic history mismatch cannot be repaired by replaying
-		// or removing provider-signed blocks. Return the original error.
-		message := strings.ToLower(gjson.GetBytes(body, "error.message").Str)
-		if strings.Contains(message, "thinking") && strings.Contains(message, "cannot be modified") {
-			c.Header("X-Should-Retry", "false")
-		}
+	if resp.StatusCode == http.StatusBadRequest && !c.Writer.Written() && signedThinkingHistoryMismatch(body) {
+		s.writeThinkingRetryHint(c, resp.Header)
 	}
 	if streamStarted {
 		c.Header("Content-Type", "text/event-stream")

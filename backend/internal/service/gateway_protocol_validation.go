@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -18,6 +19,18 @@ import (
 const anthropicBetaThinkingDisplayUpdates = "thinking-display-updates-2026-08-18"
 
 var errAnthropicBodyMustBeObject = errors.New("request body must be a JSON object")
+
+// A local contract rejection requires a different request. Do not suggest
+// replaying the same payload or change headers after a keepalive was sent.
+func MarkAnthropicValidationFailure(c *gin.Context) {
+	if c == nil || c.Writer == nil || c.Writer.Written() {
+		return
+	}
+	headers := c.Writer.Header()
+	if headers.Get("X-Should-Retry") == "" && headers.Get("Retry-After") == "" {
+		headers.Set("X-Should-Retry", "false")
+	}
+}
 
 // anthropicMessagesAllowedTopLevelFields enumerates every recognized top-level
 // field accepted by the Anthropic /v1/messages API (core + known beta + gateway

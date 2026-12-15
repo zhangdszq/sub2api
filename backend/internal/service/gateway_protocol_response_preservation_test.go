@@ -35,6 +35,71 @@ func TestProtocolPreservationSignatureErrorNeverRectifies(t *testing.T) {
 	}
 }
 
+func TestThinkingRetryHint(t *testing.T) {
+	const invalid = "messages.57.content.0: Invalid `signature` in `thinking` block"
+	for _, tc := range []struct {
+		name, message string
+		status        int
+		upstream      http.Header
+		want          string
+	}{
+		{"indexed", invalid, 400, nil, "false"},
+		{"plain", "Invalid signature in thinking block", 400, nil, "false"},
+		{"quoted", "Invalid 'signature' in 'thinking' block", 400, nil, "false"},
+		{"modified", "thinking blocks cannot be modified", 400, nil, "false"},
+		{"other field", "Invalid signature on authorization header", 400, nil, ""},
+		{"unrelated thinking", "thinking requires adaptive", 400, nil, ""},
+		{"different status", invalid, 503, nil, ""},
+		{"provider retry", invalid, 400, http.Header{"X-Should-Retry": {"true"}}, "true"},
+		{"regional stop", invalid, 400, http.Header{"X-Should-Retry": {"false"}}, "false"},
+		{"backoff", invalid, 400, http.Header{"Retry-After": {"12"}}, ""},
+		{"ambiguous", invalid, 400, http.Header{"X-Should-Retry": {"false", "true"}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c, rec := protocolResponseContext(t)
+			body := fmt.Sprintf(`{"type":"error","error":{"type":"invalid_request_error","message":%q}}`, tc.message)
+			svc := &GatewayService{}
+			svc.WritePreservedAnthropicErrorResponse(c, &http.Response{StatusCode: tc.status, Header: tc.upstream}, []byte(body))
+			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, body, rec.Body.String())
+			require.Equal(t, tc.want, rec.Result().Header.Get("X-Should-Retry"))
+			require.Equal(t, tc.upstream.Get("Retry-After"), rec.Result().Header.Get("Retry-After"))
+		})
+	}
+}
+
+func TestThinkingRetryHintAfterHeartbeat(t *testing.T) {
+	_, c, rec := protocolResponseContext(t)
+	c.Header("Content-Type", "text/event-stream")
+	c.Writer.WriteHeaderNow()
+	svc := &GatewayService{}
+	svc.WritePreservedAnthropicErrorResponse(c, &http.Response{StatusCode: 400},
+		[]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Invalid signature in thinking block"}}`))
+	require.Equal(t, 200, rec.Code)
+	require.Empty(t, rec.Header().Get("X-Should-Retry"))
+	require.Equal(t, 1, strings.Count(rec.Body.String(), "event: error"))
+	require.Contains(t, rec.Body.String(), "Invalid signature in thinking block")
+}
+
+func TestThinkingRetryHintPreservesWireAndStopsAtOneAttempt(t *testing.T) {
+	const msg = `[{"role":"user","content":"first"},{"role":"assistant","content":[{"type":"thinking","thinking":"fixture","signature":"opaque+value/abc=="},{"type":"text","text":"done"}]},{"role":"user","content":"next"}]`
+	const body = `{"model":"claude-haiku-5-5","stream":true,"max_tokens":64,"messages":` + msg + `}`
+	const invalid = `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}`
+	upstream := &protocolFixtureUpstream{respond: func(_ *http.Request, wire []byte) (*http.Response, error) {
+		require.Contains(t, string(wire), msg)
+		return protocolFixtureResponse(400, "application/json", invalid), nil
+	}}
+	svc, account := newProtocolFixtureService(t, upstream)
+	account.Type = AccountTypeOAuth
+	rec, err := protocolFixtureCall(t, svc, account, body, "")
+	require.Error(t, err)
+	require.False(t, IsGatewayRequestValidationError(err))
+	require.Len(t, upstream.bodies, 1)
+	require.Equal(t, 400, rec.Code)
+	require.Equal(t, invalid, rec.Body.String())
+	require.Equal(t, "false", rec.Result().Header.Get("X-Should-Retry"))
+}
+
 func TestProtocolPreservationPassthroughWireBodyAndBeta(t *testing.T) {
 	ctx, c, _ := protocolResponseContext(t)
 	svc := &GatewayService{cfg: &config.Config{}}
@@ -177,6 +242,8 @@ func TestProtocolPreservationPassthroughHeaderConflictIsClientError(t *testing.T
 	_, err := svc.forwardAnthropicAPIKeyPassthrough(ctx, c, account, []byte(`{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}`), "claude-opus-5-5", "claude-opus-5-5", false, time.Now())
 	var blocked *BetaBlockedError
 	require.ErrorAs(t, err, &blocked)
+	require.True(t, IsGatewayRequestValidationError(err))
+	require.Equal(t, "false", rec.Result().Header.Get("X-Should-Retry"))
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, rec.Body.String(), "invalid_request_error")
 	require.True(t, IsResponseCommitted(c))

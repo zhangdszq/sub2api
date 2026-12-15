@@ -114,12 +114,15 @@ func (h *GatewayHandler) applyNativeAnthropicReasoningEffortPolicy(c *gin.Contex
 	return transformed, changed, err
 }
 
-func (h *GatewayHandler) handleBetaPolicyError(c *gin.Context, err *service.BetaBlockedError, streamStarted bool) {
-	// The passthrough service may have already sent the rejection. A heartbeat
-	// alone is not a committed semantic response and still needs one SSE error.
+func (h *GatewayHandler) handleBetaPolicyError(c *gin.Context, key *service.APIKey, model string, switches int, err *service.BetaBlockedError, streamStarted bool) {
+	service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+	// The writer may already have sent a passthrough rejection, or a 200
+	// heartbeat. The local outcome is always a non-billable, accountless 400.
+	service.EmitAnyTokenForwardError(c, key, nil, model, switches, err)
 	if service.IsResponseCommitted(c) {
 		return
 	}
+	service.MarkAnthropicValidationFailure(c)
 	h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", err.Message, streamStarted)
 }
 

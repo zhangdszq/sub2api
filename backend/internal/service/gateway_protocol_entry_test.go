@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -142,6 +143,30 @@ func TestNativeAnthropicProtocolKeepsClientCacheAndMetadata(t *testing.T) {
 	require.JSONEq(t, gjson.Get(body, "system.0").Raw, sys[2].Raw)
 }
 
+func TestContext1MRejectionIsLocalAndDoesNotStripBeta(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-5-5"} {
+		t.Run(model, func(t *testing.T) {
+			upstream := &protocolFixtureUpstream{respond: func(r *http.Request, _ []byte) (*http.Response, error) {
+				require.Contains(t, getHeaderRaw(r.Header, "anthropic-beta"), claude.BetaContext1M)
+				return protocolFixtureResponse(200, "application/json", `{"type":"message","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`), nil
+			}}
+			svc, account := newProtocolFixtureService(t, upstream)
+			account.Type = AccountTypeOAuth
+			body := `{"model":"` + model + `","messages":[{"role":"user","content":"short"}],"max_tokens":64}`
+			rec, err := protocolFixtureCall(t, svc, account, body, claude.BetaContext1M)
+			if model == "claude-sonnet-5-5" {
+				require.NoError(t, err)
+				require.Equal(t, 200, rec.Code)
+				require.Len(t, upstream.bodies, 1)
+				return
+			}
+			require.ErrorContains(t, err, "disabled by this channel")
+			require.True(t, IsGatewayRequestValidationError(err))
+			require.Empty(t, upstream.bodies)
+		})
+	}
+}
+
 func TestNativeAnthropicProtocolCountChecksEveryBetaHeader(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	resetGatewayForwardingSettingsCacheForTest(t)
@@ -163,6 +188,8 @@ func TestNativeAnthropicProtocolCountChecksEveryBetaHeader(t *testing.T) {
 	err = svc.ForwardCountTokens(ctx, c, &Account{Platform: PlatformAnthropic, Type: AccountTypeOAuth}, parsed)
 	var blocked *BetaBlockedError
 	require.ErrorAs(t, err, &blocked)
+	require.True(t, IsGatewayRequestValidationError(err))
+	require.Equal(t, "false", rec.Result().Header.Get("X-Should-Retry"))
 	require.Equal(t, 400, rec.Code)
 	require.Contains(t, rec.Body.String(), "fixture beta blocked")
 }

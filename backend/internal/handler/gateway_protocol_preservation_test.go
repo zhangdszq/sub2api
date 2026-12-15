@@ -61,12 +61,12 @@ func TestNativeProtocolBetaErrorWrittenExactlyOnce(t *testing.T) {
 	c, rec := nativeProtocolHandlerContext(t, true)
 	const original = `{"type":"error","error":{"type":"invalid_request_error","message":"beta conflict"},"request_id":"req_fixture"}`
 	h.gatewayService.WritePreservedAnthropicErrorResponse(c, &http.Response{StatusCode: 400, Header: http.Header{}}, []byte(original))
-	h.handleBetaPolicyError(c, &service.BetaBlockedError{Message: "beta conflict"}, false)
+	h.handleBetaPolicyError(c, nil, "claude-opus-5-5", 0, &service.BetaBlockedError{Message: "beta conflict"}, false)
 	require.Equal(t, 400, rec.Code)
 	require.Equal(t, original, rec.Body.String())
 
 	c, rec = nativeProtocolHandlerContext(t, true)
-	h.handleBetaPolicyError(c, &service.BetaBlockedError{Message: "beta conflict"}, false)
+	h.handleBetaPolicyError(c, nil, "claude-opus-5-5", 0, &service.BetaBlockedError{Message: "beta conflict"}, false)
 	require.Equal(t, 400, rec.Code)
 	require.JSONEq(t, `{"type":"error","error":{"type":"invalid_request_error","message":"beta conflict"}}`, rec.Body.String())
 }
