@@ -271,6 +271,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
+	historyChanged, err := h.preflightEnterpriseThinking(c, apiKey, parsedReq, reqLog)
+	if err != nil {
+		h.rejectThinkingHistory(c, apiKey, parsedReq.Model, service.AnyTokenRequestMessages, err)
+		return
+	}
+	body = parsedReq.Body.Bytes()
+
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolAnthropicMessages, reqModel, body); decision != nil && !decision.AllowNextStage {
 		h.anthropicSecurityAuditError(c, decision)
 		return
@@ -847,12 +854,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				continue
 			}
 			account = latest
-			if len(aliasFields) != 0 && !h.gatewayService.PreservesAnthropicProtocol(c.Request.Context(), account) {
+			if (historyChanged || len(aliasFields) != 0) && !h.gatewayService.PreservesAnthropicProtocol(c.Request.Context(), account) {
 				if accountReleaseFunc != nil {
 					accountReleaseFunc()
 				}
+				message := "Messages aliases require a native Anthropic route"
+				if historyChanged {
+					service.MarkAnthropicValidationFailure(c)
+					message = "Thinking history cleanup requires a native Anthropic route"
+				}
 				service.EmitAnyTokenLocalValidationError(c, apiKey, reqModel, service.AnyTokenRequestMessages)
-				h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", "Messages aliases require a native Anthropic route", streamStarted)
+				h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", message, streamStarted)
 				return
 			}
 			selection.Account = latest
@@ -2341,6 +2353,12 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 		return
 	}
 
+	historyChanged, err := h.preflightEnterpriseThinking(c, apiKey, parsedReq, reqLog)
+	if err != nil {
+		h.rejectThinkingHistory(c, apiKey, parsedReq.Model, service.AnyTokenRequestCountTokens, err)
+		return
+	}
+
 	// 获取订阅信息（可能为nil）
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 
@@ -2381,6 +2399,10 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 			setNoRetryHeaderIfApplicable(c, cls.Status, false, false)
 		}
 		h.errorResponse(c, cls.Status, cls.ErrType, cls.Message)
+		return
+	}
+	if historyChanged && !h.gatewayService.PreservesAnthropicProtocol(c.Request.Context(), account) {
+		h.rejectThinkingHistory(c, apiKey, parsedReq.Model, service.AnyTokenRequestCountTokens, errors.New("Thinking history cleanup requires a native Anthropic route"))
 		return
 	}
 	setOpsSelectedAccount(c, account.ID, account.Platform)

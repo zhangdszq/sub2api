@@ -2863,3 +2863,16 @@ func TestLoadSimpleModeAutoCreateDefaultGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestEnterpriseThinkingPreflightOptIn(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_ENTERPRISE_THINKING_PREFLIGHT_USER_IDS", "")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Empty(t, cfg.Gateway.EnterpriseThinkingPreflightUserIDs)
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_ENTERPRISE_THINKING_PREFLIGHT_USER_IDS", "42,51")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.Equal(t, []int64{42, 51}, cfg.Gateway.EnterpriseThinkingPreflightUserIDs)
+}

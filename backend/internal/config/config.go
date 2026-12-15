@@ -1055,6 +1055,9 @@ type GatewayConfig struct {
 	// EnterpriseMessagesAliases opts this gateway into pre-forward, native Claude
 	// field normalization. The existing rectifier master switch also applies.
 	EnterpriseMessagesAliases bool `mapstructure:"enterprise_messages_aliases"`
+	// EnterpriseThinkingPreflightUserIDs opts authenticated enterprise owners into
+	// local signature checks. Empty by default. IDs refer to gateway users, not API keys.
+	EnterpriseThinkingPreflightUserIDs []int64 `mapstructure:"enterprise_thinking_preflight_user_ids"`
 	// 等待上游响应头的超时时间（秒），0表示无超时
 	// 注意：这不影响流式数据传输，只控制等待响应头的时间
 	ResponseHeaderTimeout int `mapstructure:"response_header_timeout"`
@@ -1967,6 +1970,9 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	if claude55DefaultLowEffortGroupIDsEnvConfigured {
 		cfg.Gateway.Claude55DefaultLowEffortGroupIDs = parseInt64SliceEnv(claude55DefaultLowEffortGroupIDsEnv)
 	}
+	if ids, ok := os.LookupEnv("GATEWAY_ENTERPRISE_THINKING_PREFLIGHT_USER_IDS"); ok {
+		cfg.Gateway.EnterpriseThinkingPreflightUserIDs = parseInt64SliceEnv(ids)
+	}
 	cfg.Server.TrustedProxiesConfigured = trustedProxiesConfigured
 	// Mirror viper's own precedence: an empty environment variable is ignored by
 	// viper, so it must not pin the static default either (e.g. Compose ${VAR:-}).
@@ -2145,6 +2151,7 @@ func setDefaults() {
 	viper.SetDefault("run_mode", RunModeStandard)
 	viper.SetDefault("gateway.min_output_tokens", 128)
 	viper.SetDefault("gateway.enterprise_messages_aliases", false)
+	viper.SetDefault("gateway.enterprise_thinking_preflight_user_ids", []int64{})
 	viper.SetDefault("simple_mode.auto_create_default_groups", true)
 	viper.SetDefault("simple_mode_key_rate_limit_enabled", false)
 

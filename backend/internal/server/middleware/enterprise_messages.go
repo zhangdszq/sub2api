@@ -20,7 +20,8 @@ import (
 // ensureEnterpriseUserMapping. Neither key names nor client headers convey ownership.
 var enterpriseIdentity = regexp.MustCompile(`^org-[a-z0-9-]+@enterprise[.]anytoken[.]internal$`)
 
-func enterpriseMessagesKey(key *service.APIKey) bool {
+// IsEnterpriseMessagesKey checks the owner persisted for the authenticated key.
+func IsEnterpriseMessagesKey(key *service.APIKey) bool {
 	return key != nil && key.User != nil && key.UserID > 0 && key.User.ID == key.UserID &&
 		key.User.RestrictPublicGroups && enterpriseIdentity.MatchString(key.User.Email)
 }
@@ -35,7 +36,7 @@ func EnterpriseMessagesCompatibility(settings ...*service.SettingService) gin.Ha
 		}
 		key, _ := GetAPIKeyFromContext(c)
 		body, ok := c.Request.Body.(*httputil.PrereadBody)
-		if ok && enterpriseMessagesKey(key) {
+		if ok && IsEnterpriseMessagesKey(key) {
 			raw := body.Bytes()
 			if len(settings) > 0 && settings[0] != nil {
 				p, err := settings[0].EnterprisePolicy(c.Request.Context(), false)
@@ -77,7 +78,7 @@ func EnterpriseMessagesBodySize(c *gin.Context, body []byte) int {
 // resolution. Keep the original byte limit even when a rewrite shrinks the body.
 func RectifyEnterpriseMessagesAliases(c *gin.Context, key *service.APIKey, raw []byte) ([]byte, []string, error) {
 	size := EnterpriseMessagesBodySize(c, raw)
-	if size > enterpriseMessagesMaxBytes || !enterpriseMessagesKey(key) {
+	if size > enterpriseMessagesMaxBytes || !IsEnterpriseMessagesKey(key) {
 		return nil, nil, nil
 	}
 	var normalized []byte
