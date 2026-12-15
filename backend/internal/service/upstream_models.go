@@ -912,7 +912,22 @@ func (s *AccountTestService) ProbeRelayModels(ctx context.Context, account *Acco
 	if s.httpUpstream == nil {
 		return nil, errors.New("upstream HTTP client unavailable")
 	}
-	req, err := s.buildAnthropicUpstreamModelsRequest(ctx, account)
+	// Regional relays always authenticate at the saved gateway's /v1/models.
+	// Provider-specific discovery (notably Antigravity) uses a different path.
+	var req *http.Request
+	var err error
+	if managedRelay(account) && !account.IsAnthropic() {
+		base, validateErr := s.validateUpstreamBaseURL(account.GetCredential("base_url"))
+		if validateErr != nil {
+			return nil, validateErr
+		}
+		req, err = http.NewRequestWithContext(ctx, http.MethodGet, buildV1ModelsURL(base), nil)
+		if err == nil {
+			req.Header.Set("Authorization", "Bearer "+account.GetCredential("api_key"))
+		}
+	} else {
+		req, err = s.buildAnthropicUpstreamModelsRequest(ctx, account)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -200,7 +200,8 @@ type CheckMixedChannelRequest struct {
 
 // AccountWithConcurrency extends Account with real-time concurrency info
 type AccountWithConcurrency struct {
-	GatewayClient *accountGatewayClient `json:"gateway_client,omitempty"`
+	RelayMemberReady *bool                 `json:"relay_member_ready,omitempty"`
+	GatewayClient    *accountGatewayClient `json:"gateway_client,omitempty"`
 	*dto.Account
 	simpleMode         bool                         `json:"-"`
 	CurrentConcurrency int                          `json:"current_concurrency"`
@@ -988,6 +989,8 @@ func (h *AccountHandler) GetByID(c *gin.Context) {
 	}
 
 	result := h.buildAccountResponseWithRuntime(c.Request.Context(), account)
+	ready := account.RelayMemberReady(time.Now())
+	result.RelayMemberReady = &ready
 	if h.accountTestService != nil && account != nil && account.IsGrok() {
 		result.GrokModelDiagnostics = h.accountTestService.GetGrokModelDiagnostics(c.Request.Context(), account)
 	}

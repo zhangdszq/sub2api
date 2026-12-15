@@ -470,6 +470,13 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
 		copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
 		setNoRetryHeaderIfApplicable(c, lastErr.StatusCode, streamStarted, lastErr.Reason == service.AnthropicRetryStoppedReason)
 	}
+	// Do not let a regional member's authentication failure look like a
+	// rejected ingress relay key. Keep typed credential failures on their own path.
+	if lastErr != nil && lastErr.StatusCode == http.StatusUnauthorized && !lastErr.IsCredentialFailure() {
+		c.Header("X-Should-Retry", "false")
+		h.chatCompletionsErrorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
+		return
+	}
 	if lastErr != nil && lastErr.Reason == service.AnthropicRetryStoppedReason {
 		_, code, _ := h.mapUpstreamError(lastErr.StatusCode)
 		h.chatCompletionsErrorResponse(c, lastErr.StatusCode, code, lastErr.ClientMessage)

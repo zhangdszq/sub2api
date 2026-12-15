@@ -462,6 +462,12 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 	status, code, message := statusCode, "server_error", "All available accounts exhausted"
 	if lastErr != nil && lastErr.IsCredentialFailure() {
 		status, message = credentialFailoverClientResponse(lastErr)
+	} else if statusCode == http.StatusUnauthorized {
+		// Never attribute this hop's failed upstream credential to its caller.
+		if !streamStarted {
+			c.Header("X-Should-Retry", "false")
+		}
+		status, code, message = http.StatusBadGateway, "upstream_error", "Upstream request failed"
 	} else if lastErr != nil && lastErr.Reason == service.AnthropicRetryStoppedReason {
 		_, code, _ = h.mapUpstreamError(statusCode)
 		message = lastErr.ClientMessage

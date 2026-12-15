@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"runtime"
@@ -498,6 +499,37 @@ func markOpsRoutingCapacityLimitedIfNoAvailable(c *gin.Context, err error) {
 		return
 	}
 	markOpsRoutingCapacityLimited(c)
+}
+
+// Emit the first real capacity 503 immediately, even when the scheduled
+// controller sweep has no samples. Bound memory and log volume per replica.
+var routeOutages = struct {
+	sync.Mutex
+	last map[int64]int64
+}{last: make(map[int64]int64)}
+
+func reportRouteUnavailable(c *gin.Context) {
+	key, ok := middleware2.GetAPIKeyFromContext(c)
+	if !ok || key == nil || key.GroupID == nil || *key.GroupID <= 0 {
+		return
+	}
+	group := *key.GroupID
+	now := time.Now().Unix()
+	routeOutages.Lock()
+	if now-routeOutages.last[group] < 30 {
+		routeOutages.Unlock()
+		return
+	}
+	if len(routeOutages.last) >= 1024 {
+		for id, last := range routeOutages.last {
+			if now-last >= 30 {
+				delete(routeOutages.last, id)
+			}
+		}
+	}
+	routeOutages.last[group] = now
+	routeOutages.Unlock()
+	slog.Error("gateway_no_available_route", "status", http.StatusServiceUnavailable, "group_id", group, "user_id", key.UserID)
 }
 
 func isOpsRoutingCapacityLimited(c *gin.Context) bool {
@@ -1094,6 +1126,9 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		c.Writer = w
 		c.Next()
 		w.finalizeCapture()
+		if w.Status() == http.StatusServiceUnavailable && isOpsRoutingCapacityLimited(c) {
+			reportRouteUnavailable(c)
+		}
 
 		if _, rejected := middleware2.GetIngressRejectReason(c); rejected {
 			return

@@ -554,6 +554,13 @@ func (r *accountRepository) updateLockedAccount(
 		SetSchedulable(schedulable).
 		SetAutoPauseOnExpired(account.AutoPauseOnExpired)
 
+	// A full relay PUT copies both status and the switch from a prior read.
+	// Never overwrite a concurrent hold, operator edit or verified recovery.
+	if account.Type == service.AccountTypeAPIKey && account.GetExtraString("anytoken_relay_node_code") != "" &&
+		!account.UpdatedAt.IsZero() {
+		builder.Where(dbaccount.UpdatedAtEQ(account.UpdatedAt))
+	}
+
 	// 策略/元数据局部更新（未传 credentials）禁止回写内存快照里的旧 credentials，
 	// 防止与后台并发 OAuth token 刷新产生竞态覆写。
 	if !settings.SkipCredentialsUpdate {
