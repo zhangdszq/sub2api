@@ -29,6 +29,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Use the same isolated schema on every connection in the test pool. Appending
+// URL parameters to a keyword DSN silently leaves DDL in the default schema.
+func openRelayTestSchema(t *testing.T, ctx context.Context, dsn, schema string) *sql.DB {
+	t.Helper()
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		parsed, err := pq.ParseURL(dsn)
+		require.NoError(t, err)
+		dsn = parsed
+	}
+	// All callers use a fixed prefix and a dash-free UUID.
+	db, err := sql.Open("postgres", dsn+" search_path="+schema)
+	require.NoError(t, err)
+	var current string
+	if err := db.QueryRowContext(ctx, "SELECT current_schema()").Scan(&current); err != nil || current != schema {
+		_ = db.Close()
+		t.Fatalf("expected isolated schema %q, got %q (error %v)", schema, current, err)
+	}
+	return db
+}
+
 // Uses an isolated schema. Roll back DDL along with the incident and outbox.
 func TestRelayAuthPostgres(t *testing.T) {
 	dsn := os.Getenv("TEST_RELAY_AUTH_POSTGRES_DSN")
@@ -312,12 +332,7 @@ func TestRelayAuthMigrationUpgradeViaRunnerPostgres(t *testing.T) {
 		_, _ = adminDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+pq.QuoteIdentifier(schemaName)+" CASCADE")
 	}()
 
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	schemaDB, err := sql.Open("postgres", dsn+sep+"search_path="+schemaName)
-	require.NoError(t, err)
+	schemaDB := openRelayTestSchema(t, ctx, dsn, schemaName)
 	defer schemaDB.Close()
 	schemaDB.SetMaxOpenConns(1)
 
@@ -338,6 +353,11 @@ func TestRelayAuthMigrationUpgradeViaRunnerPostgres(t *testing.T) {
 		"258_relay_auth_hold.sql": &fstest.MapFile{Data: m258},
 	}
 	require.NoError(t, applyMigrationsFS(ctx, schemaDB, fsOld))
+	// Baseline detection must use the same schema as the migration DDL,
+	// regardless of the presence or absence of migration tables in public.
+	var baselines int
+	require.NoError(t, schemaDB.QueryRowContext(ctx, "SELECT count(*) FROM atlas_schema_revisions").Scan(&baselines))
+	require.Equal(t, 1, baselines)
 
 	// Simulate a pre-259 genuine hold recorded without key_fp.
 	eventID := uuid.NewString()
@@ -889,12 +909,7 @@ func TestRelayGroupMutationLockOrderConcurrencyPostgres(t *testing.T) {
 		_, _ = adminDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+pq.QuoteIdentifier(schemaName)+" CASCADE")
 	}()
 
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	schemaDB, err := sql.Open("postgres", dsn+sep+"search_path="+schemaName)
-	require.NoError(t, err)
+	schemaDB := openRelayTestSchema(t, ctx, dsn, schemaName)
 	defer schemaDB.Close()
 	schemaDB.SetMaxOpenConns(8)
 
@@ -1040,12 +1055,7 @@ func TestRelayBulkGroupClearThreeSessionLockOrderPostgres(t *testing.T) {
 		_, _ = adminDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+pq.QuoteIdentifier(schemaName)+" CASCADE")
 	}()
 
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	schemaDB, err := sql.Open("postgres", dsn+sep+"search_path="+schemaName)
-	require.NoError(t, err)
+	schemaDB := openRelayTestSchema(t, ctx, dsn, schemaName)
 	defer schemaDB.Close()
 	schemaDB.SetMaxOpenConns(12)
 
@@ -1198,12 +1208,7 @@ func TestRelayScopedAdminWriteGroupLockOrderConcurrencyPostgres(t *testing.T) {
 		_, _ = adminDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+pq.QuoteIdentifier(schemaName)+" CASCADE")
 	}()
 
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	schemaDB, err := sql.Open("postgres", dsn+sep+"search_path="+schemaName)
-	require.NoError(t, err)
+	schemaDB := openRelayTestSchema(t, ctx, dsn, schemaName)
 	defer schemaDB.Close()
 	schemaDB.SetMaxOpenConns(12)
 
@@ -1389,12 +1394,7 @@ func TestRelayOutboxLateCommitPostgres(t *testing.T) {
 	_, err = admin.ExecContext(ctx, "CREATE SCHEMA "+schema)
 	require.NoError(t, err)
 	defer admin.Exec("DROP SCHEMA " + schema + " CASCADE")
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	db, err := sql.Open("postgres", dsn+sep+"search_path="+schema)
-	require.NoError(t, err)
+	db := openRelayTestSchema(t, ctx, dsn, schema)
 	defer db.Close()
 	_, err = db.ExecContext(ctx, `CREATE TABLE scheduler_outbox (id bigserial PRIMARY KEY, event_type text NOT NULL,account_id bigint,group_id bigint,payload jsonb,dedup_key text,created_at timestamptz DEFAULT now()-interval '1 minute')`)
 	require.NoError(t, err)
