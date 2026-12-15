@@ -87,15 +87,15 @@ func TestEnterpriseCompatibilityPreservesStrictBoundaries(t *testing.T) {
 		require.Nil(t, compatibleMessagesBody([]byte(input)))
 	}
 }
-func TestEnterpriseMetadataDoesNotExpandAliasScope(t *testing.T) {
+func TestEnterpriseMetadataAfterLargeTokenAlias(t *testing.T) {
 	key := &service.APIKey{UserID: 4, User: &service.User{ID: 4, Email: "org-c@enterprise.anytoken.internal", RestrictPublicGroups: true}}
 	large := strings.Repeat("x", enterpriseAliasesMaxBytes)
 	mixed := strings.Replace(strings.Replace(enterpriseBody, "max_tokens", "max_completion_tokens", 1), "test", large, 1)
 	require.Nil(t, compatibleMessagesBody([]byte(mixed)))
 	clean, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, key, []byte(mixed))
 	require.NoError(t, err)
-	require.Nil(t, clean)
-	require.Empty(t, fields)
+	require.ElementsMatch(t, []string{"max_completion_tokens", "shared_space_id"}, fields)
+	require.True(t, string(clean) == strings.Replace(cleanedEnterpriseBody, "test", large, 1))
 	r := gin.New()
 	r.Use(func(c *gin.Context) { c.Set(string(ContextKeyAPIKey), key); c.Next() }, RejectConflictingRequestFields(), EnterpriseMessagesCompatibility())
 	r.POST("/v1/messages", func(c *gin.Context) {
@@ -130,7 +130,7 @@ func TestEnterpriseLargeForcedChoiceLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name, from, to string
 	}{
-		{"token conflict", `"max_tokens":32000`, `"max_tokens":32000,"max_output_tokens":42`},
+		{"invalid second limit", `"max_tokens":32000`, `"max_tokens":32000,"max_output_tokens":-42`},
 		{"cannot raise budget", "32000", "32001"},
 		{"missing tools", `[{"name":"lookup"}]`, "[]"},
 		{"unknown constraint", `"required"`, `{"type":"any","max_uses":1}`},
@@ -194,7 +194,7 @@ func TestEnterpriseLargeStringChoiceBoundaries(t *testing.T) {
 			require.True(t, string(out) == prefix+tc.want+"}")
 		})
 	}
-	for _, extra := range []string{`"stop":"END",`, `"max_output_tokens":42,`, `"max_completion_tokens":32000,`, `"reasoning_effort":"low",`} {
+	for _, extra := range []string{`"stop":"END",`, `"max_output_tokens":0,`, `"max_completion_tokens":32001,`, `"reasoning_effort":"low",`} {
 		raw := strings.Replace(base, "text", strings.Repeat("x", enterpriseAliasesMaxBytes), 1) + `"auto"}`
 		raw = "{" + extra + raw[1:]
 		out, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, key, []byte(raw))
@@ -217,7 +217,7 @@ func TestEnterpriseLargeTokenLimit(t *testing.T) {
 		require.True(t, original == string(body))
 		require.True(t, strings.Replace(raw, "max_output_tokens", "max_tokens", 1) == string(clean))
 	}
-	for _, value := range []string{"0", "-1", "32001", "3.2e4", "null", `"16"`, `32,"unknown":1`, `32,"max_tokens":32`, `1,"max_completion_tokens":2`} {
+	for _, value := range []string{"0", "-1", "32001", "3.2e4", "null", `"16"`, `32,"unknown":1`, `32,"max_tokens":0`, `1,"max_completion_tokens":-2`} {
 		clean, fields, err := RectifyEnterpriseMessagesAliases(&gin.Context{}, key, []byte(strings.Replace(raw, "64", value, 1)))
 		require.Error(t, err)
 		require.Nil(t, clean)

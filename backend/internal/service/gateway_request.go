@@ -243,7 +243,7 @@ func scanGatewayRequestRoot(body []byte, protocol string) gatewayRequestRootFiel
 			f.anthropicTopLevelErr = validateAnthropicMessageFieldName(key.Str)
 		}
 		switch key.Str {
-		case "max_completion_tokens", "max_output_tokens", "stop", "reasoning_effort", "response_format", "output_format":
+		case "max_completion_tokens", "max_output_tokens", "stop", "reasoning_effort", "response_format", "output_format", "shared_space_id":
 			f.anthropicAliasCandidate = checkAnthropicFields
 		case "tools":
 			if checkAnthropicFields && value.IsArray() && value.Get("0.type").Str == "function" {
@@ -280,6 +280,9 @@ func scanGatewayRequestRoot(body []byte, protocol string) gatewayRequestRootFiel
 		case "thinking":
 			if !f.thinkingType.Exists() {
 				f.thinkingType = value.Get("type")
+				if checkAnthropicFields && f.thinkingType.Str == "between_tools" && value.Get("display").Exists() {
+					f.anthropicAliasCandidate = true
+				}
 			}
 		case "output_config":
 			if !f.outputEffort.Exists() {

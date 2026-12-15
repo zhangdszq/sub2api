@@ -11,6 +11,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
 
@@ -72,47 +74,75 @@ func EnterpriseMessagesBodySize(c *gin.Context, body []byte) int {
 }
 
 // RectifyEnterpriseMessagesAliases runs after duplicate rejection and platform
-// resolution. Large bodies only qualify for explicit limits and tool normalization.
+// resolution. Keep the original byte limit even when a rewrite shrinks the body.
 func RectifyEnterpriseMessagesAliases(c *gin.Context, key *service.APIKey, raw []byte) ([]byte, []string, error) {
 	size := EnterpriseMessagesBodySize(c, raw)
 	if size > enterpriseMessagesMaxBytes || !enterpriseMessagesKey(key) {
 		return nil, nil, nil
 	}
-	var clean []byte
+	var normalized []byte
 	var fields []string
 	var err error
 	if size > enterpriseAliasesMaxBytes {
-		clean, fields, err = apicompat.RectifyLargeAnthropicMessageAliases(raw)
+		normalized, fields, err = apicompat.RectifyLargeAnthropicMessageAliases(raw)
 	} else {
-		clean, fields, err = apicompat.RectifyAnthropicMessageAliases(raw, service.HasLegacyStructuredOutputBeta(c.Request.Header))
+		normalized, fields, err = apicompat.RectifyAnthropicMessageAliases(raw, service.HasLegacyStructuredOutputBeta(c.Request.Header))
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	normalized := clean
 	if normalized == nil {
 		normalized = raw
 	}
 	if converted, toolErr := apicompat.RectifyAnthropicFunctionTools(normalized); toolErr != nil {
 		return nil, nil, toolErr
 	} else if converted != nil {
-		clean = converted
+		normalized = converted
 		fields = append(fields, "tools")
+	}
+	// An explicit display mode cannot be silently removed: it may control
+	// visibility. A null placeholder, however, requests no display policy.
+	if gjson.GetBytes(normalized, "thinking.type").Str == "between_tools" &&
+		gjson.GetBytes(normalized, "model").Str == "claude-sonnet-5-5" {
+		if display := gjson.GetBytes(normalized, "thinking.display"); display.Exists() {
+			if display.Type != gjson.Null {
+				return nil, nil, fmt.Errorf("claude-sonnet-5-5 thinking.type=between_tools does not support thinking.display; omit thinking.display")
+			}
+			normalized, err = sjson.DeleteBytes(normalized, "thinking.display")
+			if err != nil {
+				return nil, nil, err
+			}
+			fields = append(fields, "thinking.display")
+		}
+	}
+	// A token alias can prevent the first metadata pass from recognizing
+	// a native request. Retry only the allowlisted cleanup after normalization.
+	if gjson.GetBytes(normalized, "shared_space_id").Exists() {
+		if uid := gjson.GetBytes(normalized, "uid"); uid.Exists() {
+			switch {
+			case uid.Type == gjson.Null:
+				normalized, err = sjson.DeleteBytes(normalized, "uid")
+				if err != nil {
+					return nil, nil, err
+				}
+			case uid.Type != gjson.String || uid.Str != "":
+				return nil, nil, fmt.Errorf("shared_space_id: cannot discard a nonempty client uid")
+			}
+		}
+		stripped := compatibleMessagesBody(normalized)
+		if stripped == nil {
+			return nil, nil, fmt.Errorf("shared_space_id: remove client metadata and check model, token limit and top-level fields")
+		}
+		normalized = stripped
+		fields = append(fields, "shared_space_id")
 	}
 	if len(fields) == 0 {
 		return nil, nil, nil
 	}
-	// Only the small-body path can remove aliases that originally prevented
-	// metadata cleanup. Never relax model, UID or unknown-field validation.
-	if size <= enterpriseAliasesMaxBytes {
-		if stripped := compatibleMessagesBody(clean); stripped != nil {
-			clean = stripped
-		}
-	}
-	if err := service.ValidateAnthropicMessagesTopLevelFields(clean); err != nil {
+	if err := service.ValidateAnthropicMessagesTopLevelFields(normalized); err != nil {
 		return nil, nil, err
 	}
-	return clean, fields, nil
+	return normalized, fields, nil
 }
 
 func compatibleMessagesBody(raw []byte) []byte {

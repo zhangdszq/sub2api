@@ -127,13 +127,15 @@ func TestEnterpriseAliasesConflictHTTP400(t *testing.T) {
 		if _, duplicate := middleware.GetIngressRejectReason(c); !duplicate {
 			require.Equal(t, "claude-opus-5-5", c.GetString(opsModelKey))
 			require.True(t, c.GetBool(opsStreamKey))
+			require.Equal(t, "false", c.Writer.Header().Get("X-Should-Retry"))
 		}
 	}, middleware.RejectConflictingRequestFields(), middleware.EnterpriseMessagesCompatibility())
 	r.POST("/v1/messages", h.Messages)
 	for _, fields := range []string{
-		`"max_tokens":16,"max_completion_tokens":4096`,
-		`"max_tokens":64,"max_output_tokens":32`,
-		`"max_output_tokens":16,"max_completion_tokens":32`,
+		`"max_tokens":0,"max_completion_tokens":4096`,
+		`"max_tokens":64,"max_output_tokens":32,"thinking":{"type":"enabled","budget_tokens":32}`,
+		`"max_output_tokens":16,"max_completion_tokens":32001`,
+		`"max_tokens":64,"max_output_tokens":32,"max_output_tokens":32`,
 		`"max_tokens":64,"max_tokens":64,"stop":"END"`,
 		`"max_output_tokens":64,"stop":"abc","stop_sequences":["def"]`,
 		`"max_output_tokens":64,"tool_choice":"required"`,
@@ -275,6 +277,9 @@ func TestEnterpriseMessagesFunctionToolCompatibility(t *testing.T) {
 		{`{"type":"function",` + fields + `}`, true},
 		{`{"type":"function","function":{` + fields + `,"strict":true}}`, false},
 		{`{"type":"function","private":"x","function":{` + fields + `}}`, false},
+		{`{"type":"function",` + fields + `,"strict":"false"}`, false},
+		{`{"type":"function",` + fields + `,"input_schema":{"type":"object"}}`, false},
+		{`{"type":"function",` + fields + `,"strict":true}`, false},
 		{`{"type":"function","name":"lookup"}`, false},
 		{`{"type":"function",` + fields + `},{"type":"function",` + fields + `}`, false},
 		{`{"type":"function",` + fields + `},{"name":"two","input_schema":{"type":"object"}}`, false},

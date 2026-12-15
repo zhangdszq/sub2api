@@ -1,12 +1,14 @@
 package apicompat
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/tidwall/gjson"
@@ -18,21 +20,11 @@ import (
 // paths. Rebuilding through the Chat/Responses bridge would apply token floors,
 // fill in defaults and create thinking blocks. No partial result on error.
 func RectifyAnthropicMessageAliases(body []byte, legacySchema bool) ([]byte, []string, error) {
-	var fields []string
-	// Never turn a missing, zero or malformed limit into a generation budget.
-	// Compare integer literals, avoiding float rounding on malformed input.
-	budget := gjson.GetBytes(body, "max_tokens")
-	for _, name := range []string{"max_completion_tokens", "max_output_tokens"} {
-		alias := gjson.GetBytes(body, name)
-		if !alias.Exists() {
-			continue
-		}
-		if budget.Exists() && budget.Raw != alias.Raw {
-			return nil, nil, errors.New("max_tokens, max_completion_tokens and max_output_tokens must agree")
-		}
-		budget = alias
-		fields = append(fields, name)
+	out, fields, err := normalizeMessageLimits(body)
+	if err != nil {
+		return nil, nil, err
 	}
+	budget := gjson.GetBytes(out, "max_tokens")
 	stop := gjson.GetBytes(body, "stop")
 	choice := gjson.GetBytes(body, "tool_choice")
 	effort := gjson.GetBytes(body, "reasoning_effort")
@@ -52,16 +44,8 @@ func RectifyAnthropicMessageAliases(body []byte, legacySchema bool) ([]byte, []s
 		}
 		return nil, nil, errMessageAliasBudget
 	}
-	var err error
-	// sjson defaults to copy-on-write. Preserve the exact raw JSON outside the
-	// individual fields, including prompt, tools, cache_control and thinking.
-	out := body
-	if len(fields) > 0 && !gjson.GetBytes(body, "max_tokens").Exists() {
-		out, err = sjson.SetRawBytes(out, "max_tokens", []byte(budget.Raw))
-		if err != nil {
-			return nil, nil, err
-		}
-	}
+	// Only rewrite aliases. Preserve messages, tools, cache controls and signed history.
+	limitFields := len(fields)
 	if stop.Exists() {
 		raw, err := wrapStopSequences(stop)
 		if err != nil {
@@ -126,7 +110,7 @@ func RectifyAnthropicMessageAliases(body []byte, legacySchema bool) ([]byte, []s
 			fields = append(fields, name)
 		}
 	}
-	for _, field := range fields {
+	for _, field := range fields[limitFields:] {
 		if field == "tool_choice" {
 			continue
 		}
@@ -293,58 +277,105 @@ func enterpriseToolChoice(body []byte, choice gjson.Result, forced bool) ([]byte
 	return auto, nil
 }
 
-// RectifyLargeAnthropicMessageAliases only renames a single explicit token
-// budget before applying the existing large-body tool policy. This path runs
-// after duplicate-key rejection. Never expand metadata or other alias rules.
-func RectifyLargeAnthropicMessageAliases(body []byte) ([]byte, []string, error) {
-	alias := "max_output_tokens"
-	value := gjson.GetBytes(body, alias)
-	completion := gjson.GetBytes(body, "max_completion_tokens")
-	if !value.Exists() {
-		if !completion.Exists() {
-			return RectifyAnthropicToolChoice(body)
+// normalizeMessageLimits runs only on duplicate-checked Messages objects. Every
+// explicit cap applies, so the smallest is the only safe upper bound. Never
+// coerce a missing/invalid cap, change the thinking budget, or introduce a floor.
+func normalizeMessageLimits(body []byte) ([]byte, []string, error) {
+	var fields []string
+	var limit gjson.Result
+	for _, name := range []string{"max_completion_tokens", "max_output_tokens"} {
+		v := gjson.GetBytes(body, name)
+		if !v.Exists() {
+			continue
 		}
-		alias, value = "max_completion_tokens", completion
-	} else if completion.Exists() {
-		return nil, nil, errors.New("provide only one token limit on large Messages requests")
+		if !validMessageAliasBudget(v) {
+			return nil, nil, errMessageAliasBudget
+		}
+		if !limit.Exists() || v.Num < limit.Num {
+			limit = v
+		}
+		fields = append(fields, name)
 	}
-	if gjson.GetBytes(body, "shared_space_id").Exists() {
-		return nil, nil, nil
+	if len(fields) == 0 {
+		return body, nil, nil
 	}
-	if gjson.GetBytes(body, "max_tokens").Exists() {
-		return nil, nil, errors.New("provide only one token limit on large Messages requests")
+	native := gjson.GetBytes(body, "max_tokens")
+	if native.Exists() {
+		if !validMessageAliasBudget(native) {
+			return nil, nil, errMessageAliasBudget
+		}
+		if native.Num < limit.Num {
+			limit = native
+		}
 	}
-	if !validMessageAliasBudget(value) {
-		return nil, nil, errMessageAliasBudget
+	if budget := gjson.GetBytes(body, "thinking.budget_tokens"); budget.Exists() {
+		n, err := strconv.ParseUint(budget.Raw, 10, 32)
+		if err != nil || budget.Type != gjson.Number || n == 0 || n >= uint64(limit.Num) {
+			return nil, nil, errors.New("thinking.budget_tokens must be below the smallest output token limit")
+		}
 	}
-	if !utf8.Valid(body) || !gjson.ValidBytes(body) {
+	// Replace the first limit and omit the others in one copy. Keys may be
+	// escaped, so use the parser's decoded key and source offsets. The view
+	// never escapes this read-only walk. Only caller-owned bytes are returned.
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
+	out := make([]byte, 0, len(body))
+	last, remaining := 0, len(fields)
+	if native.Exists() {
+		remaining++
+	}
+	root.ForEach(func(k, v gjson.Result) bool {
+		switch k.Str {
+		case "max_tokens", "max_completion_tokens", "max_output_tokens":
+			if k.Index < last || k.Index+len(k.Raw) > v.Index || v.Index+len(v.Raw) > len(body) {
+				return false
+			}
+			if last == 0 {
+				out = append(out, body[:k.Index]...)
+				out = append(out, `"max_tokens"`...)
+				out = append(out, body[k.Index+len(k.Raw):v.Index]...)
+				out = append(out, limit.Raw...)
+			} else {
+				// This cannot be the first member. Its preceding comma is
+				// outside both values, even for consecutive limit fields.
+				comma := bytes.LastIndexByte(body[last:k.Index], ',')
+				if comma < 0 {
+					return false
+				}
+				out = append(out, body[last:last+comma]...)
+			}
+			last = v.Index + len(v.Raw)
+			remaining--
+		}
+		return true
+	})
+	out = append(out, body[last:]...)
+	if remaining != 0 || gjson.GetBytes(out, "max_tokens").Raw != limit.Raw {
+		return nil, nil, errors.New("could not preserve the smallest token limit")
+	}
+	return out, fields, nil
+}
+
+// RectifyLargeAnthropicMessageAliases handles only token limits and tool choice.
+// Other aliases, such as stop and reasoning_effort, remain small-body only.
+func RectifyLargeAnthropicMessageAliases(body []byte) ([]byte, []string, error) {
+	out, fields, err := normalizeMessageLimits(body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(fields) == 0 {
+		return RectifyAnthropicToolChoice(body)
+	}
+	if !utf8.Valid(body) || !gjson.ValidBytes(body) || !gjson.ValidBytes(out) {
 		return nil, nil, errors.New("invalid Messages JSON")
 	}
-	// The validated integer is unquoted. Walk back only over the colon
-	// and JSON whitespace. Require a literal key and leave nested fields alone.
-	end := value.Index
-	for end > 0 && (body[end-1] == ' ' || body[end-1] == '\r' || body[end-1] == '\n' || body[end-1] == '\t' || body[end-1] == ':') {
-		end--
-	}
-	start := end - len(alias) - 2
-	if start < 1 || string(body[start:end]) != `"`+alias+`"` {
-		return nil, nil, errors.New("invalid token limit key")
-	}
-	out := make([]byte, 0, len(body))
-	out = append(out, body[:start]...)
-	out = append(out, `"max_tokens"`...)
-	out = append(out, body[end:]...)
-	clean, fields, err := RectifyAnthropicToolChoice(out)
+	clean, changed, err := RectifyAnthropicToolChoice(out)
 	if err != nil {
 		return nil, nil, err
 	}
 	if clean != nil {
 		out = clean
 	}
-	if gjson.GetBytes(out, "max_tokens").Raw != value.Raw {
-		return nil, nil, errors.New("could not preserve the original token limit")
-	}
-	return out, append([]string{alias}, fields...), nil
+	return out, append(fields, changed...), nil
 }
 
 // RectifyAnthropicFunctionTools accepts only lossless, explicit declarations.
@@ -354,14 +385,19 @@ func RectifyAnthropicFunctionTools(body []byte) ([]byte, error) {
 	if gjson.GetBytes(body, "tools.0.type").Str != "function" {
 		return nil, nil
 	}
-	invalid := errors.New("function tools require a name and explicit object parameters without unsupported options")
-	if !validMessageAliasBudget(gjson.GetBytes(body, "max_tokens")) || !utf8.Valid(body) || !gjson.ValidBytes(body) {
-		return nil, invalid
+	if !validMessageAliasBudget(gjson.GetBytes(body, "max_tokens")) {
+		return nil, errMessageAliasBudget
+	}
+	if !utf8.Valid(body) || !gjson.ValidBytes(body) {
+		return nil, errors.New("invalid Messages JSON")
 	}
 	tools := gjson.GetBytes(body, "tools")
 	if !tools.IsArray() {
-		return nil, invalid
+		return nil, errors.New("tools must be an array")
 	}
+	// Fixed diagnostics let operators distinguish malformed schemas from
+	// unsupported options without logging tool names, schemas or arguments.
+	invalid := errors.New("unsupported function tool option or mixed tool types")
 	valid := true
 	names := make(map[string]bool)
 	out := []byte{'['}
@@ -389,7 +425,21 @@ func RectifyAnthropicFunctionTools(body []byte) ([]byte, error) {
 		}
 		name := fn.Get("name")
 		schema := fn.Get("parameters")
-		if name.Type != gjson.String || name.Str == "" || names[name.Str] || !schema.IsObject() || schema.Get("type").Str != "object" {
+		if native := fn.Get("input_schema"); native.Exists() {
+			if schema.Exists() {
+				invalid = errors.New("function tools must provide only one of parameters and input_schema")
+				valid = false
+				return false
+			}
+			schema = native
+		}
+		if name.Type != gjson.String || name.Str == "" || names[name.Str] {
+			invalid = errors.New("function tools require unique nonempty names")
+			valid = false
+			return false
+		}
+		if !schema.IsObject() || schema.Get("type").Str != "object" {
+			invalid = errors.New("function tools require an explicit object schema in parameters or input_schema")
 			valid = false
 			return false
 		}
@@ -404,10 +454,20 @@ func RectifyAnthropicFunctionTools(body []byte) ([]byte, error) {
 		out = append(out, schema.Raw...)
 		fn.ForEach(func(k, v gjson.Result) bool {
 			switch k.Str {
-			case "name", "parameters":
+			case "name", "parameters", "input_schema":
+			case "strict":
+				// A false flag explicitly requests ordinary tool use. Never
+				// turn strict:true into a weaker schema or add a grammar.
+				valid = v.Type == gjson.False
+				if !valid {
+					invalid = errors.New("function tool compatibility cannot preserve this strict setting")
+				}
 			case "type":
 				valid = !wrapped
 			case "description":
+				if v.Type == gjson.Null {
+					return true
+				}
 				valid = v.Type == gjson.String
 				out = append(out, `,"description":`...)
 				out = append(out, v.Raw...)

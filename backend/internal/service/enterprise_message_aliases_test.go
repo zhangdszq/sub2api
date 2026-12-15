@@ -106,3 +106,36 @@ func TestMessageAliasesLargeNativeWire(t *testing.T) {
 		})
 	}
 }
+
+func TestMessageAliasesConflictingLimitsSingleAttempt(t *testing.T) {
+	const history = `[{"role":"user","content":"first"},{"role":"assistant","content":[{"type":"thinking","thinking":"fixture","signature":"signed-opaque"},{"type":"text","text":"done"}]},{"role":"user","content":"next"}]`
+	const wantedTool = `[{"name":"lookup","input_schema":{"type":"object","properties":{}}}]`
+	const original = `{"model":"claude-opus-5-5","max_tokens":32000,"max_output_tokens":64,"max_completion_tokens":1024,"thinking":{"type":"adaptive"},"messages":` + history + `,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}},"strict":false}}]}`
+	const mismatch = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages.1.content.0: Invalid `signature` in `thinking` block\"}}"
+	for _, response := range []string{mismatch, `{"type":"error","error":{"type":"invalid_request_error","message":"thinking budget_tokens must be >= 1024"}}`} {
+		up := &protocolFixtureUpstream{respond: func(_ *http.Request, _ []byte) (*http.Response, error) {
+			return protocolFixtureResponse(400, "application/json", response), nil
+		}}
+		svc, account := newProtocolFixtureService(t, up)
+		clean, _, err := apicompat.RectifyAnthropicMessageAliases([]byte(original), false)
+		require.NoError(t, err)
+		clean, err = apicompat.RectifyAnthropicFunctionTools(clean)
+		require.NoError(t, err)
+		rec, err := protocolFixtureCall(t, svc, account, string(clean), "")
+		require.Error(t, err)
+		require.Len(t, up.bodies, 1)
+		sent := up.bodies[0]
+		require.Equal(t, 400, rec.Code)
+		require.Equal(t, response, rec.Body.String())
+		if response == mismatch {
+			require.Equal(t, "false", rec.Result().Header.Get("X-Should-Retry"))
+		}
+		require.Equal(t, "64", gjson.GetBytes(sent, "max_tokens").Raw)
+		for _, k := range []string{"max_completion_tokens", "max_output_tokens", "thinking.budget_tokens"} {
+			require.False(t, gjson.GetBytes(sent, k).Exists(), k)
+		}
+		require.Equal(t, wantedTool, gjson.GetBytes(sent, "tools").Raw)
+		require.Equal(t, history, gjson.GetBytes(sent, "messages").Raw)
+		require.Equal(t, `{"type":"adaptive"}`, gjson.GetBytes(sent, "thinking").Raw)
+	}
+}

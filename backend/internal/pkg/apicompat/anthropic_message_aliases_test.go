@@ -53,7 +53,9 @@ func TestMessageAliasesAtomic(t *testing.T) {
 		})
 	}
 	for _, bad := range []string{
-		`"max_tokens":3,"max_completion_tokens":32`, `"max_completion_tokens":64,"max_output_tokens":65`,
+		`"max_tokens":-3,"max_completion_tokens":32`, `"max_completion_tokens":64,"max_output_tokens":65.1`,
+		`"max_tokens":128,"max_completion_tokens":64,"thinking":{"budget_tokens":65}`,
+		`"max_tokens":0,"max_output_tokens":65`, `"max_completion_tokens":64,"max_output_tokens":"32"`,
 		`"max_output_tokens":0`, `"max_output_tokens":-1`, `"max_output_tokens":32001`, `"max_completion_tokens":"12"`,
 		`"max_output_tokens":1.000000000000001`, `"max_completion_tokens":1e2`, `"max_output_tokens":null`,
 		`"max_completion_tokens":18446744073709551616`, `"tool_choice":"none"`, `"max_tokens":64,"max_output_tokens":null`,
@@ -108,5 +110,25 @@ func TestMessageAliasesForcedToolAuto(t *testing.T) {
 		out, _, err := RectifyAnthropicMessageAliases([]byte(prefix+invalid+"}"), false)
 		require.Error(t, err, invalid)
 		require.Nil(t, out)
+	}
+}
+
+func TestMessageAliasesKeepSmallestLimitAndOtherBytes(t *testing.T) {
+	const nested = `"messages": [ {"role":"user","content":", token \"max_tokens\":1234"} ]`
+	for _, first := range []string{`"max_tokens"`, `"max_ou\u0074put_tokens"`, `"max_completion_tokens"`} {
+		for _, last := range []string{`"max_tokens"`, `"max_ou\u0074put_tokens"`, `"max_completion_tokens"`} {
+			if first == last {
+				continue
+			}
+			for _, limits := range [][2]string{{"1", "32000"}, {"64", "1"}, {"32", "32"}} {
+				prefix := " \n{ \"model\":\"claude-opus-5-5\", "
+				body := prefix + first + " : " + limits[0] + ", " + nested + ", " + last + " : " + limits[1] + " }\n"
+				a, _ := strconv.Atoi(limits[0])
+				b, _ := strconv.Atoi(limits[1])
+				out, _, err := RectifyLargeAnthropicMessageAliases([]byte(body))
+				require.NoError(t, err)
+				require.Equal(t, prefix+`"max_tokens" : `+strconv.Itoa(min(a, b))+", "+nested+" }\n", string(out))
+			}
+		}
 	}
 }
