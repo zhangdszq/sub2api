@@ -116,6 +116,8 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 	"quota_weekly_reset_at": {},
 	// Provider observations, capability probes, and transient scheduling state.
 	"model_rate_limits":                      {},
+	relayAuthHoldKey:                         {},
+	relayAuthEpochKey:                        {},
 	"session_window_utilization":             {},
 	"passive_usage_7d_utilization":           {},
 	"passive_usage_7d_reset":                 {},
@@ -597,6 +599,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if err != nil {
 		return nil, err
 	}
+	wasManagedRelay := account.Type == AccountTypeAPIKey && account.GetExtraString("anytoken_relay_node_code") != ""
 	if account.Platform == PlatformTypeSafe && input.Type != "" && input.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
@@ -937,6 +940,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				SetName: input.Name != "", SetNotes: input.Notes != nil,
 				SkipCredentialsUpdate:     !credentialsModified,
 				PreserveUsageObservations: account.Platform == PlatformAnthropic,
+				RelayVersionFenced:        wasManagedRelay,
 			},
 		); err != nil {
 			return nil, err

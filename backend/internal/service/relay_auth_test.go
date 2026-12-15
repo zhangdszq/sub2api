@@ -3,13 +3,17 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/model"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -148,4 +152,91 @@ func TestCheckRelayAuthReturnsBlockedWhenProbeCASMisses(t *testing.T) {
 	require.Equal(t, 1, repo.checked)
 	require.Equal(t, "blocked", result.State)
 	require.Empty(t, result.ProbeID)
+}
+
+func TestRelayAuthEpochParsingAndBaseURLNormalization(t *testing.T) {
+	require.Zero(t, (*Account)(nil).RelayAuthEpoch())
+	require.Zero(t, (&Account{}).RelayAuthEpoch())
+	require.Equal(t, int64(3), (&Account{Extra: map[string]any{relayAuthEpochKey: int64(3)}}).RelayAuthEpoch())
+	require.Equal(t, int64(4), (&Account{Extra: map[string]any{relayAuthEpochKey: int(4)}}).RelayAuthEpoch())
+	require.Equal(t, int64(5), (&Account{Extra: map[string]any{relayAuthEpochKey: float64(5)}}).RelayAuthEpoch())
+	require.Equal(t, int64(6), (&Account{Extra: map[string]any{relayAuthEpochKey: json.Number("6")}}).RelayAuthEpoch())
+	require.Zero(t, (&Account{Extra: map[string]any{relayAuthEpochKey: float64(1.5)}}).RelayAuthEpoch())
+	require.Zero(t, (&Account{Extra: map[string]any{relayAuthEpochKey: -1}}).RelayAuthEpoch())
+
+	a, q := relayIncidentFixture()
+	a.Credentials["base_url"] = "HTTPS://RELAY.EXAMPLE.COM/"
+	q.BaseURL = "https://relay.example.com"
+	require.True(t, q.eligible(a, time.Now()))
+}
+
+type appliedRelayHoldRepo struct {
+	relayIncidentRepo
+}
+
+func (r *appliedRelayHoldRepo) HoldRelayAuth(context.Context, *Account, string) (bool, error) {
+	r.holds++
+	return true, nil
+}
+
+func TestOpenAIManagedRelay401Keeps15sBridgeInsteadOf2MinuteBlock(t *testing.T) {
+	a, _ := relayIncidentFixture()
+	a.Platform = PlatformOpenAI
+	a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+	delete(a.Extra, relayAuthHoldKey)
+
+	repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+	rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig(), runtimeBlocker: nil}
+	openaiSvc := &OpenAIGatewayService{rateLimitService: rl}
+	rl.runtimeBlocker = openaiSvc
+
+	before := time.Now()
+	shouldDisable := openaiSvc.handleOpenAIAccountUpstreamError(context.Background(), a, http.StatusUnauthorized, http.Header{}, []byte(`{"error":{"message":"invalid_api_key"}}`))
+	require.True(t, shouldDisable)
+	require.Equal(t, 1, repo.holds)
+
+	rawUntil, ok := openaiSvc.openaiAccountRuntimeBlockUntil.Load(a.ID)
+	require.True(t, ok, "holdRelayAuth must install the short 15s bridge block")
+	until := rawUntil.(time.Time)
+	require.WithinDuration(t, before.Add(15*time.Second), until, 3*time.Second,
+		"OpenAI managed relay 401 must not be extended to the 2-minute bridge cooldown")
+}
+
+func TestErrorPassthroughRuleMasksUpstream401To502(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	code401 := http.StatusUnauthorized
+	for _, tc := range []struct {
+		name string
+		rule *model.ErrorPassthroughRule
+	}{
+		{
+			name: "passthrough_code_true",
+			rule: &model.ErrorPassthroughRule{
+				ID: 1, Name: "r1", Enabled: true, Priority: 1,
+				ErrorCodes: []int{401}, Platforms: []string{"openai"},
+				PassthroughCode: true, PassthroughBody: false,
+			},
+		},
+		{
+			name: "explicit_response_code_401",
+			rule: &model.ErrorPassthroughRule{
+				ID: 2, Name: "r2", Enabled: true, Priority: 1,
+				ErrorCodes: []int{500}, Platforms: []string{"openai"},
+				PassthroughCode: false, ResponseCode: &code401, PassthroughBody: false,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			svc := &ErrorPassthroughService{}
+			svc.setLocalCache([]*model.ErrorPassthroughRule{tc.rule})
+			BindErrorPassthroughService(c, svc)
+
+			upstream := tc.rule.ErrorCodes[0]
+			status, _, _, matched := applyErrorPassthroughRule(c, PlatformOpenAI, upstream, []byte(`{"error":{"message":"bad key"}}`), http.StatusBadGateway, "upstream_error", "Upstream request failed")
+			require.True(t, matched)
+			require.Equal(t, http.StatusBadGateway, status)
+		})
+	}
 }

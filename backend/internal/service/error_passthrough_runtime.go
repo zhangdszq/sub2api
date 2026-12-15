@@ -1,6 +1,8 @@
 package service
 
 import (
+	"net/http"
+
 	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/gin-gonic/gin"
 )
@@ -106,6 +108,11 @@ func applyErrorPassthroughRuleDetailed(
 	status = upstreamStatus
 	if !rule.PassthroughCode && rule.ResponseCode != nil {
 		status = *rule.ResponseCode
+	}
+	// Upstream auth failures must never be exposed as HTTP 401 to downstream
+	// callers (including SG relays), even when an error passthrough rule matches.
+	if upstreamStatus == http.StatusUnauthorized || status == http.StatusUnauthorized {
+		status = http.StatusBadGateway
 	}
 
 	errMsg = extractMessage(responseBody)

@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 	"time"
 
@@ -16,6 +18,53 @@ import (
 
 const RelayAuthError = "Relay authentication failed (401)"
 const relayAuthHoldKey = "anytoken_relay_auth_hold"
+const relayAuthEpochKey = "anytoken_relay_auth_epoch"
+
+// RelayKeyFingerprintPrefix domain-separates the diagnostic key fingerprint
+// projected into admin GET responses from key_proof (which proves possession
+// of the regional plaintext key on POST /relay-auth-check).
+const RelayKeyFingerprintPrefix = "relay-key-fp:"
+
+// RelayAuthEpoch returns the monotonic recovery/activation epoch projected into
+// extra by PostgreSQL triggers. Missing or non-numeric values return 0.
+func (a *Account) RelayAuthEpoch() int64 {
+	if a == nil || a.Extra == nil {
+		return 0
+	}
+	switch v := a.Extra[relayAuthEpochKey].(type) {
+	case int64:
+		if v > 0 {
+			return v
+		}
+	case int:
+		if v > 0 {
+			return int64(v)
+		}
+	case float64:
+		if v > 0 && v == float64(int64(v)) {
+			return int64(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func normalizeRelayBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return trimmed
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	parsed.Host = strings.ToLower(parsed.Host)
+	return strings.TrimRight(parsed.String(), "/")
+}
 
 // The optional capability keeps ordinary account repositories independent of
 // relay control. A failed compare-and-set must never fall back to SetError.
@@ -80,7 +129,7 @@ func (q RelayAuthCheck) Scope() string {
 func (q RelayAuthCheck) eligible(a *Account, now time.Time) bool {
 	if !managedRelay(a) || a.Status != StatusError || a.Schedulable || a.ErrorMessage != RelayAuthError ||
 		q.Node != a.GetExtraString("anytoken_relay_node_code") || q.Pool != a.GetExtraString("anytoken_cluster_code") ||
-		q.BaseURL != strings.TrimRight(strings.TrimSpace(a.GetCredential("base_url")), "/") ||
+		normalizeRelayBaseURL(q.BaseURL) != normalizeRelayBaseURL(a.GetCredential("base_url")) ||
 		q.ObservedMS < now.Add(-15*time.Second).UnixMilli() || q.ObservedMS > now.Add(2*time.Second).UnixMilli() {
 		return false
 	}
@@ -89,7 +138,7 @@ func (q RelayAuthCheck) eligible(a *Account, now time.Time) bool {
 		hold["was_schedulable"] != true || a.Extra["anytoken_capacity_paused"] == true {
 		return false
 	}
-	digest := sha256.Sum256([]byte(q.EventID + ":" + a.GetCredential("api_key")))
+	digest := sha256.Sum256([]byte(q.EventID + ":" + strings.TrimSpace(a.GetCredential("api_key"))))
 	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(digest[:])), []byte(q.KeyProof)) != 1 {
 		return false
 	}

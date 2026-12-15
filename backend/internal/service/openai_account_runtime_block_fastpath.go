@@ -189,7 +189,10 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	tempModel := tempUnschedulableModel(stateCtx, nil)
 	modelTempMatched := tempModel != "" && tempUnschedRulesApply(account, statusCode, responseBody, tempModel) &&
 		len(matchTempUnschedulableRules(account, statusCode, responseBody)) > 0
-	if shouldDisable && !modelTempMatched {
+	// A managed relay 401 is held durably via holdRelayAuth + 15s bridge block.
+	// Do not overwrite that 15s bridge with a 2-minute process-local block that
+	// would outlive automatic recovery.
+	if shouldDisable && !modelTempMatched && !(managedRelay(account) && statusCode == http.StatusUnauthorized) {
 		s.BlockAccountScheduling(account, time.Time{}, "upstream_disable")
 	}
 	// Pool-mode retryable upstream errors are already bounded by the request-local

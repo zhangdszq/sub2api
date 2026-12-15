@@ -888,10 +888,13 @@ func (h *GatewayHandler) handleGeminiFailoverExhausted(c *gin.Context, failoverE
 	// 先检查透传规则
 	if h.errorPassthroughService != nil && len(responseBody) > 0 {
 		if rule := h.errorPassthroughService.MatchRule(service.PlatformGemini, statusCode, responseBody); rule != nil {
-			// 确定响应状态码
+			// 确定响应状态码（上游 401 绝不能透传为调用方 401）
 			respCode := statusCode
 			if !rule.PassthroughCode && rule.ResponseCode != nil {
 				respCode = *rule.ResponseCode
+			}
+			if statusCode == http.StatusUnauthorized || respCode == http.StatusUnauthorized {
+				respCode = http.StatusBadGateway
 			}
 
 			// 确定响应消息

@@ -963,8 +963,15 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	MarkResponseCommitted(c)
 
 	// Map status code to error type and write response
+	clientStatus := resp.StatusCode
+	clientMsg := upstreamMsg
 	errType := "api_error"
 	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		c.Header("X-Should-Retry", "false")
+		clientStatus = http.StatusBadGateway
+		errType = "upstream_error"
+		clientMsg = "Upstream request failed"
 	case resp.StatusCode == 400:
 		errType = "invalid_request_error"
 	case resp.StatusCode == 404:
@@ -975,6 +982,6 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		errType = "api_error"
 	}
 
-	writeError(c, resp.StatusCode, errType, upstreamMsg)
+	writeError(c, clientStatus, errType, clientMsg)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }

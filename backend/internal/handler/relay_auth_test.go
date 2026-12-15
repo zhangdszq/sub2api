@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -39,4 +41,51 @@ func TestCompatRelayMemberUnauthorizedIsNotAClient401(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGatewayModelsRelayProbeBypassesPinnedOpenAIModels(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(77)
+	group := &service.Group{
+		ID:       groupID,
+		Platform: service.PlatformOpenAI,
+	}
+	group.CodexModelsManifestConfig.Enabled = true
+	apiKey := &service.APIKey{ID: 10, GroupID: &groupID, Group: group}
+	// openAIGatewayService is intentionally nil: hitting pinnedOpenAIModels fails with 500,
+	// whereas a relay probe must bypass external upstream discovery and return the local catalog.
+	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{}}
+	h := &GatewayHandler{gatewayService: service.NewGatewayService(
+		repo, nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)}
+
+	t.Run("relay_probe_returns_local_catalog", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		c.Request.Header.Set(service.RelayProbeHeader, "1")
+		c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+
+		h.Models(c)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var payload struct {
+			Data []json.RawMessage `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+		require.NotNil(t, payload.Data)
+	})
+
+	t.Run("normal_client_still_uses_pinned_manifest", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+
+		h.Models(c)
+
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
+	})
 }

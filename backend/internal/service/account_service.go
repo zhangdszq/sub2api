@@ -145,6 +145,7 @@ type AccountBillingSettingsUpdate struct {
 	SetName, SetNotes                               bool
 	SkipCredentialsUpdate                           bool
 	PreserveUsageObservations                       bool
+	RelayVersionFenced                              bool
 }
 
 type AccountBillingSettingsRepository interface {

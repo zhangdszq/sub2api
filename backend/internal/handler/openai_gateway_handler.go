@@ -3771,6 +3771,10 @@ func (h *OpenAIGatewayHandler) applyOpenAIFailoverPassthroughRule(
 	if !rule.PassthroughCode && rule.ResponseCode != nil {
 		respCode = *rule.ResponseCode
 	}
+	// Never pass an upstream 401 through as HTTP 401 to a relay caller.
+	if statusCode == http.StatusUnauthorized || respCode == http.StatusUnauthorized {
+		respCode = http.StatusBadGateway
+	}
 
 	msg := service.ExtractUpstreamErrorMessage(responseBody)
 	if !rule.PassthroughBody && rule.CustomMessage != nil {

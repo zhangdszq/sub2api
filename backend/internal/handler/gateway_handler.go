@@ -1237,7 +1237,8 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		platform = forcedPlatform
 	}
 
-	if platform == service.PlatformOpenAI && apiKey != nil && apiKey.Group != nil &&
+	if c.GetHeader(service.RelayProbeHeader) != "1" &&
+		platform == service.PlatformOpenAI && apiKey != nil && apiKey.Group != nil &&
 		apiKey.Group.Platform == service.PlatformOpenAI && apiKey.Group.CodexModelsManifestConfig.Enabled {
 		h.pinnedOpenAIModels(c, apiKey.Group)
 		return
@@ -2064,10 +2065,13 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 	// 先检查透传规则
 	if h.errorPassthroughService != nil && len(responseBody) > 0 {
 		if rule := h.errorPassthroughService.MatchRule(platform, statusCode, responseBody); rule != nil {
-			// 确定响应状态码
+			// 确定响应状态码（上游 401 绝不能原样透传为调用方 401，防止误触发中继鉴权熔断）
 			respCode := statusCode
 			if !rule.PassthroughCode && rule.ResponseCode != nil {
 				respCode = *rule.ResponseCode
+			}
+			if statusCode == http.StatusUnauthorized || respCode == http.StatusUnauthorized {
+				respCode = http.StatusBadGateway
 			}
 
 			// 确定响应消息

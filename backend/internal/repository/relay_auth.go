@@ -4,26 +4,30 @@ import (
 	"context"
 	"crypto/sha256"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/google/uuid"
 )
 
-// Only capture a running relay or supersede another owned event. A delayed
-// 401 from the previous credential must not park its replacement.
+// Only capture a running relay or supersede another owned event within the same
+// activation epoch. A delayed 401 from a pre-recovery request or an old credential
+// must not re-hold or lock its replacement as manual_only.
 const holdRelaySQL = `
 WITH changed AS (
     UPDATE accounts SET status='error', schedulable=false, error_message=$2,
         relay_auth_hold=jsonb_build_object('event_id',$3::text,'failed_at',now(),
             'reason','relay_401','was_schedulable',true,
             'manual_only',coalesce((relay_auth_hold->>'manual_only')::boolean,false)
-                OR coalesce(relay_auth_recovered_at > now()-interval '30 minutes',false)),
+                OR coalesce(relay_auth_recovered_at > now()-interval '30 minutes',false),
+            'key_fp',encode(sha256(convert_to($12::text || $3::text || ':' || btrim(coalesce(credentials->>'api_key','')),'UTF8')),'hex')),
         updated_at=clock_timestamp()
     WHERE id=$1 AND deleted_at IS NULL AND type='apikey' AND platform=$4
         AND extra->>'anytoken_relay_node_code'=$5 AND extra->>'anytoken_cluster_code'=$6
-        AND credentials->>'base_url'=$7 AND sha256(convert_to(credentials->>'api_key','UTF8'))=$8
+        AND credentials->>'base_url'=$7 AND sha256(convert_to(btrim(coalesce(credentials->>'api_key','')),'UTF8'))=$8
         AND proxy_id IS NOT DISTINCT FROM $9
+        AND relay_auth_epoch=$11
         AND ((status='active' AND schedulable AND coalesce(error_message,'')='')
              OR (status='error' AND NOT schedulable AND relay_auth_hold IS NOT NULL))
     RETURNING id
@@ -31,10 +35,11 @@ WITH changed AS (
 INSERT INTO scheduler_outbox(event_type,account_id) SELECT $10,id FROM changed`
 
 func (r *accountRepository) HoldRelayAuth(ctx context.Context, a *service.Account, event string) (bool, error) {
-	digest := sha256.Sum256([]byte(a.GetCredential("api_key")))
+	digest := sha256.Sum256([]byte(strings.TrimSpace(a.GetCredential("api_key"))))
 	return r.changeRelayAuth(ctx, a.ID, holdRelaySQL, service.RelayAuthError, event, a.Platform,
 		a.GetExtraString("anytoken_relay_node_code"), a.GetExtraString("anytoken_cluster_code"),
-		a.GetCredential("base_url"), digest[:], a.ProxyID, service.SchedulerOutboxEventAccountChanged)
+		a.GetCredential("base_url"), digest[:], a.ProxyID, service.SchedulerOutboxEventAccountChanged,
+		a.RelayAuthEpoch(), service.RelayKeyFingerprintPrefix)
 }
 
 // The same row serves as the cross-replica fence. A failed check removes
@@ -76,7 +81,8 @@ func (r *accountRepository) RecordRelayProbe(ctx context.Context, a *service.Acc
 const recoverRelaySQL = `
 WITH changed AS (
     UPDATE accounts SET status='active',schedulable=true,error_message='',
-        relay_auth_hold=NULL,relay_auth_recovered_at=now(),updated_at=clock_timestamp()
+        relay_auth_hold=NULL,relay_auth_recovered_at=now(),
+        relay_auth_epoch=relay_auth_epoch+1,updated_at=clock_timestamp()
     WHERE id=$1 AND updated_at=$2 AND deleted_at IS NULL AND type='apikey'
         AND status='error' AND NOT schedulable AND error_message=$3
         AND relay_auth_hold->>'event_id'=$4 AND relay_auth_hold->>'manual_only'='false'
@@ -103,6 +109,7 @@ func (r *accountRepository) RecoverRelayAuth(ctx context.Context, a *service.Acc
 		defer cancel()
 		cached, readErr := r.schedulerCache.GetAccount(verify, a.ID)
 		if readErr != nil || cached == nil || !cached.IsSchedulable() || cached.ErrorMessage != "" ||
+			cached.RelayAuthEpoch() <= a.RelayAuthEpoch() ||
 			cached.GetExtraString("anytoken_relay_node_code") != q.Node || cached.GetExtraString("anytoken_cluster_code") != q.Pool {
 			slog.Warn("relay_auth_snapshot_unconfirmed", "relay", a.ID, "event", q.EventID)
 		}

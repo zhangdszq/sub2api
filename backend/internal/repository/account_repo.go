@@ -555,9 +555,10 @@ func (r *accountRepository) updateLockedAccount(
 		SetAutoPauseOnExpired(account.AutoPauseOnExpired)
 
 	// A full relay PUT copies both status and the switch from a prior read.
-	// Never overwrite a concurrent hold, operator edit or verified recovery.
-	relayVersionFenced := account.Type == service.AccountTypeAPIKey &&
-		account.GetExtraString("anytoken_relay_node_code") != "" &&
+	// Never overwrite a concurrent hold, operator edit or verified recovery,
+	// even if the PUT itself removes anytoken_relay_node_code.
+	relayVersionFenced := (settings.RelayVersionFenced || (account.Type == service.AccountTypeAPIKey &&
+		account.GetExtraString("anytoken_relay_node_code") != "")) &&
 		!account.UpdatedAt.IsZero()
 	if relayVersionFenced {
 		builder.Where(dbaccount.UpdatedAtEQ(account.UpdatedAt))

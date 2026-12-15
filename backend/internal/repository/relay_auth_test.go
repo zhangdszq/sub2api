@@ -4,7 +4,9 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"os"
 	"testing"
 	"time"
@@ -45,6 +47,7 @@ func TestRelayAuthPostgres(t *testing.T) {
         deleted_at timestamptz, platform text,type text,credentials jsonb,extra jsonb,proxy_id bigint,
         updated_at timestamptz DEFAULT now(), temp_unschedulable_until timestamptz,overload_until timestamptz,
         rate_limit_reset_at timestamptz,auto_pause_on_expired boolean,expires_at timestamptz);
+        CREATE TABLE account_groups(account_id bigint, group_id bigint);
         CREATE TABLE scheduler_outbox(event_type text,account_id bigint)`)
 	migration, err := migrations.FS.ReadFile("258_relay_auth_hold.sql")
 	require.NoError(t, err)
@@ -52,7 +55,7 @@ func TestRelayAuthPostgres(t *testing.T) {
 	exec(string(migration))
 	exec(`INSERT INTO accounts(id,status,schedulable,platform,type,credentials,extra)
         VALUES(42,'active',true,'anthropic','apikey','{"base_url":"https://region","api_key":"saved"}',
-          '{"anytoken_relay_node_code":"N","anytoken_cluster_code":"P","operator":"keep","anytoken_relay_auth_hold":{"fake":true}}')`)
+          '{"anytoken_relay_node_code":"N","anytoken_cluster_code":"P","operator":"keep","anytoken_relay_auth_hold":{"fake":true},"anytoken_relay_auth_epoch":99}')`)
 	repo := &accountRepository{sql: tx}
 	a := &service.Account{ID: 42, Platform: "anthropic", Credentials: map[string]any{"api_key": "saved", "base_url": "https://region"},
 		Extra: map[string]any{"anytoken_relay_node_code": "N", "anytoken_cluster_code": "P"}}
@@ -69,7 +72,21 @@ func TestRelayAuthPostgres(t *testing.T) {
 		require.Equal(t, manual, blocked)
 		require.Equal(t, "keep", operator)
 	}
-	reload := func() { require.NoError(t, tx.QueryRow("SELECT updated_at FROM accounts").Scan(&a.UpdatedAt)) }
+	reload := func() {
+		var epoch int64
+		require.NoError(t, tx.QueryRow("SELECT updated_at, relay_auth_epoch FROM accounts").Scan(&a.UpdatedAt, &epoch))
+		if epoch > 0 {
+			a.Extra["anytoken_relay_auth_epoch"] = float64(epoch)
+		} else {
+			delete(a.Extra, "anytoken_relay_auth_epoch")
+		}
+	}
+	// INSERT trigger must strip both spoofed hold and spoofed epoch.
+	var initialEpoch int64
+	var initialEpochProjected string
+	require.NoError(t, tx.QueryRow("SELECT relay_auth_epoch, coalesce(extra->>'anytoken_relay_auth_epoch','') FROM accounts").Scan(&initialEpoch, &initialEpochProjected))
+	require.Zero(t, initialEpoch)
+	require.Empty(t, initialEpochProjected)
 	hold := func(want bool) {
 		t.Helper()
 		q.EventID = uuid.NewString()
@@ -102,6 +119,13 @@ func TestRelayAuthPostgres(t *testing.T) {
 	a.Credentials["api_key"] = "saved"
 	hold(true)
 	check(false, q.EventID, false)
+	// key_fp is projected for rotation drift detection and is domain-separated from key_proof.
+	var keyFP string
+	require.NoError(t, tx.QueryRow("SELECT coalesce(extra->'anytoken_relay_auth_hold'->>'key_fp','') FROM accounts").Scan(&keyFP))
+	wantFP := sha256.Sum256([]byte(service.RelayKeyFingerprintPrefix + q.EventID + ":saved"))
+	keyProof := sha256.Sum256([]byte(q.EventID + ":saved"))
+	require.Equal(t, hex.EncodeToString(wantFP[:]), keyFP)
+	require.NotEqual(t, hex.EncodeToString(keyProof[:]), keyFP)
 	require.Empty(t, probe(true, true))
 	require.Empty(t, probe(true, true))
 	age()
@@ -128,6 +152,17 @@ func TestRelayAuthPostgres(t *testing.T) {
 	recoverEvent(false)
 	hold(false)
 	exec("UPDATE accounts SET schedulable=true,status='active',error_message=''")
+	reload()
+	// Snapshot dispatched BEFORE the next hold + recovery (carries current epoch).
+	preRecoverySnapshot := &service.Account{
+		ID: 42, Platform: "anthropic",
+		Credentials: map[string]any{"api_key": "saved", "base_url": "https://region"},
+		Extra: map[string]any{
+			"anytoken_relay_node_code":  "N",
+			"anytoken_cluster_code":     "P",
+			"anytoken_relay_auth_epoch": a.Extra["anytoken_relay_auth_epoch"],
+		},
+	}
 	hold(true)
 	require.Empty(t, probe(true, true))
 	age()
@@ -152,9 +187,22 @@ func TestRelayAuthPostgres(t *testing.T) {
 	reload()
 	recoverEvent(false)
 	check(true, "", false)
+	// Routine traffic updates (updated_at / extra) while active must NOT bump relay_auth_epoch.
+	epochAfterRecover := a.RelayAuthEpoch()
+	require.Greater(t, epochAfterRecover, preRecoverySnapshot.RelayAuthEpoch())
+	exec(`UPDATE accounts SET updated_at = clock_timestamp(), extra = extra || '{"last_seen":1}'`)
+	var epochAfterTraffic int64
+	require.NoError(t, tx.QueryRow("SELECT relay_auth_epoch FROM accounts").Scan(&epochAfterTraffic))
+	require.Equal(t, epochAfterRecover, epochAfterTraffic)
+	// A delayed 401 from a pre-recovery in-flight request must NOT re-hold or set manual_only=true.
+	staleApplied, err := repo.HoldRelayAuth(ctx, preRecoverySnapshot, uuid.NewString())
+	require.NoError(t, err)
+	require.False(t, staleApplied)
+	check(true, "", false)
 	var n int
 	require.NoError(t, tx.QueryRow("SELECT count(*) FROM scheduler_outbox WHERE account_id=42").Scan(&n))
 	require.Equal(t, 4, n)
+	// A genuine post-recovery 401 (with the new epoch, even after updated_at moved) MUST hold and mark manual_only=true.
 	hold(true)
 	check(false, q.EventID, true)
 	require.Empty(t, probe(true, false))
@@ -163,40 +211,68 @@ func TestRelayAuthPostgres(t *testing.T) {
 	hold(true)
 	check(false, q.EventID, true)
 	require.Empty(t, probe(true, false))
+	// A bulk/direct group rebind (account_groups change) must clear relay_auth_hold atomically.
+	exec(`INSERT INTO account_groups(account_id, group_id) VALUES (42, 99)`)
+	check(false, "", false)
+	// Re-activate after >30m since last recovery; new hold starts with manual_only=false,
+	// and a cluster code change in extra clears relay_auth_hold.
+	exec("UPDATE accounts SET schedulable=true,status='active',error_message=''")
+	reload()
+	hold(true)
+	check(false, q.EventID, false)
 	exec(`UPDATE accounts SET extra=extra || '{"anytoken_cluster_code":"other"}'`)
 	check(false, "", false)
 }
 
 func TestRelayPutConcurrentModificationReturnsConflictNotNotFound(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
-	t.Cleanup(func() { _ = client.Close() })
-	repo := newAccountRepositoryWithSQL(client, db, nil)
+	for _, tc := range []struct {
+		name               string
+		extra              map[string]any
+		relayVersionFenced bool
+	}{
+		{
+			name:  "relay_extra_present",
+			extra: map[string]any{"anytoken_relay_node_code": "us-worker-01"},
+		},
+		{
+			name:               "relay_node_code_removed_still_fenced",
+			extra:              map[string]any{},
+			relayVersionFenced: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+			t.Cleanup(func() { _ = client.Close() })
+			repo := newAccountRepositoryWithSQL(client, db, nil)
 
-	account := &service.Account{
-		ID:        42,
-		Platform:  service.PlatformAnthropic,
-		Type:      service.AccountTypeAPIKey,
-		Status:    "inactive",
-		UpdatedAt: time.Now().UTC().Add(-time.Second),
-		Extra:     map[string]any{"anytoken_relay_node_code": "us-worker-01"},
+			account := &service.Account{
+				ID:        42,
+				Platform:  service.PlatformAnthropic,
+				Type:      service.AccountTypeAPIKey,
+				Status:    "inactive",
+				UpdatedAt: time.Now().UTC().Add(-time.Second),
+				Extra:     tc.extra,
+			}
+
+			mock.ExpectBegin()
+			mock.ExpectQuery("(?s)SELECT.*FOR NO KEY UPDATE").
+				WillReturnRows(sqlmock.NewRows([]string{"identity", "ollama_group", "ollama_proxy", "enabled", "rate_sync", "probe", "session", "auto", "snapshot", "opencode_group", "opencode_auto", "opencode_snapshot", "grok", "metadata", "groups"}).
+					AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, nil))
+			mock.ExpectExec(`(?s)UPDATE .*accounts.*SET.*WHERE .*"id".*"updated_at"`).
+				WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectQuery(`(?s)SELECT EXISTS.*FROM "accounts" WHERE "id" = \$1 AND "accounts"\."updated_at" = \$2`).
+				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+			mock.ExpectRollback()
+
+			err = repo.UpdateWithAccountBillingSettings(context.Background(), account, service.AccountBillingSettingsUpdate{
+				SkipCredentialsUpdate: true,
+				RelayVersionFenced:    tc.relayVersionFenced,
+			})
+			require.ErrorIs(t, err, service.ErrAccountConcurrentUpdate)
+			require.NotErrorIs(t, err, service.ErrAccountNotFound)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
 	}
-
-	mock.ExpectBegin()
-	mock.ExpectQuery("(?s)SELECT.*FOR NO KEY UPDATE").
-		WillReturnRows(sqlmock.NewRows([]string{"identity", "ollama_group", "ollama_proxy", "enabled", "rate_sync", "probe", "session", "auto", "snapshot", "opencode_group", "opencode_auto", "opencode_snapshot", "grok", "metadata", "groups"}).
-			AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, nil))
-	mock.ExpectExec(`(?s)UPDATE .*accounts.*SET.*WHERE .*"id".*"updated_at"`).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectQuery(`(?s)SELECT EXISTS.*FROM "accounts" WHERE "id" = \$1 AND "accounts"\."updated_at" = \$2`).
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-	mock.ExpectRollback()
-
-	err = repo.UpdateWithAccountBillingSettings(context.Background(), account, service.AccountBillingSettingsUpdate{
-		SkipCredentialsUpdate: true,
-	})
-	require.ErrorIs(t, err, service.ErrAccountConcurrentUpdate)
-	require.NotErrorIs(t, err, service.ErrAccountNotFound)
-	require.NoError(t, mock.ExpectationsWereMet())
 }
