@@ -1907,3 +1907,38 @@ func TestOpenAIPool401RetryPolicyOverridesOverloadBody(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAIStream401HonorsPoolRetryPolicy(t *testing.T) {
+	for _, event := range []struct{ name, raw, message string }{
+		{"slow_down", `{"type":"error","error":{"status":401,"code":"slow_down"}}`, "slow down"},
+		{"overload", `{"type":"response.failed","response":{"error":{"type":"authentication_error","code":"server_is_overloaded"}}}`, "server is overloaded"},
+		{"transient", `{"type":"response.failed","response":{"error":{"status_code":401,"message":"An error occurred while processing your request"}}}`, "An error occurred while processing your request"},
+	} {
+		for _, tc := range []struct {
+			name  string
+			pool  bool
+			codes []any
+			retry bool
+		}{
+			{"not_pool", false, nil, false},
+			{"empty", true, []any{}, false},
+			{"excluded", true, []any{429, 503}, false},
+			{"default", true, nil, true},
+			{"included", true, []any{401}, true},
+		} {
+			t.Run(event.name+"/"+tc.name, func(t *testing.T) {
+				acct := &Account{ID: 77, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"pool_mode": tc.pool}}
+				if tc.codes != nil {
+					acct.Credentials["pool_mode_retry_status_codes"] = tc.codes
+				}
+				svc := &OpenAIGatewayService{cfg: upstreamModelSyncTestConfig()}
+				payload := []byte(event.raw)
+				fail := svc.newOpenAIStreamFailoverErrorWithModel(nil, acct, false, "", payload, event.message, "model")
+				require.Equal(t, http.StatusUnauthorized, fail.StatusCode)
+				require.Equal(t, tc.retry, fail.RetryableOnSameAccount)
+				require.False(t, fail.RequestScopedTransient)
+				require.False(t, svc.newOpenAIAccountFailoverError(acct, 401, nil, payload, event.message, true, true).RetryableOnSameAccount, "a disabled credential must never be retried")
+			})
+		}
+	}
+}

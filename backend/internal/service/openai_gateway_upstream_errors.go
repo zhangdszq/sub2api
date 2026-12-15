@@ -468,8 +468,11 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 		upstreamMsg,
 		retryableOnSameAccount || oauth429Retry,
 	)
-	if statusCode == http.StatusUnauthorized && managedRelay(account) {
-		failoverErr.RetryableOnSameAccount = false
+	if statusCode == http.StatusUnauthorized {
+		// A caller can veto a retry, but cannot override a disabled account,
+		// the pool status policy, or its managed-relay exclusion.
+		failoverErr.RetryableOnSameAccount = retryableOnSameAccount && !shouldDisable &&
+			account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode)
 		failoverErr.RequestScopedTransient = false
 	}
 	if shouldDisable && account != nil && account.Platform == PlatformOpenAI && failoverErr.RequestScopedTransient {

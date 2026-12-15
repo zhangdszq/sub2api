@@ -1967,6 +1967,12 @@ func openAIStreamFailedEventRetryableOnSameAccount(account *Account, payload []b
 	if account == nil {
 		return false
 	}
+	// A 200 stream can carry a terminal 401. Resolve it before overload
+	// heuristics, just as we do for a direct HTTP authentication error.
+	semanticStatus := openAIStreamFailedEventSemanticStatus(payload, message)
+	if semanticStatus == http.StatusUnauthorized {
+		return account.IsPoolMode() && account.IsPoolModeRetryableStatus(semanticStatus)
+	}
 	// 容量降载是请求级信号，不是账号级故障：上游只是让本次请求稍后再试。
 	// 换账号并不改变被降载的因素（客户端身份、模型容量都与账号无关），
 	// 只会让单个请求把整池账号逐个消耗掉，最终仍以同一个错误告终。
@@ -1977,7 +1983,6 @@ func openAIStreamFailedEventRetryableOnSameAccount(account *Account, payload []b
 	if !account.IsPoolMode() {
 		return false
 	}
-	semanticStatus := openAIStreamFailedEventSemanticStatus(payload, message)
 	return account.IsPoolModeRetryableStatus(semanticStatus) ||
 		isOpenAITransientProcessingError(http.StatusBadRequest, message, payload)
 }
