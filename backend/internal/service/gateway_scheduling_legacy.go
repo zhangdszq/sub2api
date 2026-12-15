@@ -80,13 +80,18 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 			if !sticky && !s.admitRelaySession(ctx, account, sessionHash, false) {
 				return nil, nil
 			}
-			s.recordLocalSelection(account.ID)
 		}
+		// The legacy lookup can discover a binding after the ingress lookup.
+		// A count-only selection can also establish a new binding without a slot.
+		newAdmission := !sticky && selection.Acquired
 		if !sticky && admit == nil && sessionHash != "" && s.cache != nil {
 			if err := s.bindGatewayStickySessionForAccountDuringSelection(ctx, groupID, sessionHash, selection.Account); err != nil {
 				logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, account.ID, err)
+			} else {
+				newAdmission = !gatewayProfitControlGateActive(ctx) && !stickyBindingSuppressed(ctx, account.ID)
 			}
 		}
+		s.recordGatewaySelection(ctx, selection.Account, newAdmission)
 		return &legacyAccountChoice{Account: selection.Account, sticky: sticky, routedIDs: route, selection: selection}, nil
 	}
 

@@ -11,6 +11,8 @@ const (
 	proUsageWindow    = 30 * time.Minute
 	proSampleInterval = 5 * time.Second
 	proSampleMaxAge   = 20 * time.Second
+	// Zero tracks in-flight sessions. Skip Redis for untracked account IDs.
+	proSessionsUntracked = time.Duration(-1)
 )
 
 // A gateway samples recently seen Pro accounts in one batch. No request waits
@@ -44,6 +46,14 @@ func isProMember(a *Account) bool {
 		a.IsDualPoolEnabled() && a.GetPoolTier() == "PRO"
 }
 
+func proSessionWindow(a *Account) time.Duration {
+	if a.GetMaxSessions() <= 0 {
+		return proSessionsUntracked
+	}
+	idle, _ := a.SessionIdleTimeout()
+	return idle
+}
+
 // Only IDs and timeouts leave the request goroutine. Include sticky traffic
 // so the next unbound request can use a warm snapshot even in a quiet pool.
 func (s *GatewayService) observeProAccounts(accounts []Account) {
@@ -64,8 +74,7 @@ func (s *GatewayService) observeProAccounts(accounts []Account) {
 		if members == nil {
 			members = make([]member, 0, len(accounts))
 		}
-		idle, _ := a.SessionIdleTimeout()
-		members = append(members, member{id: a.ID, idle: idle})
+		members = append(members, member{id: a.ID, idle: proSessionWindow(a)})
 	}
 	if len(members) < 2 {
 		return
@@ -111,8 +120,12 @@ func (p *proLoadSampler) refresh(reader usageLogWindowStatsBatchProvider, sessio
 		p.mu.Unlock()
 	}()
 	ids := make([]int64, 0, len(idle))
-	for id := range idle {
+	tracked := make([]int64, 0, len(idle))
+	for id, window := range idle {
 		ids = append(ids, id)
+		if window != proSessionsUntracked {
+			tracked = append(tracked, id)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -120,20 +133,30 @@ func (p *proLoadSampler) refresh(reader usageLogWindowStatsBatchProvider, sessio
 	if err != nil {
 		return
 	}
-	counts, err := sessions.GetActiveSessionCountBatch(ctx, ids, idle)
-	if err != nil || ctx.Err() != nil {
+	var counts map[int64]int
+	if len(tracked) > 0 {
+		counts, err = sessions.GetActiveSessionCountBatch(ctx, tracked, idle)
+		// The Redis pipeline returns only successful commands, including
+		// an empty map and nil error on a complete command failure.
+		if err != nil || len(counts) == 0 {
+			return
+		}
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	loads := make(map[int64]proLoad, len(ids))
 	for _, id := range ids {
 		v := stats[id]
 		active, ok := counts[id]
-		if !ok || v == nil {
+		if (!ok && idle[id] != proSessionsUntracked) || v == nil {
 			continue
 		}
 		loads[id] = proLoad{active: active, idle: idle[id], requests: v.Requests, tokens: v.Tokens}
 	}
-	snapshot = &proLoadSnapshot{at: now, accounts: loads}
+	if len(loads) > 0 {
+		snapshot = &proLoadSnapshot{at: now, accounts: loads}
+	}
 }
 
 // Never compare unknown telemetry with zero. Only use these hints inside
@@ -150,38 +173,60 @@ func (p *proLoadSampler) forOrder(items []accountWithLoad, model string, now tim
 	}
 	// Invalidate only the affected priority. An unrelated fallback tier
 	// with missing data shouldn't disable a complete primary tier.
-	eligible := make(map[int]int)
+	type tier struct {
+		count     int
+		window    time.Duration
+		usageOnly bool
+	}
+	tiers := make(map[int]tier)
 	for _, item := range items {
 		a := item.account
 		if a == nil {
 			continue
 		}
 		priority := a.GetEffectivePriorityForModel(model)
-		if eligible[priority] < 0 {
+		t := tiers[priority]
+		if t.count < 0 {
 			continue
 		}
 		sample, found := snap.accounts[a.ID]
 		if !found || !isProMember(a) {
-			eligible[priority] = -1
+			tiers[priority] = tier{count: -1}
 			continue
 		}
-		idle, _ := a.SessionIdleTimeout()
-		if sample.idle != idle {
-			eligible[priority] = -1
+		window := proSessionWindow(a)
+		if window == proSessionsUntracked || sample.idle == proSessionsUntracked {
+			t.usageOnly = true
+		} else if sample.idle != window {
+			tiers[priority] = tier{count: -1}
 			continue
 		}
-		eligible[priority]++
+		if t.count > 0 && t.window != window {
+			t.usageOnly = true
+		}
+		t.window = window
+		t.count++
+		tiers[priority] = t
 	}
 	var result *proLoadSnapshot
 	for _, item := range items {
 		a := item.account
-		if a == nil || eligible[a.GetEffectivePriorityForModel(model)] < 2 {
+		if a == nil {
+			continue
+		}
+		t := tiers[a.GetEffectivePriorityForModel(model)]
+		if t.count < 2 {
 			continue
 		}
 		if result == nil {
 			result = &proLoadSnapshot{at: snap.at, accounts: make(map[int64]proLoad, len(items))}
 		}
-		result.accounts[a.ID] = snap.accounts[a.ID]
+		load := snap.accounts[a.ID]
+		// Session counts are comparable only for a common, tracked window.
+		if t.usageOnly {
+			load.active = 0
+		}
+		result.accounts[a.ID] = load
 	}
 	return result
 }

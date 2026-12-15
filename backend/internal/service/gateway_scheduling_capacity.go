@@ -2,6 +2,7 @@ package service
 
 import (
 	"container/list"
+	"context"
 	mathrand "math/rand"
 	"sync"
 	"time"
@@ -33,8 +34,9 @@ type localSelectionFreshness struct {
 }
 
 type selectionTimestamp struct {
-	at       time.Time
-	position *list.Element
+	at           time.Time
+	proAdmission time.Time
+	position     *list.Element
 }
 
 func (f *localSelectionFreshness) record(accountID int64) {
@@ -42,6 +44,10 @@ func (f *localSelectionFreshness) record(accountID int64) {
 }
 
 func (f *localSelectionFreshness) recordAt(accountID int64, now time.Time) {
+	f.recordSelectionAt(accountID, now, false)
+}
+
+func (f *localSelectionFreshness) recordSelectionAt(accountID int64, now time.Time, proAdmission bool) {
 	if f == nil || accountID <= 0 {
 		return
 	}
@@ -62,6 +68,9 @@ func (f *localSelectionFreshness) recordAt(accountID int64, now time.Time) {
 		f.oldestFirst.MoveToBack(entry.position)
 	}
 	entry.at = ts
+	if proAdmission {
+		entry.proAdmission = ts
+	}
 	f.entries[accountID] = entry
 
 	// Each commit creates at most one new entry. Evict at most two expired
@@ -99,6 +108,23 @@ func (s *GatewayService) recordLocalSelection(accountID int64) {
 		return
 	}
 	s.selectionFreshness.record(accountID)
+}
+
+// Update ordinary LRU for all selections. Only newly admitted Pro traffic
+// participates in burst rotation. Sticky turns and wait plans are not arrivals.
+// Record both clocks together before releasing the order's pending claim.
+func (s *GatewayService) recordGatewaySelection(ctx context.Context, account *Account, admitted bool) {
+	if account == nil {
+		return
+	}
+	if admitted && isProMember(account) {
+		bound, _ := ctx.Value(relayStickyKey{}).(int64)
+		if bound != account.ID {
+			s.selectionFreshness.recordSelectionAt(account.ID, time.Now(), true)
+			return
+		}
+	}
+	s.recordLocalSelection(account.ID)
 }
 
 // accountCapacityWeight returns the scheduling weight for an account within an

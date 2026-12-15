@@ -2429,13 +2429,11 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, account *Accoun
 		}
 		return nil, err
 	}
+	s.recordGatewaySelection(ctx, hydrated, acquired)
 	return s.hydratedSelectionResult(ctx, hydrated, acquired, release, waitPlan), nil
 }
 
 func (s *GatewayService) hydratedSelectionResult(ctx context.Context, hydrated *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) *AccountSelectionResult {
-	if hydrated != nil {
-		s.recordLocalSelection(hydrated.ID)
-	}
 	return attachSelectionProfitGate(ctx, &AccountSelectionResult{
 		Account:     hydrated,
 		Acquired:    acquired,

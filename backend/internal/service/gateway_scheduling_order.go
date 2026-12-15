@@ -212,7 +212,7 @@ func (o *schedulingOrder) first() *accountWithLoad {
 
 type localAccountRank struct {
 	pending          int
-	sinceSample      bool
+	admitted         time.Time
 	activeSessions   int
 	requests, tokens int64
 	used             time.Time
@@ -229,7 +229,8 @@ func (o *schedulingOrder) rankLocked(a *Account, now time.Time) localAccountRank
 	if a.LastUsedAt != nil {
 		r.used = *a.LastUsedAt
 	}
-	if local, ok := o.freshness.entries[a.ID]; ok && now.Sub(local.at) <= localSelectionFreshnessTTL && local.at.After(r.used) {
+	local := o.freshness.entries[a.ID]
+	if now.Sub(local.at) <= localSelectionFreshnessTTL && local.at.After(r.used) {
 		r.used = local.at
 	}
 	if o.proLoad != nil {
@@ -238,7 +239,9 @@ func (o *schedulingOrder) rankLocked(a *Account, now time.Time) localAccountRank
 			return r
 		}
 		// A just-admitted session may not yet appear in either batch.
-		r.sinceSample = r.used.After(o.proLoad.at)
+		if local.proAdmission.After(o.proLoad.at) {
+			r.admitted = local.proAdmission
+		}
 		r.activeSessions = load.active
 		r.requests, r.tokens = load.requests, load.tokens
 	}
@@ -252,14 +255,10 @@ func compareLocalRank(a, b localAccountRank) int {
 	if c := cmp.Compare(a.activeSessions, b.activeSessions); c != 0 {
 		return c
 	}
-	if c := falseFirst(a.sinceSample, b.sinceSample); c != 0 {
+	// A zero value wins until each peer has taken a new session. Then rotate
+	// by admission time, never by sticky turns or asynchronous DB flushes.
+	if c := a.admitted.Compare(b.admitted); c != 0 {
 		return c
-	}
-	// After every peer has been picked, rotate until new counters arrive.
-	if a.sinceSample && b.sinceSample {
-		if c := a.used.Compare(b.used); c != 0 {
-			return c
-		}
 	}
 	if c := cmp.Compare(a.requests, b.requests); c != 0 {
 		return c

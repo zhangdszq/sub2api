@@ -132,6 +132,7 @@ func (r *proSamplerRepo) GetAccountWindowStatsBatch(ctx context.Context, ids []i
 type proSamplerSessions struct {
 	SessionLimitCache
 	calls atomic.Int32
+	empty bool
 }
 
 func (c *proSamplerSessions) GetActiveSessionCountBatch(_ context.Context, ids []int64, idle map[int64]time.Duration) (map[int64]int, error) {
@@ -139,7 +140,139 @@ func (c *proSamplerSessions) GetActiveSessionCountBatch(_ context.Context, ids [
 	if len(ids) != 2 || idle[1] != time.Minute || idle[2] != time.Minute {
 		return nil, errors.New("unexpected group")
 	}
+	if c.empty {
+		return map[int64]int{}, nil
+	}
 	return map[int64]int{1: 2, 2: 0}, nil
+}
+
+func TestProLoadStickyDoesNotCountAsNew(t *testing.T) {
+	for _, path := range []string{"default", "legacy", "routed", "count-tokens", "db-timestamp", "both-sticky"} {
+		t.Run(path, func(t *testing.T) {
+			a := []Account{proTestAccount(1), proTestAccount(2)}
+			const model = "claude-sonnet-5-5"
+			g := &Group{ID: 12, Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+			for i := range a {
+				a[i].AccountGroups = []AccountGroup{{GroupID: g.ID, AccountID: a[i].ID}}
+			}
+			if path == "routed" {
+				g.ModelRoutingEnabled = true
+				g.ModelRouting = map[string][]int64{model: {1, 2}}
+			}
+			snap := proTestSnapshot()
+			if path == "db-timestamp" {
+				now := time.Now()
+				a[1].LastUsedAt = &now
+			}
+			svc, cache := newCapacitySchedulingService(a, g, map[int64]*AccountLoadInfo{1: {AccountID: 1}, 2: {AccountID: 2}}, map[int64]bool{1: true, 2: true}, nil)
+			svc.cfg.Gateway.Scheduling.LoadBatchEnabled = path != "legacy"
+			svc.proLoad.latest = snap
+			cache.sessionBindings = map[string]int64{"hot": 1, "light": 2}
+			choose := func(key string) int64 {
+				t.Helper()
+				_, wasBound := cache.sessionBindings[key]
+				if path == "count-tokens" {
+					account, err := svc.SelectAccountForModel(context.Background(), &g.ID, key, model)
+					require.NoError(t, err)
+					if wasBound {
+						require.True(t, svc.selectionFreshness.entries[account.ID].proAdmission.IsZero())
+					}
+					return account.ID
+				}
+				result, err := svc.SelectAccountWithLoadAwareness(context.Background(), &g.ID, key, model, nil, "", 0)
+				require.NoError(t, err)
+				require.True(t, result.Acquired)
+				require.Equal(t, wasBound, result.StickyHonored)
+				if result.ReleaseFunc != nil {
+					result.ReleaseFunc()
+				}
+				return result.Account.ID
+			}
+			if path == "both-sticky" {
+				require.EqualValues(t, 1, choose("hot"))
+			}
+			if path != "db-timestamp" {
+				require.EqualValues(t, 2, choose("light"))
+			}
+			require.EqualValues(t, 2, choose("new"), "sticky activity must not hide the lighter account")
+			require.EqualValues(t, 1, choose("next"), "a new binding must influence the next decision before refresh")
+		})
+	}
+}
+
+func TestProLoadUntrackedAccountsUseUsageOnly(t *testing.T) {
+	a := []Account{proTestAccount(1), proTestAccount(2)}
+	idle := make(map[int64]time.Duration)
+	for i := range a {
+		delete(a[i].Extra, "max_sessions")
+		idle[a[i].ID] = proSessionWindow(&a[i])
+	}
+	svc := &GatewayService{}
+	r := &proSamplerRepo{started: make(chan time.Time, 1), resume: make(chan struct{})}
+	close(r.resume)
+	sessions := &proSamplerSessions{}
+	svc.proLoad.refresh(r, sessions, idle, time.Now())
+	require.Zero(t, sessions.calls.Load())
+	require.NotNil(t, svc.proLoad.latest)
+	items := []accountWithLoad{{account: &a[0]}, {account: &a[1]}}
+	require.EqualValues(t, 2, svc.selectByCapacityOrLRU(items, false).account.ID)
+}
+
+func TestProLoadStickyAndWaitDoNotAdvanceAdmission(t *testing.T) {
+	svc := &GatewayService{}
+	a := proTestAccount(1)
+	svc.recordGatewaySelection(context.Background(), &a, true)
+	before := svc.selectionFreshness.entries[1]
+	require.False(t, before.proAdmission.IsZero())
+	svc.recordGatewaySelection(context.WithValue(context.Background(), relayStickyKey{}, a.ID), &a, true)
+	svc.recordGatewaySelection(context.Background(), &a, false)
+	after := svc.selectionFreshness.entries[1]
+	require.True(t, after.at.After(before.at))
+	require.Equal(t, before.proAdmission, after.proAdmission)
+}
+
+func TestProLoadMixedSessionTracking(t *testing.T) {
+	for _, path := range []string{"disabled", "different-idle", "zero-idle"} {
+		t.Run(path, func(t *testing.T) {
+			a := []Account{proTestAccount(1), proTestAccount(2)}
+			svc := &GatewayService{}
+			snap := proTestSnapshot()
+			light := snap.accounts[2]
+			light.active = 2
+			snap.accounts[2] = light
+			hot := snap.accounts[1]
+			switch path {
+			case "disabled":
+				delete(a[0].Extra, "max_sessions")
+			case "different-idle":
+				a[0].Extra["session_idle_timeout_seconds"] = 10
+				hot.idle = 10 * time.Second
+			case "zero-idle":
+				a[0].Extra["session_idle_timeout_seconds"] = 0
+				hot.idle = 0
+			}
+			snap.accounts[1] = hot
+			svc.proLoad.latest = snap
+			items := []accountWithLoad{{account: &a[0]}, {account: &a[1]}}
+			require.EqualValues(t, 2, svc.selectByCapacityOrLRU(items, false).account.ID)
+			require.Equal(t, 2, snap.accounts[2].active, "published snapshot must stay immutable")
+		})
+	}
+}
+
+func TestProLoadEmptyRedisBatchKeepsUnexpiredSnapshot(t *testing.T) {
+	prev := proTestSnapshot()
+	prev.at = time.Now().Add(-5 * time.Second)
+	p := &proLoadSampler{busy: true, latest: prev}
+	r := &proSamplerRepo{started: make(chan time.Time, 1), resume: make(chan struct{})}
+	close(r.resume)
+	p.refresh(r, &proSamplerSessions{empty: true}, map[int64]time.Duration{1: time.Minute, 2: time.Minute}, time.Now())
+	require.False(t, p.busy)
+	require.Same(t, prev, p.latest)
+	a, b := proTestAccount(1), proTestAccount(2)
+	items := []accountWithLoad{{account: &a}, {account: &b}}
+	require.NotNil(t, p.forOrder(items, "", time.Now()))
+	require.Nil(t, p.forOrder(items, "", prev.at.Add(proSampleMaxAge+time.Second)))
 }
 
 func TestProLoadSamplingCoalescesWithoutBlocking(t *testing.T) {
@@ -170,7 +303,7 @@ func TestProLoadSamplingCoalescesWithoutBlocking(t *testing.T) {
 	snap := svc.proLoad.forOrder(items, "", time.Now())
 	require.Equal(t, proLoad{active: 2, requests: 42, tokens: 50000, idle: time.Minute}, snap.accounts[1])
 	require.EqualValues(t, 2, svc.selectByCapacityOrLRU(items, false).account.ID)
-	svc.recordLocalSelection(2)
+	svc.recordGatewaySelection(context.Background(), &a[1], true)
 	require.EqualValues(t, 2, svc.selectByCapacityOrLRU(items, false).account.ID, "recent use must not outweigh two active sessions")
 	require.Nil(t, svc.proLoad.forOrder(items, "", time.Now().Add(time.Minute)))
 	svc.observeProAccounts(a)
@@ -194,7 +327,7 @@ func TestProLoadPendingAndBurstRotation(t *testing.T) {
 	require.Empty(t, svc.selectionFreshness.pending)
 	for _, id := range []int64{3, 2, 1, 3, 2, 1} {
 		require.Equal(t, id, svc.selectByCapacityOrLRU(items, false).account.ID)
-		svc.recordLocalSelection(id)
+		svc.recordGatewaySelection(context.Background(), &a[id-1], true)
 	}
 	end := time.Now().Add(time.Minute)
 	a[0].SessionWindowEnd = &end
