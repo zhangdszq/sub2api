@@ -79,7 +79,7 @@ func observeMessagesResponse(c *gin.Context, account *Account, resp *http.Respon
 		"bytes":             len(raw),
 		"type":              diagnosticEnum(root.Get("type"), "message", "error"),
 		"stop_details_type": diagnosticEnum(root.Get("stop_details.type"), "refusal"),
-		"stop_reason":       shape.stopReason,
+		"stop_reason":       diagnosticStopReason(root.Get("stop_reason")),
 		"content_kind":      diagnosticKind(content),
 		"usage_kind":        diagnosticKind(usage),
 		"iterations":        usage.Get("iterations").IsArray(),

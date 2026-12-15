@@ -3,10 +3,13 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -193,3 +196,98 @@ func BenchmarkEnterpriseShapeDelta(b *testing.B) {
 		s.event(raw)
 	}
 }
+
+func TestEnterpriseShapeNullAndTerminator(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ObserveEnterpriseMessages(c, 7, nil)
+	for _, tc := range []struct{ raw, reason string }{
+		{`{"content":[]}`, "missing"},
+		{`{"content":[],"stop_reason":null}`, "null"},
+		{`{"content":[],"stop_reason":"end_turn"}`, "end_turn"},
+	} {
+		observeMessagesResponse(c, &Account{}, &http.Response{StatusCode: 200}, []byte(tc.raw), 0)
+		d := messagesDiagnosticFor(c)
+		require.Equal(t, tc.reason, d.shape.stopReason)
+		require.Equal(t, tc.reason, d.response["stop_reason"])
+	}
+	s := beginMessageShape(c, &Account{}, &http.Response{StatusCode: 200}, true)
+	s.event(`{"type":"message_start","message":{"content":[],"stop_reason":null}}`)
+	require.Equal(t, "null", s.stopReason)
+	s.event(`{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`)
+	s.event(`{"type":"message_delta","delta":{"stop_reason":null}}`)
+	s.event("  [DONE] \t")
+	s.event("\n")
+	require.False(t, s.invalid)
+	require.Equal(t, "tool_use", s.stopReason)
+}
+
+func TestEnterpriseShapeStreamBoundaries(t *testing.T) {
+	const body = `event: message_start
+data: {"type":"message_start","message":{"content":[],"stop_reason":null}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,
+data: "delta":{"type":"text_delta","text":"好"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	const stop = `event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":3}}
+`
+	for _, tc := range []struct {
+		name, raw, reason          string
+		passthrough, native, reset bool
+		chars                      int
+	}{
+		{"full_passthrough", body + "data: [DONE] \n\ndata:\ndata:\n\n", "end_turn", true, false, false, 1},
+		{"full_normal", body, "end_turn", false, false, false, 1},
+		{"native_whitespace", body + "data: [DONE] \n\ndata:\ndata:\n\n", "end_turn", true, true, false, 1},
+		{"native_unterminated", stop, "refusal", true, true, false, 0},
+		{"native_terminal_reset", stop, "refusal", true, true, true, 0},
+		{"full_terminal_reset", stop, "refusal", true, false, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, account := newProtocolFixtureService(t, &protocolFixtureUpstream{})
+			ctx := context.WithValue(context.Background(), trustedClaudeInjectionModeContextKey{}, ClaudeInjectionModeFull)
+			if tc.native {
+				ctx = withAnthropicProtocolPreservation(ctx)
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(ctx)
+			ObserveEnterpriseMessages(c, 9, nil)
+			resp := protocolFixtureResponse(200, "text/event-stream", tc.raw)
+			if tc.reset {
+				resp.Body = io.NopCloser(io.MultiReader(strings.NewReader(tc.raw), shapeResetReader{}))
+			}
+			var err error
+			if tc.passthrough {
+				_, err = svc.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, time.Now(), "claude-opus-5-5")
+				require.Equal(t, tc.raw, rec.Body.String())
+			} else {
+				_, err = svc.handleStreamingResponse(ctx, resp, c, account, time.Now(), "claude-opus-5-5", "claude-opus-5-5", false)
+			}
+			require.NoError(t, err)
+			s := messagesDiagnosticFor(c).shape
+			require.NotNil(t, s)
+			require.Equal(t, tc.reason, s.stopReason)
+			require.Equal(t, tc.chars, s.textChars)
+			require.False(t, s.invalid)
+		})
+	}
+}
+
+type shapeResetReader struct{}
+
+func (shapeResetReader) Read([]byte) (int, error) { return 0, errors.New("synthetic connection reset") }

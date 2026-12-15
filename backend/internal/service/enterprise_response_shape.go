@@ -36,10 +36,16 @@ func beginMessageShape(c *gin.Context, account *Account, resp *http.Response, st
 	return d.shape
 }
 
+func diagnosticStopReason(v gjson.Result) string {
+	return diagnosticEnum(v, "end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal", "model_context_window_exceeded", "compaction")
+}
+
 func (s *messageResponseShape) stop(obj gjson.Result) {
 	v := obj.Get("stop_reason")
-	if v.Exists() && v.Type != gjson.Null {
-		s.stopReason = diagnosticEnum(v, "end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal", "model_context_window_exceeded", "compaction")
+	// A null message_start is distinct from an absent field. An empty
+	// trailing delta must not erase a reason already supplied upstream.
+	if v.Exists() && (v.Type != gjson.Null || s.stopReason == "missing") {
+		s.stopReason = diagnosticStopReason(v)
 	}
 	if obj.Get("stop_details.type").Str == "refusal" {
 		s.stopReason = "refusal"
@@ -91,7 +97,11 @@ func (s *messageResponseShape) message(root gjson.Result) {
 // Observe original SSE data once. Tool arguments and thinking deltas can
 // span many frames; only the block start constitutes a tool call.
 func (s *messageResponseShape) event(data string) {
-	if s == nil || data == "" || data == "[DONE]" {
+	if s == nil {
+		return
+	}
+	data = strings.TrimSpace(data)
+	if data == "" || data == "[DONE]" {
 		return
 	}
 	if !gjson.Valid(data) {

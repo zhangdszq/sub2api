@@ -570,15 +570,13 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	preserveProtocol := preserveAnthropicClientSemantics(ctx)
 	shape := beginMessageShape(c, account, resp, true)
 	var preservedEvent string
-	var preservedData []string
-	preservedStreamError := func() error {
+	// The scanner already bounds bytes and lines per event. Retain fragments
+	// only until this event ends, including on the non-native diagnostic path.
+	preservedData := make([]string, 0, 4)
+	preservedStreamError := func(data string) error {
 		if !preserveProtocol {
 			return nil
 		}
-		data := strings.Join(preservedData, "\n")
-		// Observe once per complete native event, including the final event
-		// at EOF. The per-line usage path below can see partial JSON.
-		shape.event(data)
 		if preservedEvent != "error" && gjson.Get(data, "type").String() != "error" {
 			return nil
 		}
@@ -598,7 +596,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
-				if streamErr := preservedStreamError(); streamErr != nil {
+				data := strings.Join(preservedData, "\n")
+				shape.event(data)
+				if streamErr := preservedStreamError(data); streamErr != nil {
 					flusher.Flush()
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, streamErr
 				}
@@ -619,6 +619,11 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 			if ev.err != nil {
 				if sawTerminalEvent {
+					// A terminal delta can precede a read error without a
+					// blank line. Preserve the transport's existing result.
+					if shape != nil {
+						shape.event(strings.Join(preservedData, "\n"))
+					}
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
 				if clientDisconnected {
@@ -635,19 +640,14 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 
 			line := ev.line
-			if preserveProtocol {
-				if strings.HasPrefix(line, "event:") {
-					preservedEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-				}
-				if data, ok := extractAnthropicSSEDataLine(line); ok {
-					preservedData = append(preservedData, data)
-				}
+			if preserveProtocol && strings.HasPrefix(line, "event:") {
+				preservedEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 			}
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
-				trimmed := strings.TrimSpace(data)
-				if !preserveProtocol {
-					shape.event(trimmed)
+				if preserveProtocol || shape != nil {
+					preservedData = append(preservedData, data)
 				}
+				trimmed := strings.TrimSpace(data)
 				observer.ObserveAnthropic([]byte(trimmed))
 				if observeRefusalEvent(c, account, resp, trimmed) || anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
@@ -689,21 +689,27 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				}
 			}
 
-			if preserveProtocol && line == "" {
+			if line == "" && (preserveProtocol || shape != nil) {
 				data := strings.Join(preservedData, "\n")
+				shape.event(data)
+				multiline := len(preservedData) > 1
+				clear(preservedData)
+				preservedData = preservedData[:0]
+				if !preserveProtocol {
+					continue
+				}
 				observer.ObserveAnthropic([]byte(data))
-				if len(preservedData) > 1 {
+				if multiline {
 					// Single-line usage was already recorded on arrival.
 					parseSSEUsagePassthrough(data, usage)
 				}
-				if (len(preservedData) > 1 && observeRefusalEvent(c, account, resp, data)) || anthropicStreamEventIsTerminal(preservedEvent, data) {
+				if (multiline && observeRefusalEvent(c, account, resp, data)) || anthropicStreamEventIsTerminal(preservedEvent, data) {
 					sawTerminalEvent = true
 				}
-				if streamErr := preservedStreamError(); streamErr != nil {
+				if streamErr := preservedStreamError(data); streamErr != nil {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, streamErr
 				}
 				preservedEvent = ""
-				preservedData = nil
 			}
 
 		case <-intervalCh:
