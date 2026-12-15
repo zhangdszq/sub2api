@@ -18,6 +18,7 @@ const (
 var (
 	ErrSchedulerBucketRetired              = errors.New("scheduler bucket retired")
 	ErrSchedulerBucketWriteFenced          = errors.New("scheduler bucket write fenced")
+	ErrSchedulerBucketFenceLost            = errors.New("scheduler bucket fence state lost")
 	ErrSchedulerGroupLifecycleLeaseInvalid = errors.New("scheduler group lifecycle lease invalid")
 	ErrSchedulerGroupLifecycleLeaseLost    = errors.New("scheduler group lifecycle lease lost")
 )
@@ -30,6 +31,7 @@ type SchedulerBucketWriteToken struct {
 	Bucket  SchedulerBucket
 	Epoch   int64
 	Version int64
+	Nonce   string
 }
 
 func (t SchedulerBucketWriteToken) ValidFor(bucket SchedulerBucket) bool {

@@ -24,6 +24,13 @@ type SchedulerOutboxRepository interface {
 	TryAcquireCleanupLock(ctx context.Context) (SchedulerOutboxCleanupLease, bool, error)
 }
 
+// SchedulerOutboxConsumedMarker is optionally implemented by outbox repositories
+// that track durable per-event consumption (consumed_at) so out-of-order
+// PostgreSQL commits can never be skipped by a monotonic watermark.
+type SchedulerOutboxConsumedMarker interface {
+	MarkConsumed(ctx context.Context, ids []int64) error
+}
+
 // SchedulerOutboxCleanupLease holds the PostgreSQL advisory lock used by
 // scheduler outbox cleanup.
 type SchedulerOutboxCleanupLease interface {

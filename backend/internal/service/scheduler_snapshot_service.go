@@ -485,6 +485,9 @@ func (s *SchedulerSnapshotService) pollOutbox() {
 	}
 
 	lastID := events[len(events)-1].ID
+	if lastID < watermark {
+		lastID = watermark
+	}
 	var wmErr error
 	for i := range 3 {
 		wmCtx, wmCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -500,6 +503,21 @@ func (s *SchedulerSnapshotService) pollOutbox() {
 	if wmErr != nil {
 		logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox watermark write failed: %v", wmErr)
 		return
+	}
+	// Acknowledge only IDs actually rebuilt. A transaction with a smaller ID
+	// may still be committing. Failed acknowledgements are safe to replay.
+	if marker, ok := s.outboxRepo.(SchedulerOutboxConsumedMarker); ok {
+		ids := make([]int64, len(events))
+		for i, event := range events {
+			ids[i] = event.ID
+		}
+		ackCtx, ackCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := marker.MarkConsumed(ackCtx, ids)
+		ackCancel()
+		if err != nil {
+			slog.Error("[Scheduler] outbox acknowledgement failed", "err", err)
+			return
+		}
 	}
 	s.cleanupConsumedOutbox(lastID)
 
@@ -1059,7 +1077,7 @@ func (s *SchedulerSnapshotService) rebuildPreparedBucketTasksWithPolicy(
 					}
 					if errors.Is(err, ErrSchedulerBucketRetired) || errors.Is(err, ErrSchedulerBucketWriteFenced) {
 						slog.Debug("[Scheduler] rebuild version reserve fenced", "bucket", task.bucket.String(), "reason", reason)
-						if policy.failOnFence {
+						if policy.failOnFence || errors.Is(err, ErrSchedulerBucketFenceLost) {
 							if policy.failFast {
 								return err
 							}
@@ -1151,7 +1169,7 @@ func (s *SchedulerSnapshotService) rebuildBucketWithPolicyAndQueryCache(
 	if err := s.setRebuildSnapshot(rebuildCtx, task, accounts, queries); err != nil {
 		if errors.Is(err, ErrSchedulerBucketRetired) || errors.Is(err, ErrSchedulerBucketWriteFenced) {
 			slog.Debug("[Scheduler] rebuild fenced", "bucket", bucket.String(), "reason", reason)
-			if policy.failOnFence {
+			if policy.failOnFence || errors.Is(err, ErrSchedulerBucketFenceLost) {
 				return err
 			}
 			return nil

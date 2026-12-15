@@ -688,9 +688,14 @@ func TestSchedulerCacheMonotonicVersionFence(t *testing.T) {
 	require.NoError(t, cache.SetAccount(ctx, &heldMid))
 	require.False(t, mr.Exists(schedulerAccountKey("42")), "stale V2 must still be rejected when only V3 meta payload survives")
 
-	// 3. DeleteAccount clears the version key cleanly.
+	// Deletion wins over delayed refreshes, including legacy unversioned writes.
 	require.NoError(t, cache.DeleteAccount(ctx, 42))
-	require.False(t, mr.Exists(schedulerAccountVerKey("42")))
+	require.NoError(t, cache.SetAccount(ctx, &recoveredNew))
+	require.NoError(t, cache.SetAccount(ctx, &service.Account{ID: 42}))
+	gone, err := cache.GetAccount(ctx, 42)
+	require.NoError(t, err)
+	require.Nil(t, gone)
+	require.False(t, mr.Exists(schedulerAccountMetaKey("42")))
 }
 
 func TestSchedulerCacheStaleBucketSnapshotCannotEraseRecovery(t *testing.T) {
@@ -1267,7 +1272,9 @@ func TestRelayScopedAdminWriteGroupLockOrderConcurrencyPostgres(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < iterations; i++ {
 			target := []int64{gAuth.ID, gOther.ID}
-			if i%2 == 1 {
+			if i%3 == 2 {
+				target = []int64{}
+			} else if i%2 == 1 {
 				target = []int64{gAuth.ID}
 			}
 			raw, _ := json.Marshal(target)
@@ -1288,7 +1295,11 @@ func TestRelayScopedAdminWriteGroupLockOrderConcurrencyPostgres(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < iterations; i++ {
-			if _, err := grpRepo.DeleteAccountGroupsByGroupID(ctx, gAuth.ID); err != nil {
+			gid := gAuth.ID
+			if i%2 == 1 {
+				gid = gHidden.ID
+			}
+			if _, err := grpRepo.DeleteAccountGroupsByGroupID(ctx, gid); err != nil {
 				errCh <- err
 				return
 			}
@@ -1312,8 +1323,111 @@ func TestRelayScopedAdminWriteGroupLockOrderConcurrencyPostgres(t *testing.T) {
 		require.NoError(t, err, "concurrent ScopedAdminWrite and bulk DeleteAccountGroupsByGroupID must never deadlock (40P01)")
 	}
 
-	// Verify unauthorized hidden group remained bound untouched throughout all concurrent operations.
+	// After the concurrent clear, removing visible groups must preserve the hidden one.
+	require.NoError(t, accRepo.BindGroups(ctx, acc.ID, []int64{gAuth.ID, gHidden.ID}))
+	_, err = scoped.ScopedAdminWrite(scopedCtx, acc.ID, "", map[string]json.RawMessage{"group_ids": json.RawMessage("[]")}, nil)
+	require.NoError(t, err)
 	stored, err := accRepo.GetByID(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Contains(t, stored.GroupIDs, gHidden.ID)
+}
+
+func TestSchedulerRecoveryFencesAcrossEviction(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	cache := NewSchedulerCache(rdb).(*schedulerCache)
+	b := service.SchedulerBucket{GroupID: 84, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+	capture := func() service.SchedulerBucketWriteToken {
+		tok, err := cache.CaptureBucketWriteToken(ctx, b)
+		require.NoError(t, err)
+		return tok
+	}
+	first, second := capture(), capture()
+	stage, err := cache.allocateSnapshotVersion(ctx, b, first)
+	require.NoError(t, err)
+	mr.Del(schedulerBucketKey(schedulerEpochPrefix, b))
+	mr.Del(schedulerBucketKey(schedulerVersionPrefix, b))
+	fresh := capture()
+	require.NotEqual(t, first.Nonce, fresh.Nonce)
+	require.NoError(t, cache.SetSnapshotByAccountIDs(ctx, b, fresh, []int64{1, 2}))
+	require.NoError(t, cache.writeSnapshotAccountIDs(ctx, b, stage, []int64{3}))
+	require.ErrorIs(t, cache.activateSnapshotVersion(ctx, b, first, stage), service.ErrSchedulerBucketFenceLost)
+	require.ErrorIs(t, cache.SetSnapshotByAccountIDs(ctx, b, second, []int64{3}), service.ErrSchedulerBucketFenceLost)
+	active := rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, b)).Val()
+	require.Equal(t, []string{"1", "2"}, rdb.ZRange(ctx, schedulerSnapshotKey(b, active), 0, -1).Val())
+
+	delayed, other := capture(), capture()
+	stage, err = cache.allocateSnapshotVersion(ctx, b, delayed)
+	require.NoError(t, err)
+	require.NoError(t, cache.writeSnapshotAccountIDs(ctx, b, stage, []int64{2}))
+	require.NoError(t, cache.SetSnapshotByAccountIDs(ctx, b, capture(), []int64{1, 2}))
+	mr.Del(schedulerBucketKey(schedulerActivePrefix, b))
+	require.ErrorIs(t, cache.activateSnapshotVersion(ctx, b, delayed, stage), service.ErrSchedulerBucketWriteFenced)
+	require.ErrorIs(t, cache.SetSnapshotByAccountIDs(ctx, b, other, []int64{2}), service.ErrSchedulerBucketWriteFenced)
+	require.False(t, mr.Exists(schedulerBucketKey(schedulerActivePrefix, b)))
+	for _, prefix := range []string{schedulerEpochPrefix, schedulerVersionPrefix, schedulerFencePrefix} {
+		token := capture()
+		mr.Del(schedulerBucketKey(prefix, b))
+		require.ErrorIs(t, cache.SetSnapshotByAccountIDs(ctx, b, token, []int64{1, 2}), service.ErrSchedulerBucketFenceLost)
+		require.NoError(t, cache.SetSnapshotByAccountIDs(ctx, b, capture(), []int64{1, 2}))
+	}
+}
+
+func TestRelayOutboxLateCommitPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_RELAY_AUTH_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_RELAY_AUTH_POSTGRES_DSN")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	admin, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	defer admin.Close()
+	schema := "outbox_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	_, err = admin.ExecContext(ctx, "CREATE SCHEMA "+schema)
+	require.NoError(t, err)
+	defer admin.Exec("DROP SCHEMA " + schema + " CASCADE")
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("postgres", dsn+sep+"search_path="+schema)
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, `CREATE TABLE scheduler_outbox (id bigserial PRIMARY KEY, event_type text NOT NULL,account_id bigint,group_id bigint,payload jsonb,dedup_key text,created_at timestamptz DEFAULT now()-interval '1 minute')`)
+	require.NoError(t, err)
+	migration, err := migrations.FS.ReadFile("260_scheduler_outbox_consumption.sql")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, string(migration))
+	require.NoError(t, err)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	const insert = "INSERT INTO scheduler_outbox(event_type,dedup_key) VALUES ('account_changed',$1)"
+	_, err = tx.ExecContext(ctx, insert, "earlier")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, insert, "later")
+	require.NoError(t, err)
+	repo := &schedulerOutboxRepository{db: db}
+	events, err := repo.ListAfterAndReleaseDedup(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, int64(2), events[0].ID)
+	require.NoError(t, repo.MarkConsumed(ctx, []int64{2}))
+	require.NoError(t, tx.Commit())
+	deleted, err := repo.DeleteConsumedUpTo(ctx, 2, 100)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, deleted)
+	for i := 0; i < 2; i++ {
+		events, err = repo.ListAfterAndReleaseDedup(ctx, 2, 10)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Equal(t, int64(1), events[0].ID)
+	}
+	require.NoError(t, repo.MarkConsumed(ctx, []int64{1}))
+	events, err = repo.ListAfterAndReleaseDedup(ctx, 2, 10)
+	require.NoError(t, err)
+	require.Empty(t, events)
 }

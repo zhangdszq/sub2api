@@ -497,3 +497,14 @@ func TestExhaustedFailover401SanitizesHeadersAndMasksAuthBody(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIExhausted401IgnoresOverloadMessage(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	h := &OpenAIGatewayHandler{}
+	h.handleFailoverExhausted(c, &service.UpstreamFailoverError{StatusCode: 401, ClientMessage: "server is overloaded internal-sentinel", ClientStatusCode: 503, RequestScopedTransient: true, ResponseBody: []byte(`{"error":{"message":"server is overloaded internal-sentinel"}}`)}, false)
+	require.Equal(t, 502, rec.Code)
+	require.Equal(t, "false", rec.Result().Header.Get("X-Should-Retry"))
+	require.NotContains(t, rec.Body.String(), "internal-sentinel")
+}

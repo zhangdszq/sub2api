@@ -20,12 +20,11 @@ func TestSchedulerOutboxRepositoryFirstCreatedAtAfter(t *testing.T) {
 	const expectedSQL = `
 		SELECT created_at
 		FROM scheduler_outbox
-		WHERE id > $1
+		WHERE consumed_at IS NULL
 		ORDER BY id ASC
 		LIMIT 1
 	`
 	mock.ExpectQuery(regexp.QuoteMeta(expectedSQL)).
-		WithArgs(int64(42)).
 		WillReturnRows(sqlmock.NewRows([]string{"created_at"}).AddRow(createdAt))
 
 	got, ok, err := repo.FirstCreatedAtAfter(context.Background(), 42)
@@ -45,12 +44,11 @@ func TestSchedulerOutboxRepositoryFirstCreatedAtAfterReturnsNotFound(t *testing.
 	const expectedSQL = `
 		SELECT created_at
 		FROM scheduler_outbox
-		WHERE id > $1
+		WHERE consumed_at IS NULL
 		ORDER BY id ASC
 		LIMIT 1
 	`
 	mock.ExpectQuery(regexp.QuoteMeta(expectedSQL)).
-		WithArgs(int64(42)).
 		WillReturnRows(sqlmock.NewRows([]string{"created_at"}))
 
 	got, ok, err := repo.FirstCreatedAtAfter(context.Background(), 42)
@@ -71,7 +69,8 @@ func TestSchedulerOutboxRepositoryDeleteConsumedUpToUsesBoundedCTE(t *testing.T)
 		WITH doomed AS (
 			SELECT id
 			FROM scheduler_outbox
-			WHERE id <= $1
+			WHERE consumed_at IS NOT NULL
+				AND id <= $1
 				AND created_at < NOW() - INTERVAL '10 seconds'
 			ORDER BY id ASC
 			LIMIT $2

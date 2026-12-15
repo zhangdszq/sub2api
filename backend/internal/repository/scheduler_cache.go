@@ -32,6 +32,7 @@ const (
 	schedulerActivePrefix          = "sched:active:"
 	schedulerReadyPrefix           = "sched:ready:"
 	schedulerVersionPrefix         = "sched:ver:"
+	schedulerFencePrefix           = "sched:fence:"
 	schedulerEpochPrefix           = "sched:epoch:"
 	schedulerRetiredPrefix         = "sched:retired:"
 	schedulerSnapshotPrefix        = "sched:"
@@ -143,12 +144,38 @@ end
 return prevMeta
 `)
 
+// The publication floor must survive eviction of the active pointer. A lost
+// counter or lost floor starts a fresh namespace, even before first publication.
+const schedulerFenceLua = `
+local function fence(key, epochKey, counterKey, seed)
+    local epoch = redis.call('GET', epochKey)
+    if not epoch or redis.call('EXISTS', counterKey) == 0 or redis.call('HGET', key, 'epoch') ~= epoch then
+        redis.call('HSET', key, 'nonce', seed, 'published', 0)
+    end
+end
+local function issued(key, epoch)
+    redis.call('HSET', key, 'epoch', tostring(epoch))
+    return redis.call('HGET', key, 'nonce')
+end
+local function check(key, epochKey, counterKey, epoch, nonce, version)
+    if not nonce or nonce == '' or redis.call('HGET', key, 'nonce') ~= nonce
+        or redis.call('GET', epochKey) ~= epoch or redis.call('HGET', key, 'epoch') ~= epoch
+        or redis.call('EXISTS', counterKey) == 0 then
+        return -3
+    end
+    if version and version <= tonumber(redis.call('HGET', key, 'published')) then
+        return -2
+    end
+    return 1
+end
+`
+
 var (
 	// epoch 标识 bucket writer 的代际，retired key 是持久退休标记。
 	// Capture 在读库前就预分配 (epoch, version) 单调序号，且快照键按 "epoch:ver" 命名以彻底隔离不同代际。
 	// 若 sched:ver 或 sched:epoch 被 Redis 驱逐，Capture 自动推进 epoch 以隔离所有未激活的旧预留写入方，
 	// 防止计数器重建后产生同键覆盖或乱序回滚。
-	captureBucketWriteTokenScript = redis.NewScript(`
+	captureBucketWriteTokenScript = redis.NewScript(schedulerFenceLua + `
 if redis.call('EXISTS', KEYS[2]) == 1 then
     return {-1, 0}
 end
@@ -168,6 +195,7 @@ local function parse_active(raw)
     return nil, nil
 end
 
+fence(KEYS[5], KEYS[1], KEYS[3], ARGV[1])
 local currentEpochRaw = redis.call('GET', KEYS[1])
 local activeEpoch, activeVer = parse_active(redis.call('GET', KEYS[4]))
 local verExists = redis.call('EXISTS', KEYS[3]) == 1
@@ -218,14 +246,16 @@ else
     end
 end
 
-return {parsedEpoch, version}
+return {parsedEpoch, version, issued(KEYS[5], parsedEpoch)}
 `)
 
-	validateBucketWriteTokenScript = redis.NewScript(`
+	validateBucketWriteTokenScript = redis.NewScript(schedulerFenceLua + `
 if redis.call('EXISTS', KEYS[2]) == 1 then
     return -1
 end
 
+local valid = check(KEYS[5], KEYS[1], KEYS[4], ARGV[1], ARGV[3], tonumber(ARGV[2]))
+if valid < 0 then return valid end
 local currentEpoch = tonumber(redis.call('GET', KEYS[1]))
 local expectedEpoch = tonumber(ARGV[1])
 if currentEpoch == nil or expectedEpoch == nil or currentEpoch ~= expectedEpoch then
@@ -257,11 +287,13 @@ end
 return candidateVersion
 `)
 
-	allocateSnapshotVersionScript = redis.NewScript(`
+	allocateSnapshotVersionScript = redis.NewScript(schedulerFenceLua + `
 if redis.call('EXISTS', KEYS[2]) == 1 then
     return -1
 end
 
+local valid = check(KEYS[5], KEYS[1], KEYS[3], ARGV[1], ARGV[2], nil)
+if valid < 0 then return valid end
 local currentEpoch = tonumber(redis.call('GET', KEYS[1]))
 local expectedEpoch = tonumber(ARGV[1])
 if currentEpoch == nil or expectedEpoch == nil or currentEpoch ~= expectedEpoch then
@@ -330,7 +362,8 @@ redis.call('DEL', KEYS[4], KEYS[5])
 return currentEpoch
 `)
 
-	reopenBucketScript = redis.NewScript(`
+	reopenBucketScript = redis.NewScript(schedulerFenceLua + `
+fence(KEYS[7], KEYS[1], KEYS[6], ARGV[4])
 local currentEpochRaw = redis.call('GET', KEYS[1])
 local currentEpoch = tonumber(currentEpochRaw)
 local retiredEpochRaw = redis.call('GET', KEYS[2])
@@ -362,10 +395,10 @@ if retiredEpochRaw == false then
         if not verExists then
             redis.call('SET', KEYS[6], '0')
         end
-        return currentEpoch
+        return {currentEpoch, 0, issued(KEYS[7], currentEpoch)}
     end
     if currentEpoch == nil or currentEpoch < 1 then
-        return -2
+        return {-2, 0}
     end
     if not verExists then
         if activeEpoch ~= nil and activeEpoch > currentEpoch then
@@ -375,12 +408,12 @@ if retiredEpochRaw == false then
         redis.call('SET', KEYS[1], tostring(currentEpoch))
         redis.call('SET', KEYS[6], '0')
     end
-    return currentEpoch
+    return {currentEpoch, 0, issued(KEYS[7], currentEpoch)}
 end
 
 local retiredEpoch = tonumber(retiredEpochRaw)
 if retiredEpoch == nil or retiredEpoch < 1 then
-    return -2
+    return {-2, 0}
 end
 if currentEpoch == nil or currentEpoch < retiredEpoch then
     currentEpoch = retiredEpoch
@@ -399,7 +432,7 @@ if currentActive ~= false then
     redis.call('EXPIRE', ARGV[2] .. currentActive, tonumber(ARGV[3]))
 end
 redis.call('DEL', KEYS[4], KEYS[5])
-return currentEpoch
+return {currentEpoch, 0, issued(KEYS[7], currentEpoch)}
 `)
 
 	// 释放租约必须先比较所有者令牌再删除，过期持有者的延迟释放不能误删继任租约。
@@ -426,12 +459,17 @@ return 0
 	// ARGV[4] = 宽限期 TTL 秒数
 	// ARGV[5] = writer epoch
 	// ARGV[6] = writer numeric version
-	activateSnapshotScript = redis.NewScript(`
+	activateSnapshotScript = redis.NewScript(schedulerFenceLua + `
 if redis.call('EXISTS', KEYS[6]) == 1 then
     redis.call('DEL', KEYS[4])
     return -1
 end
 
+local valid = check(KEYS[7], KEYS[5], KEYS[8], ARGV[5], ARGV[7], tonumber(ARGV[6]))
+if valid < 0 then
+    redis.call('DEL', KEYS[4])
+    return valid
+end
 local currentEpoch = tonumber(redis.call('GET', KEYS[5]))
 local expectedEpoch = tonumber(ARGV[5])
 if currentEpoch == nil or expectedEpoch == nil or currentEpoch ~= expectedEpoch then
@@ -468,6 +506,16 @@ if currentActive ~= false then
 	end
 end
 
+-- Stage under the unrepeatable nonce. Only a winning CAS can replace
+-- the legacy numeric snapshot key read by all gateway versions.
+if redis.call('EXISTS', KEYS[4]) == 1 then
+    redis.call('RENAME', KEYS[4], KEYS[9])
+elseif ARGV[8] == '1' then
+    return -3
+else
+    redis.call('DEL', KEYS[9])
+end
+redis.call('HSET', KEYS[7], 'published', ARGV[6])
 redis.call('SET', KEYS[1], ARGV[1])
 redis.call('SET', KEYS[2], '1')
 redis.call('SADD', KEYS[3], ARGV[2])
@@ -928,17 +976,30 @@ func (c *schedulerCache) CaptureBucketWriteToken(ctx context.Context, bucket ser
 		schedulerBucketKey(schedulerRetiredPrefix, bucket),
 		schedulerBucketKey(schedulerVersionPrefix, bucket),
 		schedulerBucketKey(schedulerActivePrefix, bucket),
-	}).Int64Slice()
+		schedulerBucketKey(schedulerFencePrefix, bucket),
+	}, newSchedulerAccountMetaRevision()).Slice()
+	return schedulerIssuedToken(bucket, values, err)
+}
+
+func schedulerIssuedToken(bucket service.SchedulerBucket, values []any, err error) (service.SchedulerBucketWriteToken, error) {
+	var token service.SchedulerBucketWriteToken
 	if err != nil {
-		return service.SchedulerBucketWriteToken{}, err
+		return token, err
 	}
-	if len(values) < 2 {
-		return service.SchedulerBucketWriteToken{}, fmt.Errorf("capture scheduler bucket write token returned invalid response for %s", bucket.String())
+	if len(values) >= 1 {
+		epoch, _ := values[0].(int64)
+		if err := schedulerBucketWriteResultError(epoch, bucket); err != nil {
+			return token, err
+		}
+		if len(values) == 3 {
+			version, ok := values[1].(int64)
+			nonce, _ := values[2].(string)
+			if epoch > 0 && ok && version >= 0 && nonce != "" {
+				return service.SchedulerBucketWriteToken{Bucket: bucket, Epoch: epoch, Version: version, Nonce: nonce}, nil
+			}
+		}
 	}
-	if err := schedulerBucketWriteResultError(values[0], bucket); err != nil {
-		return service.SchedulerBucketWriteToken{}, err
-	}
-	return service.SchedulerBucketWriteToken{Bucket: bucket, Epoch: values[0], Version: values[1]}, nil
+	return token, fmt.Errorf("invalid scheduler bucket reservation for %s", bucket.String())
 }
 
 func (c *schedulerCache) RetireBucket(ctx context.Context, bucket service.SchedulerBucket) error {
@@ -968,14 +1029,9 @@ func (c *schedulerCache) ReopenBucket(ctx context.Context, bucket service.Schedu
 		schedulerBucketKey(schedulerReadyPrefix, bucket),
 		schedulerBucketKey(schedulerActivePrefix, bucket),
 		schedulerBucketKey(schedulerVersionPrefix, bucket),
-	}, bucket.String(), snapshotKeyPrefix, snapshotGraceTTLSeconds).Int64()
-	if err != nil {
-		return service.SchedulerBucketWriteToken{}, err
-	}
-	if err := schedulerBucketWriteResultError(result, bucket); err != nil {
-		return service.SchedulerBucketWriteToken{}, err
-	}
-	return service.SchedulerBucketWriteToken{Bucket: bucket, Epoch: result}, nil
+		schedulerBucketKey(schedulerFencePrefix, bucket),
+	}, bucket.String(), snapshotKeyPrefix, snapshotGraceTTLSeconds, newSchedulerAccountMetaRevision()).Slice()
+	return schedulerIssuedToken(bucket, result, err)
 }
 
 // ReserveBucketWriteVersion pre-reserves a monotonic publication version for an
@@ -993,7 +1049,8 @@ func (c *schedulerCache) ReserveBucketWriteVersion(ctx context.Context, bucket s
 		schedulerBucketKey(schedulerRetiredPrefix, bucket),
 		schedulerBucketKey(schedulerVersionPrefix, bucket),
 		schedulerBucketKey(schedulerActivePrefix, bucket),
-	}, token.Epoch).Int64()
+		schedulerBucketKey(schedulerFencePrefix, bucket),
+	}, token.Epoch, token.Nonce).Int64()
 	if err != nil {
 		return service.SchedulerBucketWriteToken{}, err
 	}
@@ -1066,10 +1123,11 @@ func (c *schedulerCache) SetSnapshot(ctx context.Context, bucket service.Schedul
 	}
 	// 快照成员最终只依赖可编码账号的有序 ID；直接复用 ID 路径，避免为
 	// 随后立即丢弃的完整 Account 再分配一份临时切片。
-	if _, err := c.writeSnapshotVersionAndReturnAccountIDs(ctx, bucket, version, accounts); err != nil {
+	ids, err := c.writeSnapshotVersionAndReturnAccountIDs(ctx, bucket, version, accounts)
+	if err != nil {
 		return err
 	}
-	return c.activateSnapshotVersion(ctx, bucket, token, version)
+	return c.activateSnapshotVersion(ctx, bucket, token, version, len(ids) > 0)
 }
 
 // SetSnapshotAndReturnAccountIDs 完整发布快照，并返回实际成功编码并写入的有序账号 ID。
@@ -1087,7 +1145,7 @@ func (c *schedulerCache) SetSnapshotAndReturnAccountIDs(ctx context.Context, buc
 	if err != nil {
 		return nil, err
 	}
-	if err := c.activateSnapshotVersion(ctx, bucket, token, version); err != nil {
+	if err := c.activateSnapshotVersion(ctx, bucket, token, version, len(accountIDs) > 0); err != nil {
 		return nil, err
 	}
 	return accountIDs, nil
@@ -1106,7 +1164,7 @@ func (c *schedulerCache) SetSnapshotByAccountIDs(ctx context.Context, bucket ser
 	if err := c.writeSnapshotAccountIDs(ctx, bucket, version, accountIDs); err != nil {
 		return err
 	}
-	return c.activateSnapshotVersion(ctx, bucket, token, version)
+	return c.activateSnapshotVersion(ctx, bucket, token, version, len(accountIDs) > 0)
 }
 
 func (c *schedulerCache) allocateSnapshotVersion(ctx context.Context, bucket service.SchedulerBucket, token service.SchedulerBucketWriteToken) (string, error) {
@@ -1115,28 +1173,30 @@ func (c *schedulerCache) allocateSnapshotVersion(ctx context.Context, bucket ser
 			schedulerBucketKey(schedulerEpochPrefix, bucket),
 			schedulerBucketKey(schedulerRetiredPrefix, bucket),
 			schedulerBucketKey(schedulerActivePrefix, bucket),
-		}, token.Epoch, token.Version).Int64()
+			schedulerBucketKey(schedulerVersionPrefix, bucket), schedulerBucketKey(schedulerFencePrefix, bucket),
+		}, token.Epoch, token.Version, token.Nonce).Int64()
 		if err != nil {
 			return "", err
 		}
 		if err := schedulerBucketWriteResultError(result, bucket); err != nil {
 			return "", err
 		}
-		return formatSchedulerSnapshotVersion(token.Epoch, result), nil
+		return formatSchedulerSnapshotVersion(token.Epoch, result) + ":" + token.Nonce, nil
 	}
 	result, err := allocateSnapshotVersionScript.Run(ctx, c.rdb, []string{
 		schedulerBucketKey(schedulerEpochPrefix, bucket),
 		schedulerBucketKey(schedulerRetiredPrefix, bucket),
 		schedulerBucketKey(schedulerVersionPrefix, bucket),
 		schedulerBucketKey(schedulerActivePrefix, bucket),
-	}, token.Epoch).Int64()
+		schedulerBucketKey(schedulerFencePrefix, bucket),
+	}, token.Epoch, token.Nonce).Int64()
 	if err != nil {
 		return "", err
 	}
 	if err := schedulerBucketWriteResultError(result, bucket); err != nil {
 		return "", err
 	}
-	return formatSchedulerSnapshotVersion(token.Epoch, result), nil
+	return formatSchedulerSnapshotVersion(token.Epoch, result) + ":" + token.Nonce, nil
 }
 
 func formatSchedulerSnapshotVersion(epoch, version int64) string {
@@ -1203,8 +1263,17 @@ func (c *schedulerCache) writeSnapshotMembers(ctx context.Context, bucket servic
 	return err
 }
 
-func (c *schedulerCache) activateSnapshotVersion(ctx context.Context, bucket service.SchedulerBucket, token service.SchedulerBucketWriteToken, version string) error {
+func (c *schedulerCache) activateSnapshotVersion(ctx context.Context, bucket service.SchedulerBucket, token service.SchedulerBucketWriteToken, version string, populated ...bool) error {
+	nonempty := 0
+	if len(populated) > 0 && populated[0] {
+		nonempty = 1
+	}
 	snapshotKey := schedulerSnapshotKey(bucket, version)
+	published, nonce, ok := strings.Cut(strings.TrimPrefix(version, strconv.FormatInt(token.Epoch, 10)+":"), ":")
+	if !ok || nonce != token.Nonce || nonce == "" {
+		return service.ErrSchedulerBucketFenceLost
+	}
+	version = strconv.FormatInt(token.Epoch, 10) + ":" + published
 	// Phase 2: 原子 CAS 切换版本，同时再次校验退休状态与 writer epoch。
 	// Lua 脚本保证：仅当新版本 >= 当前激活版本时才切换 active 指针，
 	// 防止并发写入导致版本回滚。
@@ -1220,8 +1289,9 @@ func (c *schedulerCache) activateSnapshotVersion(ctx context.Context, bucket ser
 		snapshotKey,
 		schedulerBucketKey(schedulerEpochPrefix, bucket),
 		schedulerBucketKey(schedulerRetiredPrefix, bucket),
+		schedulerBucketKey(schedulerFencePrefix, bucket), schedulerBucketKey(schedulerVersionPrefix, bucket), schedulerSnapshotKey(bucket, version),
 	}
-	args := []any{version, bucket.String(), snapshotKeyPrefix, snapshotGraceTTLSeconds, token.Epoch, parseSchedulerSnapshotVersionNum(version)}
+	args := []any{version, bucket.String(), snapshotKeyPrefix, snapshotGraceTTLSeconds, token.Epoch, parseSchedulerSnapshotVersionNum(version), token.Nonce, nonempty}
 
 	result, err := activateSnapshotScript.Run(ctx, c.rdb, keys, args...).Int64()
 	if err != nil {
@@ -1232,6 +1302,8 @@ func (c *schedulerCache) activateSnapshotVersion(ctx context.Context, bucket ser
 
 func schedulerBucketWriteResultError(result int64, bucket service.SchedulerBucket) error {
 	switch result {
+	case -3:
+		return fmt.Errorf("%w: %w: bucket=%s", service.ErrSchedulerBucketFenceLost, service.ErrSchedulerBucketWriteFenced, bucket.String())
 	case -1:
 		return fmt.Errorf("%w: bucket=%s", service.ErrSchedulerBucketRetired, bucket.String())
 	case -2:
@@ -1269,12 +1341,16 @@ func (c *schedulerCache) SetAccount(ctx context.Context, account *service.Accoun
 		return err
 	}
 	if len(accountIDs) == 0 {
-		return c.DeleteAccount(ctx, account.ID)
+		return c.invalidateAccount(ctx, account.ID, false)
 	}
 	return nil
 }
 
 func (c *schedulerCache) DeleteAccount(ctx context.Context, accountID int64) error {
+	return c.invalidateAccount(ctx, accountID, true)
+}
+
+func (c *schedulerCache) invalidateAccount(ctx context.Context, accountID int64, deleted bool) error {
 	if accountID <= 0 {
 		return nil
 	}
@@ -1282,7 +1358,11 @@ func (c *schedulerCache) DeleteAccount(ctx context.Context, accountID int64) err
 	// 删除精简记录与推进全局修订号在同一个 MULTI 中原子执行：读到删除结果的读者也读到新修订号，
 	// 进程内快照缓存不会给出已删除的账号。
 	pipe := c.rdb.TxPipeline()
-	pipe.Del(ctx, schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerAccountVerKey(id), schedulerLastUsedKey(id))
+	pipe.Del(ctx, schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerLastUsedKey(id))
+	if deleted {
+		// IDs are never reused. This sorts after every numeric snapshot version.
+		pipe.Set(ctx, schedulerAccountVerKey(id), "deleted", 0)
+	}
 	pipe.Set(ctx, schedulerAccountMetaRevisionKey, newSchedulerAccountMetaRevision(), 0)
 	_, err := pipe.Exec(ctx)
 	return err
@@ -1385,8 +1465,16 @@ func (c *schedulerCache) GetOutboxWatermark(ctx context.Context) (int64, error) 
 	return id, nil
 }
 
+var setSchedulerWatermarkScript = redis.NewScript(`
+local old = redis.call('GET',KEYS[1])
+if not old or #old < #ARGV[1] or (#old == #ARGV[1] and old < ARGV[1]) then
+    redis.call('SET',KEYS[1],ARGV[1])
+end
+return 1
+`)
+
 func (c *schedulerCache) SetOutboxWatermark(ctx context.Context, id int64) error {
-	return c.rdb.Set(ctx, schedulerOutboxWatermarkKey, strconv.FormatInt(id, 10), 0).Err()
+	return setSchedulerWatermarkScript.Run(ctx, c.rdb, []string{schedulerOutboxWatermarkKey}, id).Err()
 }
 
 func schedulerBucketKey(prefix string, bucket service.SchedulerBucket) string {
@@ -1501,7 +1589,6 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 
 	type metaWrite struct {
 		platform string
-		previous *redis.StatusCmd
 		cas      *redis.Cmd
 	}
 	pipe := c.rdb.Pipeline()
@@ -1530,13 +1617,7 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 			}
 		}
 		for _, write := range writes {
-			if write.cas != nil {
-				if schedulerCASMetaPlatformChanged(write.cas, write.platform) {
-					platformChanged = true
-				}
-				continue
-			}
-			if schedulerMetaPlatformChanged(write.previous, write.platform) {
+			if schedulerCASMetaPlatformChanged(write.cas, write.platform) {
 				platformChanged = true
 			}
 		}
@@ -1562,27 +1643,20 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 		}
 
 		id := strconv.FormatInt(account.ID, 10)
-		if token, ok := schedulerAccountVersionToken(account); ok {
-			versionedFull := injectSchedulerAccountVersion(fullPayload, token)
-			versionedMeta := injectSchedulerAccountVersion(metaPayload, token)
-			writes = append(writes, metaWrite{
-				platform: account.Platform,
-				cas: setSchedulerAccountIfNewerScript.Eval(
-					ctx,
-					pipe,
-					[]string{schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerAccountVerKey(id)},
-					versionedFull,
-					versionedMeta,
-					token,
-				),
-			})
+		// Even legacy records with no version must respect deletion tombstones.
+		token, versioned := schedulerAccountVersionToken(account)
+		if versioned {
+			fullPayload = injectSchedulerAccountVersion(fullPayload, token)
+			metaPayload = injectSchedulerAccountVersion(metaPayload, token)
 		} else {
-			pipe.Set(ctx, schedulerAccountKey(id), fullPayload, 0)
-			writes = append(writes, metaWrite{
-				platform: account.Platform,
-				previous: pipe.SetArgs(ctx, schedulerAccountMetaKey(id), metaPayload, redis.SetArgs{Get: true}),
-			})
+			token = "00000000000000000000:00000000000000000000"
 		}
+		writes = append(writes, metaWrite{
+			platform: account.Platform,
+			cas: setSchedulerAccountIfNewerScript.Eval(ctx, pipe,
+				[]string{schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerAccountVerKey(id)},
+				fullPayload, metaPayload, token),
+		})
 		// Keep the hot LastUsedAt side key untouched: a lagging snapshot rebuild
 		// must not overwrite a newer scheduler update.
 		accountIDs = append(accountIDs, account.ID)
@@ -1605,16 +1679,6 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 		c.advanceGlobalAccountMetaRevision(ctx)
 	}
 	return accountIDs, nil
-}
-
-// schedulerMetaPlatformChanged 判断 SET ... GET 取回的旧精简记录是否属于另一个平台；
-// 旧值不是合法 JSON 或缺少字符串类型的顶层 Platform 时按已变化处理。
-func schedulerMetaPlatformChanged(previous *redis.StatusCmd, platform string) bool {
-	raw, err := previous.Result()
-	if err != nil {
-		return false
-	}
-	return schedulerMetaRawPlatformChanged(raw, platform)
 }
 
 func schedulerCASMetaPlatformChanged(cmd *redis.Cmd, platform string) bool {

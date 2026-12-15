@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 type schedulerOutboxRepository struct {
@@ -31,14 +32,17 @@ func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context
 	if limit <= 0 {
 		limit = 100
 	}
+	// Select by durable per-event consumed_at IS NULL rather than id > watermark so
+	// out-of-order PostgreSQL commits (lower id committing after higher id) are
+	// always picked up on the next poll instead of being permanently skipped.
 	rows, err := r.db.QueryContext(ctx, `
 		WITH selected AS MATERIALIZED (
 			SELECT id, event_type, account_id, group_id, payload, created_at
 			FROM scheduler_outbox
-			WHERE id > $1
+			WHERE consumed_at IS NULL
 			ORDER BY id ASC
-			LIMIT $2
-			FOR UPDATE
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
 		), released AS (
 			UPDATE scheduler_outbox AS o
 			SET dedup_key = NULL
@@ -51,7 +55,7 @@ func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context
 		FROM selected AS s
 		CROSS JOIN (SELECT COUNT(*) FROM released) AS release_barrier
 		ORDER BY s.id ASC
-	`, afterID, limit)
+	`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -93,15 +97,28 @@ func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context
 	return events, nil
 }
 
+func (r *schedulerOutboxRepository) MarkConsumed(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE scheduler_outbox
+		SET consumed_at = NOW()
+		WHERE id = ANY($1)
+			AND consumed_at IS NULL
+	`, pq.Array(ids))
+	return err
+}
+
 func (r *schedulerOutboxRepository) FirstCreatedAtAfter(ctx context.Context, afterID int64) (time.Time, bool, error) {
 	var createdAt time.Time
 	err := r.db.QueryRowContext(ctx, `
 		SELECT created_at
 		FROM scheduler_outbox
-		WHERE id > $1
+		WHERE consumed_at IS NULL
 		ORDER BY id ASC
 		LIMIT 1
-	`, afterID).Scan(&createdAt)
+	`).Scan(&createdAt)
 	if err == sql.ErrNoRows {
 		return time.Time{}, false, nil
 	}
@@ -126,15 +143,14 @@ func (r *schedulerOutboxRepository) DeleteConsumedUpTo(ctx context.Context, wate
 	if limit <= 0 {
 		limit = schedulerOutboxDefaultCleanSize
 	}
-	// created_at < NOW() - INTERVAL '10 seconds' 防御 PG 序列号在事务内提前分配但
-	// 提交延迟的竞争：若某 Tx 在 watermark 推进前持有 id=N（未提交），watermark
-	// 跨过 N 后该 Tx 才提交，此时 row N 已经"低于 watermark"但从未被 poll；10s
-	// 宽限期让此类慢事务有机会提交后被消费，再被 cleanup 删除。
+	// 仅清理已持久标记 consumed_at IS NOT NULL 且超过 10s 宽限期的记录，确保
+	// 乱序延迟提交（id <= watermark 但尚未消费）的事件永远不会被提前删除或跳过。
 	result, err := r.db.ExecContext(ctx, `
 		WITH doomed AS (
 			SELECT id
 			FROM scheduler_outbox
-			WHERE id <= $1
+			WHERE consumed_at IS NOT NULL
+				AND id <= $1
 				AND created_at < NOW() - INTERVAL '10 seconds'
 			ORDER BY id ASC
 			LIMIT $2

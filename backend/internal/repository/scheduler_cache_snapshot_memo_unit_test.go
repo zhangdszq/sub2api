@@ -564,12 +564,12 @@ func TestSchedulerCacheSnapshotMemoWriteAccountIDsAdvancesRevision(t *testing.T)
 
 		batches := recorder.pipelineBatches()
 		require.Len(t, batches, 2, "one execution per chunk")
+		require.Len(t, batches[1], 3)
+		require.True(t, strings.HasPrefix(batches[1][0], "eval "), "one atomic account CAS")
 		require.Equal(t, []string{
-			"set " + schedulerAccountKey("133"),
-			"set " + schedulerAccountMetaKey("133"),
 			"set " + memoAnthropicRevisionKey,
 			"set " + geminiRevisionKey,
-		}, batches[1])
+		}, batches[1][1:])
 		require.NotContains(t, strings.Join(batches[0], "\n"), schedulerAccountMetaRevisionKey)
 		require.Equal(t, 2, recorder.countPrefix("set "+schedulerAccountMetaRevisionKey), "no revision write outside the last chunk")
 		require.Empty(t, memoRevision(t, cache, schedulerAccountMetaRevisionKey))
@@ -594,14 +594,11 @@ func TestSchedulerCacheSnapshotMemoWriteAccountIDsAdvancesRevision(t *testing.T)
 
 		batches := recorder.pipelineBatches()
 		require.Len(t, batches, 2, "no extra execution for the revision")
-		require.Equal(t, []string{
-			"set " + schedulerAccountKey("143"),
-			"set " + schedulerAccountMetaKey("143"),
-			"set " + schedulerAccountKey("144"),
-			"set " + schedulerAccountMetaKey("144"),
-			"set " + memoAnthropicRevisionKey,
-		}, batches[1])
-		require.Len(t, recorder.recorded(), 9, "every command travels inside the two pipelines")
+		require.Len(t, batches[1], 3)
+		require.True(t, strings.HasPrefix(batches[1][0], "eval "))
+		require.True(t, strings.HasPrefix(batches[1][1], "eval "))
+		require.Equal(t, "set "+memoAnthropicRevisionKey, batches[1][2])
+		require.Len(t, recorder.recorded(), 5, "every command travels inside the two pipelines")
 	})
 
 	t.Run("failure in a later chunk advances the global revision", func(t *testing.T) {

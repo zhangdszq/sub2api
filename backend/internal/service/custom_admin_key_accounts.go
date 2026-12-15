@@ -334,14 +334,15 @@ func (s *adminServiceImpl) scopedAdminTransaction(ctx context.Context, id int64,
 	}
 	defer func() { _ = tx.Rollback() }()
 	txctx := dbent.NewTxContext(ctx, tx)
-	if len(requestedGroupIDs) > 0 {
-		if locker, ok := s.accountRepo.(interface {
-			ScopedAdminPreLockGroups(context.Context, []int64) (context.Context, error)
-		}); ok {
-			txctx, err = locker.ScopedAdminPreLockGroups(txctx, requestedGroupIDs)
-			if err != nil {
-				return nil, err
-			}
+	// Always install the pre-locked group set before locking accounts/account_groups,
+	// even when requestedGroupIDs is empty (e.g. {"group_ids":[]}), so retained hidden
+	// group memberships never fall back to post-account FOR SHARE locks on groups.
+	if locker, ok := s.accountRepo.(interface {
+		ScopedAdminPreLockGroups(context.Context, []int64) (context.Context, error)
+	}); ok {
+		txctx, err = locker.ScopedAdminPreLockGroups(txctx, requestedGroupIDs)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if err = lockScopedAdminAccount(txctx, tx, id); err != nil {

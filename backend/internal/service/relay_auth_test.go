@@ -401,8 +401,8 @@ func TestManagedRelay401PrecedenceOverPoolModeCustomCodesAndTempUnsched(t *testi
 
 func TestOpenAIModelsDiscovery401HoldsManagedRelay(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		call  func(svc *OpenAIGatewayService, a *Account) error
+		name string
+		call func(svc *OpenAIGatewayService, a *Account) error
 	}{
 		{
 			name: "standard_models_list",
@@ -1355,7 +1355,7 @@ func TestCompactFallbackDoesNotConsumeManagedRelay401(t *testing.T) {
 	compactReqBody := []byte(`{"model":"gpt-5.5","stream":false,"instructions":"compact-test","input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
 	ctxWindow401Body := `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}`
 
-	// Sanity check: ordinary account WOULD trigger compact fallback for this payload (gpt-5.5 -> gpt-5.4).
+	// Sanity check: an actual 400 context error still triggers compact fallback (gpt-5.5 -> gpt-5.4).
 	ordinaryCfg := upstreamModelSyncTestConfig()
 	ordinaryCfg.Gateway.OpenAICompactModel = "gpt-5.4"
 	ordinarySvc := &OpenAIGatewayService{cfg: ordinaryCfg}
@@ -1370,11 +1370,12 @@ func TestCompactFallbackDoesNotConsumeManagedRelay401(t *testing.T) {
 	sanityCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	sanityCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(compactReqBody)))
 	_, fallbackModel, shouldRetry := ordinarySvc.prepareOpenAICompactFallbackRetry(
-		sanityCtx, ordinaryAcc, "gpt-5.5", compactReqBody, http.StatusUnauthorized,
+		sanityCtx, ordinaryAcc, "gpt-5.5", compactReqBody, http.StatusBadRequest,
 		"Your input exceeds the context window of this model.", []byte(ctxWindow401Body), false,
 	)
 	require.True(t, shouldRetry, "test setup sanity check: compact fallback must trigger on ordinary account")
 	require.Equal(t, "gpt-5.4", fallbackModel)
+	require.False(t, isOpenAICompactModelFailure(http.StatusUnauthorized, "context_length_exceeded", []byte(ctxWindow401Body)))
 
 	for _, passthrough := range []bool{false, true} {
 		mode := "normal_forward"
@@ -1440,15 +1441,16 @@ func mustJSONModel(t *testing.T, body []byte) string {
 }
 
 type versionedRelaySchedulerCache struct {
-	mu           sync.Mutex
-	epochs       map[string]int64
-	versions     map[string]int64
-	activeVer    map[string]int64
-	snapshots    map[string][]int64
-	locked       map[string]bool
-	watermark    int64
-	leaseHeld    map[int64]bool
-	leaseSeq     int64
+	loseFence bool
+	mu        sync.Mutex
+	epochs    map[string]int64
+	versions  map[string]int64
+	activeVer map[string]int64
+	snapshots map[string][]int64
+	locked    map[string]bool
+	watermark int64
+	leaseHeld map[int64]bool
+	leaseSeq  int64
 }
 
 func newVersionedRelaySchedulerCache() *versionedRelaySchedulerCache {
@@ -1500,6 +1502,9 @@ func (c *versionedRelaySchedulerCache) ReserveBucketWriteVersion(_ context.Conte
 func (c *versionedRelaySchedulerCache) SetSnapshot(_ context.Context, bucket SchedulerBucket, token SchedulerBucketWriteToken, accounts []Account) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.loseFence {
+		return errors.Join(ErrSchedulerBucketWriteFenced, ErrSchedulerBucketFenceLost)
+	}
 	k := bucket.String()
 	if token.Epoch != c.epochs[k] || token.Version <= 0 || token.Version <= c.activeVer[k] {
 		return ErrSchedulerBucketWriteFenced
@@ -1531,7 +1536,9 @@ func (c *versionedRelaySchedulerCache) SetSnapshotByAccountIDs(_ context.Context
 	c.snapshots[k] = append([]int64(nil), accountIDs...)
 	return nil
 }
-func (c *versionedRelaySchedulerCache) RetireBucket(context.Context, SchedulerBucket) error { return nil }
+func (c *versionedRelaySchedulerCache) RetireBucket(context.Context, SchedulerBucket) error {
+	return nil
+}
 func (c *versionedRelaySchedulerCache) TryAcquireGroupLifecycleLease(_ context.Context, groupID int64, _ time.Duration) (SchedulerGroupLifecycleLease, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1548,9 +1555,11 @@ func (c *versionedRelaySchedulerCache) ReleaseGroupLifecycleLease(_ context.Cont
 	delete(c.leaseHeld, lease.GroupID)
 	return nil
 }
-func (c *versionedRelaySchedulerCache) GetAccount(context.Context, int64) (*Account, error) { return nil, nil }
-func (c *versionedRelaySchedulerCache) SetAccount(context.Context, *Account) error          { return nil }
-func (c *versionedRelaySchedulerCache) DeleteAccount(context.Context, int64) error          { return nil }
+func (c *versionedRelaySchedulerCache) GetAccount(context.Context, int64) (*Account, error) {
+	return nil, nil
+}
+func (c *versionedRelaySchedulerCache) SetAccount(context.Context, *Account) error { return nil }
+func (c *versionedRelaySchedulerCache) DeleteAccount(context.Context, int64) error { return nil }
 func (c *versionedRelaySchedulerCache) UpdateLastUsed(context.Context, map[int64]time.Time) error {
 	return nil
 }
@@ -1601,10 +1610,10 @@ func (r *relayLifecycleGroupRepoStub) GetByIDLite(_ context.Context, id int64) (
 
 type relayLifecycleAccountRepoStub struct {
 	AccountRepository
-	mu            sync.Mutex
-	accounts      map[int64]*Account
-	byGroupPlat   map[string][]Account
-	onList        func(groupID int64, platform string)
+	mu          sync.Mutex
+	accounts    map[int64]*Account
+	byGroupPlat map[string][]Account
+	onList      func(groupID int64, platform string)
 }
 
 func (r *relayLifecycleAccountRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
@@ -1652,7 +1661,15 @@ func (r *relayLifecycleAccountRepoStub) ListModelAvailabilityCandidates(ctx cont
 	return r.ListSchedulableByGroupIDAndPlatform(ctx, gid, platform)
 }
 
+func (r *relayOutboxRepoStub) MarkConsumed(_ context.Context, ids []int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.acked = append(r.acked, ids...)
+	return nil
+}
+
 type relayOutboxRepoStub struct {
+	acked []int64
 	SchedulerOutboxRepository
 	mu     sync.Mutex
 	events []SchedulerOutboxEvent
@@ -1797,14 +1814,48 @@ func TestOutboxAccountRecoveryEventRetriesWhenBucketLockBusy(t *testing.T) {
 	require.NoError(t, cache.SetSnapshot(context.Background(), bucket, staleToken, []Account{acctB}))
 	require.NoError(t, cache.UnlockBucket(context.Background(), bucket))
 
-	// 4. Next outbox poll retries event #10, publishes [A, B], and advances watermark to 10.
+	// Losing the epoch after a read is not evidence of supersession.
+	cache.loseFence = true
+	svc.pollOutbox()
+	wm, err = cache.GetOutboxWatermark(context.Background())
+	require.NoError(t, err)
+	require.Zero(t, wm)
+	require.Empty(t, outbox.acked)
+	cache.loseFence = false
+	// A fresh read and successful publish allow durable acknowledgement.
 	svc.pollOutbox()
 	wm, err = cache.GetOutboxWatermark(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, int64(10), wm)
+	require.Equal(t, []int64{10}, outbox.acked)
 
 	cache.mu.Lock()
 	gotIDs := append([]int64(nil), cache.snapshots[bucket.String()]...)
 	cache.mu.Unlock()
 	require.Equal(t, []int64{201, 202}, gotIDs, "retried recovery outbox event must restore recovered relay A into bucket membership")
+}
+
+func TestOpenAI401OverridesClientBodyHeuristics(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: upstreamModelSyncTestConfig()}
+	acct := &Account{ID: 81, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	for _, msg := range []string{"Your input exceeds the context window of this model.", "server is overloaded"} {
+		body := []byte(`{"error":{"message":"` + msg + ` internal-sentinel"}}`)
+		fail := newOpenAIUpstreamFailoverError(401, nil, body, msg, true)
+		require.Empty(t, fail.ClientMessage)
+		require.False(t, fail.RequestScopedTransient)
+		require.False(t, fail.RetryableOnSameAccount)
+		require.Equal(t, msg == "server is overloaded", svc.shouldFailoverOpenAIUpstreamResponse(acct, 401, msg, body), "preserve the direct writer for context errors and failover for overloads")
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+		c.Header("WWW-Authenticate", "bearer")
+		c.Header("Retry-After", "42")
+		_, err := svc.handleErrorResponse(c.Request.Context(), &http.Response{StatusCode: 401, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(body)))}, c, acct, nil)
+		require.Error(t, err)
+		require.Equal(t, 502, rec.Code)
+		require.Equal(t, "false", rec.Result().Header.Get("X-Should-Retry"))
+		require.Empty(t, rec.Result().Header.Get("Retry-After"))
+		require.Empty(t, rec.Result().Header.Get("WWW-Authenticate"))
+		require.NotContains(t, rec.Body.String(), "internal-sentinel")
+	}
 }
