@@ -76,6 +76,10 @@ type schedulerSnapshotAccountIDWriter interface {
 	SetSnapshotByAccountIDs(ctx context.Context, bucket SchedulerBucket, token SchedulerBucketWriteToken, accountIDs []int64) error
 }
 
+type schedulerBucketVersionReserver interface {
+	ReserveBucketWriteVersion(ctx context.Context, bucket SchedulerBucket, token SchedulerBucketWriteToken) (SchedulerBucketWriteToken, error)
+}
+
 func newSchedulerAccountQueryCache(taskSets ...[]schedulerBucketWriteTask) *schedulerAccountQueryCache {
 	queries := &schedulerAccountQueryCache{
 		remaining:          make(map[schedulerAccountQueryKey]int),
@@ -1012,6 +1016,33 @@ func (s *SchedulerSnapshotService) rebuildPreparedBucketTasks(
 	queries *schedulerAccountQueryCache,
 ) error {
 	var firstErr error
+	if reserver, ok := s.cache.(schedulerBucketVersionReserver); ok && len(tasks) > 0 {
+		reserved := make([]schedulerBucketWriteTask, 0, len(tasks))
+		for _, task := range tasks {
+			if task.token.Version <= 0 {
+				token, err := reserver.ReserveBucketWriteVersion(ctx, task.bucket, task.token)
+				if err != nil {
+					if queries != nil {
+						queries.release(task.bucket)
+					}
+					if errors.Is(err, ErrSchedulerBucketRetired) || errors.Is(err, ErrSchedulerBucketWriteFenced) {
+						slog.Debug("[Scheduler] rebuild version reserve fenced", "bucket", task.bucket.String(), "reason", reason)
+						if strict && firstErr == nil {
+							firstErr = err
+						}
+						continue
+					}
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
+				}
+				task.token = token
+			}
+			reserved = append(reserved, task)
+		}
+		tasks = reserved
+	}
 	for _, task := range tasks {
 		if err := s.rebuildBucketWithTokenPolicyAndQueryCache(ctx, task, reason, strict, queries); err != nil && firstErr == nil {
 			firstErr = err

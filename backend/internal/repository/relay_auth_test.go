@@ -619,9 +619,26 @@ func TestSchedulerCacheMonotonicVersionFence(t *testing.T) {
 	require.Len(t, metaList, 1)
 	require.False(t, metaList[0].IsSchedulable(), "stale SetSnapshot must not overwrite newer held metadata")
 
-	// 2. Newer recovery published; stale held snapshot must NOT roll back recovery or epoch.
+	// 2. Partial Redis eviction: evicting either sched:acc:<id> OR sched:meta:<id> alone
+	// while sched:acc:ver:<id> survives must still reject stale V1 writes so neither
+	// payload can roll back to an older schedulable/held state.
+	mr.Del(schedulerAccountKey("42"))
+	require.NoError(t, cache.SetAccount(ctx, &activeOld))
+	require.False(t, mr.Exists(schedulerAccountKey("42")), "stale V1 must not repopulate evicted full account key while V2 version token survives")
+	metaAfterFullEvict, _, err := cache.GetSnapshot(ctx, bucket)
+	require.NoError(t, err)
+	require.Len(t, metaAfterFullEvict, 1)
+	require.False(t, metaAfterFullEvict[0].IsSchedulable(), "surviving metadata must stay at V2 held state")
+
+	// Newer recovery V3 succeeds and repopulates both full and metadata keys cleanly.
 	require.NoError(t, cache.SetAccount(ctx, &recoveredNew))
+	require.True(t, mr.Exists(schedulerAccountKey("42")))
+	require.True(t, mr.Exists(schedulerAccountMetaKey("42")))
+
+	// Now evict metadata key alone while full key and V3 version token survive.
+	mr.Del(schedulerAccountMetaKey("42"))
 	require.NoError(t, cache.SetAccount(ctx, &heldMid))
+	require.False(t, mr.Exists(schedulerAccountMetaKey("42")), "stale V2 must not repopulate evicted metadata key while V3 version token survives")
 	gotRecovered, err := cache.GetAccount(ctx, 42)
 	require.NoError(t, err)
 	require.NotNil(t, gotRecovered)
@@ -632,6 +649,107 @@ func TestSchedulerCacheMonotonicVersionFence(t *testing.T) {
 	// 3. DeleteAccount clears the version key cleanly.
 	require.NoError(t, cache.DeleteAccount(ctx, 42))
 	require.False(t, mr.Exists(schedulerAccountVerKey("42")))
+}
+
+func TestSchedulerCacheStaleBucketSnapshotCannotEraseRecovery(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	cache := NewSchedulerCache(rdb).(*schedulerCache)
+	ctx := context.Background()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	acctA := service.Account{
+		ID: 101, Name: "relay-A", Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, UpdatedAt: now,
+		Extra: map[string]any{"anytoken_relay_cache_ver": float64(3)},
+	}
+	acctB := service.Account{
+		ID: 102, Name: "relay-B", Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, UpdatedAt: now,
+		Extra: map[string]any{"anytoken_relay_cache_ver": float64(1)},
+	}
+
+	t.Run("fallback_SetSnapshot_fenced_after_recovery_publish", func(t *testing.T) {
+		bucket := service.SchedulerBucket{GroupID: 20, Platform: service.PlatformAnthropic, Mode: service.SchedulerModeSingle}
+		staleToken, err := cache.CaptureBucketWriteToken(ctx, bucket)
+		require.NoError(t, err)
+
+		// Recovery outbox captures a newer token and publishes [A, B].
+		freshToken, err := cache.CaptureBucketWriteToken(ctx, bucket)
+		require.NoError(t, err)
+		require.Greater(t, freshToken.Version, staleToken.Version)
+		require.NoError(t, cache.SetSnapshot(ctx, bucket, freshToken, []service.Account{acctA, acctB}))
+
+		// Delayed fallback writer holding stale [B] must be rejected.
+		err = cache.SetSnapshot(ctx, bucket, staleToken, []service.Account{acctB})
+		require.ErrorIs(t, err, service.ErrSchedulerBucketWriteFenced)
+
+		got, hit, err := cache.GetSnapshot(ctx, bucket)
+		require.NoError(t, err)
+		require.True(t, hit)
+		require.Len(t, got, 2, "stale fallback snapshot omitting recovered relay A must not overwrite [A, B]")
+		require.Equal(t, []int64{101, 102}, []int64{got[0].ID, got[1].ID})
+	})
+
+	t.Run("shared_query_rebuild_SetSnapshotAndReturnAccountIDs_and_ByAccountIDs_fenced", func(t *testing.T) {
+		single := service.SchedulerBucket{GroupID: 21, Platform: service.PlatformAnthropic, Mode: service.SchedulerModeSingle}
+		mixed := service.SchedulerBucket{GroupID: 21, Platform: service.PlatformAnthropic, Mode: service.SchedulerModeMixed}
+
+		staleSingle, err := cache.CaptureBucketWriteToken(ctx, single)
+		require.NoError(t, err)
+		staleMixed, err := cache.CaptureBucketWriteToken(ctx, mixed)
+		require.NoError(t, err)
+
+		// Recovery rebuild publishes [A, B] to both buckets.
+		freshSingle, err := cache.CaptureBucketWriteToken(ctx, single)
+		require.NoError(t, err)
+		ids, err := cache.SetSnapshotAndReturnAccountIDs(ctx, single, freshSingle, []service.Account{acctA, acctB})
+		require.NoError(t, err)
+		require.Equal(t, []int64{101, 102}, ids)
+
+		freshMixed, err := cache.CaptureBucketWriteToken(ctx, mixed)
+		require.NoError(t, err)
+		require.NoError(t, cache.SetSnapshotByAccountIDs(ctx, mixed, freshMixed, ids))
+
+		// Delayed shared-query writer with stale [B] must be fenced on both paths.
+		_, err = cache.SetSnapshotAndReturnAccountIDs(ctx, single, staleSingle, []service.Account{acctB})
+		require.ErrorIs(t, err, service.ErrSchedulerBucketWriteFenced)
+		err = cache.SetSnapshotByAccountIDs(ctx, mixed, staleMixed, []int64{acctB.ID})
+		require.ErrorIs(t, err, service.ErrSchedulerBucketWriteFenced)
+
+		for _, b := range []service.SchedulerBucket{single, mixed} {
+			got, hit, err := cache.GetSnapshot(ctx, b)
+			require.NoError(t, err)
+			require.True(t, hit)
+			require.Len(t, got, 2)
+			require.Equal(t, []int64{101, 102}, []int64{got[0].ID, got[1].ID})
+		}
+	})
+
+	t.Run("reopen_reserved_version_and_evicted_version_counter_clamp", func(t *testing.T) {
+		bucket := service.SchedulerBucket{GroupID: 22, Platform: service.PlatformAnthropic, Mode: service.SchedulerModeSingle}
+		require.NoError(t, cache.RetireBucket(ctx, bucket))
+		reopened, err := cache.ReopenBucket(ctx, bucket)
+		require.NoError(t, err)
+		staleReserved, err := cache.ReserveBucketWriteVersion(ctx, bucket, reopened)
+		require.NoError(t, err)
+
+		freshToken, err := cache.CaptureBucketWriteToken(ctx, bucket)
+		require.NoError(t, err)
+		require.NoError(t, cache.SetSnapshot(ctx, bucket, freshToken, []service.Account{acctA, acctB}))
+
+		err = cache.SetSnapshot(ctx, bucket, staleReserved, []service.Account{acctB})
+		require.ErrorIs(t, err, service.ErrSchedulerBucketWriteFenced)
+
+		// Even if sched:ver is evicted while sched:active=10 survives, the next capture clamps above 10.
+		require.NoError(t, cache.rdb.Set(ctx, schedulerBucketKey(schedulerActivePrefix, bucket), "10", 0).Err())
+		mr.Del(schedulerBucketKey(schedulerVersionPrefix, bucket))
+		clamped, err := cache.CaptureBucketWriteToken(ctx, bucket)
+		require.NoError(t, err)
+		require.Greater(t, clamped.Version, int64(10))
+		require.NoError(t, cache.SetSnapshot(ctx, bucket, clamped, []service.Account{acctA, acctB}))
+	})
 }
 
 // Verifies two concurrent PostgreSQL sessions racing single-account PUT (with
@@ -782,5 +900,164 @@ func TestRelayGroupMutationLockOrderConcurrencyPostgres(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		require.NoError(t, err, "concurrent single-account PUT and standalone BindGroups must never deadlock (40P01)")
+	}
+}
+
+// Verifies the three-session PostgreSQL READ COMMITTED scenario where bulk group
+// clear (DeleteAccountGroupsByGroupID), concurrent AddToGroup, bulk account bind
+// (BindAccountsToGroup), and source-group copy (CreateFromSource) race on the
+// same group and relay accounts without triggering 40P01 deadlocks.
+func TestRelayBulkGroupClearThreeSessionLockOrderPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_RELAY_AUTH_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_RELAY_AUTH_POSTGRES_DSN for the PostgreSQL bulk group lock-order regression")
+	}
+	ctx := context.Background()
+	schemaName := "relay_bulk_lock_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	adminDB, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	defer adminDB.Close()
+	_, err = adminDB.ExecContext(ctx, "CREATE SCHEMA "+pq.QuoteIdentifier(schemaName))
+	require.NoError(t, err)
+	defer func() {
+		_, _ = adminDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+pq.QuoteIdentifier(schemaName)+" CASCADE")
+	}()
+
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	schemaDB, err := sql.Open("postgres", dsn+sep+"search_path="+schemaName)
+	require.NoError(t, err)
+	defer schemaDB.Close()
+	schemaDB.SetMaxOpenConns(12)
+
+	entClient := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, schemaDB)))
+	require.NoError(t, entClient.Schema.Create(ctx))
+	_, err = schemaDB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS scheduler_outbox(
+			id bigserial PRIMARY KEY,
+			event_type text NOT NULL,
+			account_id bigint,
+			group_id bigint,
+			payload jsonb,
+			dedup_key text,
+			created_at timestamptz NOT NULL DEFAULT now()
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_scheduler_outbox_pending_dedup_key
+			ON scheduler_outbox (dedup_key)
+			WHERE dedup_key IS NOT NULL;
+	`)
+	require.NoError(t, err)
+
+	m258, err := migrations.FS.ReadFile("258_relay_auth_hold.sql")
+	require.NoError(t, err)
+	m259, err := migrations.FS.ReadFile("259_relay_auth_hold_epoch_and_key_fp.sql")
+	require.NoError(t, err)
+	_, err = schemaDB.ExecContext(ctx, string(m258))
+	require.NoError(t, err)
+	_, err = schemaDB.ExecContext(ctx, string(m259))
+	require.NoError(t, err)
+
+	accRepo := newAccountRepositoryWithSQL(entClient, schemaDB, nil)
+	grpRepo := NewGroupRepository(entClient, schemaDB).(*groupRepository)
+
+	g101 := &service.Group{
+		Name:             "g101",
+		Platform:         service.PlatformAnthropic,
+		RateMultiplier:   1,
+		Status:           service.StatusActive,
+		SubscriptionType: service.SubscriptionTypeStandard,
+	}
+	require.NoError(t, grpRepo.Create(ctx, g101))
+	groupID := g101.ID
+
+	acc10 := &service.Account{
+		Name:        "r10",
+		Platform:    service.PlatformAnthropic,
+		Type:        service.AccountTypeAPIKey,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    1,
+		Credentials: map[string]any{"base_url": "https://region", "api_key": "k10"},
+		Extra:       map[string]any{"anytoken_relay_node_code": "N1", "anytoken_cluster_code": "P1"},
+	}
+	require.NoError(t, accRepo.Create(ctx, acc10))
+	acc20 := &service.Account{
+		Name:        "r20",
+		Platform:    service.PlatformAnthropic,
+		Type:        service.AccountTypeAPIKey,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    1,
+		Credentials: map[string]any{"base_url": "https://region", "api_key": "k20"},
+		Extra:       map[string]any{"anytoken_relay_node_code": "N2", "anytoken_cluster_code": "P2"},
+	}
+	require.NoError(t, accRepo.Create(ctx, acc20))
+	require.NoError(t, accRepo.AddToGroup(ctx, acc20.ID, groupID, 1))
+
+	const iterations = 40
+	errCh := make(chan error, 4)
+	var wg sync.WaitGroup
+	wg.Add(4)
+
+	// Session 1: bulk clear group.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if _, err := grpRepo.DeleteAccountGroupsByGroupID(ctx, groupID); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	// Session 2: concurrent single-account AddToGroup on acc10 (ignores PK duplicate when already bound).
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			err := accRepo.AddToGroup(ctx, acc10.ID, groupID, 1)
+			if err != nil && !strings.Contains(err.Error(), "duplicate key") && !dbent.IsConstraintError(err) {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	// Session 3: bulk bind accounts [acc10, acc20] into group.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if err := grpRepo.BindAccountsToGroup(ctx, groupID, []int64{acc10.ID, acc20.ID}); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	// Session 4: source-group account copy from group.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			g := &service.Group{
+				Name:             "copy-" + uuid.NewString(),
+				Platform:         service.PlatformAnthropic,
+				RateMultiplier:   1,
+				Status:           service.StatusActive,
+				SubscriptionType: service.SubscriptionTypeStandard,
+			}
+			if err := grpRepo.CreateFromSource(ctx, g, groupID); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err, "concurrent bulk clear, AddToGroup, BindAccountsToGroup, and CreateFromSource must never deadlock (40P01)")
 	}
 }

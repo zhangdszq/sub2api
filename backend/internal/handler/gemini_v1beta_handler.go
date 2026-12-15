@@ -918,6 +918,9 @@ func (h *GatewayHandler) handleGeminiFailoverExhausted(c *gin.Context, failoverE
 
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
+	if statusCode == http.StatusUnauthorized {
+		sanitizeExhaustedUpstream401(c, false)
+	}
 
 	// 先检查透传规则
 	if h.errorPassthroughService != nil && len(responseBody) > 0 {
@@ -929,12 +932,15 @@ func (h *GatewayHandler) handleGeminiFailoverExhausted(c *gin.Context, failoverE
 			}
 			if statusCode == http.StatusUnauthorized || respCode == http.StatusUnauthorized {
 				respCode = http.StatusBadGateway
+				sanitizeExhaustedUpstream401(c, false)
 			}
 
 			// 确定响应消息
 			msg := service.ExtractUpstreamErrorMessage(responseBody)
 			if !rule.PassthroughBody && rule.CustomMessage != nil {
 				msg = *rule.CustomMessage
+			} else if statusCode == http.StatusUnauthorized {
+				msg = "Upstream authentication failed"
 			}
 
 			if rule.SkipMonitoring {
@@ -1027,6 +1033,11 @@ func googleConcurrencyError(c *gin.Context, err error, slotType string) {
 func writeUpstreamResponse(c *gin.Context, res *service.UpstreamHTTPResult) {
 	if res == nil {
 		googleError(c, http.StatusBadGateway, "Empty upstream response")
+		return
+	}
+	if res.StatusCode == http.StatusUnauthorized {
+		sanitizeExhaustedUpstream401(c, false)
+		googleError(c, http.StatusBadGateway, "Upstream authentication failed")
 		return
 	}
 	for k, vv := range res.Headers {

@@ -182,6 +182,16 @@ func writeOpenAIEmbeddingsUpstreamResponse(c *gin.Context, resp *http.Response, 
 	if c.Writer.Written() {
 		return
 	}
+	// Never expose an upstream HTTP 401 downstream as HTTP 401: on a regional
+	// gateway that would make a member credential error look like a rejected
+	// relay API key to the ingress gateway.
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+		writeOpenAIEmbeddingsError(c, http.StatusBadGateway, "upstream_error", "Upstream authentication failed")
+		return
+	}
 	if resp.Header != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, filter)
 	}

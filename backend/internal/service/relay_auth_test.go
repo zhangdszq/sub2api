@@ -1222,3 +1222,188 @@ func TestAnthropicPoolModeManagedRelay401DisablesSameAccountRetry(t *testing.T) 
 	// Also ensure errors.Is check for errReaderAfterPrefix import usage stays clean.
 	require.True(t, errors.Is(io.ErrUnexpectedEOF, io.ErrUnexpectedEOF))
 }
+
+func TestEmbeddingsTwoHopMember401DoesNotHoldHealthyRelay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "cyber_policy_401",
+			body: `{"error":{"type":"authentication_error","code":"cyber_policy","message":"blocked by cyber policy"}}`,
+		},
+		{
+			name: "context_length_exceeded_401",
+			body: `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window"}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := upstreamModelSyncTestConfig()
+			member := &Account{
+				ID:          88,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Status:      StatusActive,
+				Schedulable: true,
+				Credentials: map[string]any{"api_key": "member-secret", "base_url": "https://api.openai.com"},
+			}
+			memberUp := &httpUpstreamRecorder{
+				resp: &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header: http.Header{
+						"Content-Type":     []string{"application/json"},
+						"Www-Authenticate": []string{"Bearer realm=\"openai\""},
+						"Retry-After":      []string{"30"},
+					},
+					Body: io.NopCloser(strings.NewReader(tc.body)),
+				},
+			}
+			regSvc := &OpenAIGatewayService{httpUpstream: memberUp, cfg: cfg}
+			regRec := httptest.NewRecorder()
+			regCtx, _ := gin.CreateTestContext(regRec)
+			reqBody := []byte(`{"model":"text-embedding-3-small","input":"hello"}`)
+			regCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(string(reqBody)))
+
+			_, regErr := regSvc.ForwardEmbeddings(context.Background(), regCtx, member, reqBody, "")
+			require.Error(t, regErr)
+			var regFailover *UpstreamFailoverError
+			require.False(t, errors.As(regErr, &regFailover), "ordinary regional member 401 %s must hit direct response writer", tc.name)
+			require.Equal(t, http.StatusBadGateway, regRec.Code, "regional embeddings must never forward HTTP 401 downstream")
+			require.Equal(t, "false", regRec.Header().Get("X-Should-Retry"))
+			require.Empty(t, regRec.Header().Get("WWW-Authenticate"))
+			require.Empty(t, regRec.Header().Get("Retry-After"))
+			require.NotContains(t, regRec.Body.String(), "cyber policy")
+			require.NotContains(t, regRec.Body.String(), "context window")
+
+			// Hop 2: ingress SG receives the exact sanitized regional response on its managed relay.
+			relay, _ := relayIncidentFixture()
+			relay.Platform = PlatformOpenAI
+			relay.Status, relay.ErrorMessage, relay.Schedulable = StatusActive, "", true
+			delete(relay.Extra, relayAuthHoldKey)
+			sgRepo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: relay}}
+			sgRL := &RateLimitService{accountRepo: sgRepo, cfg: cfg}
+			sgUp := &httpUpstreamRecorder{
+				resp: &http.Response{
+					StatusCode: regRec.Code,
+					Header:     regRec.Header().Clone(),
+					Body:       io.NopCloser(strings.NewReader(regRec.Body.String())),
+				},
+			}
+			sgSvc := &OpenAIGatewayService{accountRepo: sgRepo, rateLimitService: sgRL, httpUpstream: sgUp, cfg: cfg}
+			sgRec := httptest.NewRecorder()
+			sgCtx, _ := gin.CreateTestContext(sgRec)
+			sgCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(string(reqBody)))
+
+			_, _ = sgSvc.ForwardEmbeddings(context.Background(), sgCtx, relay, reqBody, "")
+			require.Zero(t, sgRepo.holds, "sanitized regional 502 from embeddings must never hold healthy managed relay")
+		})
+	}
+
+	t.Run("gemini_native_upstream_error_sanitizes_401", func(t *testing.T) {
+		svc := &GeminiMessagesCompatService{}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:generateContent", nil)
+		resp := &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Www-Authenticate": []string{"Bearer"}, "Retry-After": []string{"12"}},
+		}
+		err := svc.writeGeminiNativeUpstreamError(c, &Account{ID: 7, Platform: PlatformGemini, Type: AccountTypeAPIKey}, resp, []byte(`{"error":{"message":"secret upstream auth failure"}}`), "gemini-2.5-pro", false)
+		require.Error(t, err)
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+		require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+		require.Empty(t, rec.Header().Get("WWW-Authenticate"))
+		require.Empty(t, rec.Header().Get("Retry-After"))
+		require.NotContains(t, rec.Body.String(), "secret upstream auth failure")
+	})
+}
+
+func TestCompactFallbackDoesNotConsumeManagedRelay401(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	compactReqBody := []byte(`{"model":"gpt-5.5","stream":false,"instructions":"compact-test","input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
+	ctxWindow401Body := `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}`
+
+	// Sanity check: ordinary account WOULD trigger compact fallback for this payload (gpt-5.5 -> gpt-5.4).
+	ordinaryCfg := upstreamModelSyncTestConfig()
+	ordinaryCfg.Gateway.OpenAICompactModel = "gpt-5.4"
+	ordinarySvc := &OpenAIGatewayService{cfg: ordinaryCfg}
+	ordinaryAcc := &Account{
+		ID:          99,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{"api_key": "ordinary-key", "base_url": "https://api.openai.com"},
+	}
+	sanityCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	sanityCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(compactReqBody)))
+	_, fallbackModel, shouldRetry := ordinarySvc.prepareOpenAICompactFallbackRetry(
+		sanityCtx, ordinaryAcc, "gpt-5.5", compactReqBody, http.StatusUnauthorized,
+		"Your input exceeds the context window of this model.", []byte(ctxWindow401Body), false,
+	)
+	require.True(t, shouldRetry, "test setup sanity check: compact fallback must trigger on ordinary account")
+	require.Equal(t, "gpt-5.4", fallbackModel)
+
+	for _, passthrough := range []bool{false, true} {
+		mode := "normal_forward"
+		if passthrough {
+			mode = "passthrough_forward"
+		}
+		t.Run(mode, func(t *testing.T) {
+			relay, _ := relayIncidentFixture()
+			relay.Platform = PlatformOpenAI
+			relay.Status, relay.ErrorMessage, relay.Schedulable = StatusActive, "", true
+			delete(relay.Extra, relayAuthHoldKey)
+			if passthrough {
+				relay.Extra["openai_passthrough"] = true
+			}
+
+			repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: relay}}
+			cfg := upstreamModelSyncTestConfig()
+			cfg.Gateway.OpenAICompactModel = "gpt-5.4"
+			rl := &RateLimitService{accountRepo: repo, cfg: cfg}
+			// Queue a second 200 OK response: if compact fallback mistakenly retried on the
+			// same account, Forward would swallow the 401 incident and succeed with 0 holds.
+			up := &httpUpstreamRecorder{
+				responses: []*http.Response{
+					{
+						StatusCode: http.StatusUnauthorized,
+						Header:     http.Header{"Content-Type": []string{"application/json"}, "Www-Authenticate": []string{"Bearer"}},
+						Body:       io.NopCloser(strings.NewReader(ctxWindow401Body)),
+					},
+					{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"id":"resp_swallowed","status":"completed","model":"gpt-5.4","output":[]}`)),
+					},
+				},
+			}
+			svc := &OpenAIGatewayService{accountRepo: repo, rateLimitService: rl, httpUpstream: up, cfg: cfg}
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(compactReqBody)))
+			MarkOpenAINativeCompactionV2(c)
+
+			_, err := svc.Forward(context.Background(), c, relay, compactReqBody)
+			require.Error(t, err)
+			var failoverErr *UpstreamFailoverError
+			require.ErrorAs(t, err, &failoverErr)
+			require.Equal(t, http.StatusUnauthorized, failoverErr.StatusCode)
+			require.False(t, failoverErr.RetryableOnSameAccount)
+			require.Equal(t, 1, len(up.requests), "managed relay HTTP 401 on compact must not retry with fallback model")
+			require.Equal(t, "gpt-5.5", string(mustJSONModel(t, up.bodies[0])))
+			require.Equal(t, 1, repo.holds, "managed relay HTTP 401 on compact must trigger exactly one auth hold")
+		})
+	}
+}
+
+func mustJSONModel(t *testing.T, body []byte) string {
+	t.Helper()
+	var payload struct {
+		Model string `json:"model"`
+	}
+	require.NoError(t, json.Unmarshal(body, &payload))
+	return payload.Model
+}

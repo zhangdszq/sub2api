@@ -410,6 +410,19 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		})
 		logger.LegacyPrintf("service.antigravity_gateway", "[antigravity-Forward] upstream error status=%d body=%s", resp.StatusCode, truncateForLog(unwrappedForOps, 500))
 		MarkResponseCommitted(c)
+		if resp.StatusCode == http.StatusUnauthorized {
+			c.Writer.Header().Del("WWW-Authenticate")
+			c.Writer.Header().Del("Retry-After")
+			c.Header("X-Should-Retry", "false")
+			c.JSON(http.StatusBadGateway, gin.H{
+				"error": gin.H{
+					"code":    http.StatusBadGateway,
+					"message": "Upstream authentication failed",
+					"status":  "UNAVAILABLE",
+				},
+			})
+			return nil, fmt.Errorf("antigravity upstream error: %d", resp.StatusCode)
+		}
 		// 原始上游错误体仅保留在 ops 日志中；返回客户端的错误体需脱敏，避免泄露账号池身份（项目号/服务账号等）
 		c.Data(resp.StatusCode, "application/json", buildAntigravityClientErrorBody(resp.StatusCode, unwrappedForOps))
 		return nil, fmt.Errorf("antigravity upstream error: %d", resp.StatusCode)

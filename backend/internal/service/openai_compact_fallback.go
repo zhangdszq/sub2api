@@ -252,6 +252,12 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	upstreamBody []byte,
 	alreadyRetried bool,
 ) ([]byte, string, bool) {
+	// An authoritative HTTP 401 from a managed regional relay rejects the relay
+	// credential itself and must enter auth-hold handling immediately rather than
+	// being consumed by a same-account compact model fallback retry.
+	if statusCode == http.StatusUnauthorized && managedRelay(account) {
+		return currentBody, "", false
+	}
 	if alreadyRetried || !isExplicitOpenAICompactRequest(c, currentBody) ||
 		!isOpenAICompactModelFailure(statusCode, upstreamMsg, upstreamBody) {
 		return currentBody, "", false

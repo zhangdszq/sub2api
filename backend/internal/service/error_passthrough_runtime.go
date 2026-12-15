@@ -124,6 +124,8 @@ func applyErrorPassthroughRuleDetailed(
 	errMsg = extractMessage(responseBody)
 	if !rule.PassthroughBody && rule.CustomMessage != nil {
 		errMsg = *rule.CustomMessage
+	} else if upstreamStatus == http.StatusUnauthorized {
+		errMsg = "Upstream authentication failed"
 	}
 
 	// 命中 skip_monitoring 时在 context 中标记，供 ops_error_logger 跳过记录。

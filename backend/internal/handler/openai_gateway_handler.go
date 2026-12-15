@@ -1670,7 +1670,9 @@ func (h *OpenAIGatewayHandler) anthropicStreamingAwareError(c *gin.Context, stat
 
 // handleAnthropicFailoverExhausted maps upstream failover errors to Anthropic format.
 func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
-	if failoverErr != nil {
+	if failoverErr != nil && failoverErr.StatusCode == http.StatusUnauthorized {
+		sanitizeExhaustedUpstream401(c, streamStarted)
+	} else if failoverErr != nil {
 		copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
 	}
 	if failoverErr != nil && failoverErr.IsCredentialFailure() {
@@ -1689,6 +1691,10 @@ func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, 
 	// A failed or error frame that triggered the failover no longer reaches the
 	// client in-band, so its error passthrough rule is applied here instead.
 	if status, errType, msg, ok := service.ApplyOpenAIStreamFailedFrameRule(c, failoverErr); ok {
+		if (failoverErr != nil && failoverErr.StatusCode == http.StatusUnauthorized) || status == http.StatusUnauthorized {
+			status = http.StatusBadGateway
+			sanitizeExhaustedUpstream401(c, streamStarted)
+		}
 		h.anthropicStreamingAwareError(c, status, errType, msg, streamStarted)
 		return
 	}
@@ -3661,7 +3667,11 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
 		return
 	}
-	copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
+	if failoverErr.StatusCode == http.StatusUnauthorized {
+		sanitizeExhaustedUpstream401(c, streamStarted)
+	} else {
+		copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
+	}
 	if failoverErr.IsOpenAIRequestBodyTooLarge() {
 		// An operator-configured passthrough rule wins over the built-in body
 		// limit mapping below. Failover on 413 exists because different
@@ -3771,14 +3781,18 @@ func (h *OpenAIGatewayHandler) applyOpenAIFailoverPassthroughRule(
 	if !rule.PassthroughCode && rule.ResponseCode != nil {
 		respCode = *rule.ResponseCode
 	}
-	// Never pass an upstream 401 through as HTTP 401 to a relay caller.
+	// Never pass an upstream 401 through as HTTP 401 to a relay caller, and
+	// strip auth/retry headers and raw upstream auth text independently of rule mapping.
 	if statusCode == http.StatusUnauthorized || respCode == http.StatusUnauthorized {
 		respCode = http.StatusBadGateway
+		sanitizeExhaustedUpstream401(c, streamStarted)
 	}
 
 	msg := service.ExtractUpstreamErrorMessage(responseBody)
 	if !rule.PassthroughBody && rule.CustomMessage != nil {
 		msg = *rule.CustomMessage
+	} else if statusCode == http.StatusUnauthorized {
+		msg = "Upstream authentication failed"
 	}
 
 	if rule.SkipMonitoring {
@@ -3812,8 +3826,20 @@ func copyFailoverRetryAfter(c *gin.Context, headers http.Header) {
 	}
 }
 
+func sanitizeExhaustedUpstream401(c *gin.Context, streamStarted bool) {
+	if c == nil || c.Writer == nil || streamStarted || c.Writer.Written() {
+		return
+	}
+	c.Writer.Header().Del("WWW-Authenticate")
+	c.Writer.Header().Del("Retry-After")
+	c.Header("X-Should-Retry", "false")
+}
+
 // handleFailoverExhaustedSimple 简化版本，用于没有响应体的情况
 func (h *OpenAIGatewayHandler) handleFailoverExhaustedSimple(c *gin.Context, statusCode int, streamStarted bool) {
+	if statusCode == http.StatusUnauthorized {
+		sanitizeExhaustedUpstream401(c, streamStarted)
+	}
 	status, errType, errMsg := h.mapUpstreamError(statusCode)
 	service.SetOpsUpstreamError(c, statusCode, errMsg, "")
 	h.handleStreamingAwareError(c, status, errType, errMsg, streamStarted)

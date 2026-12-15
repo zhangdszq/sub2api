@@ -1825,11 +1825,28 @@ func (s *GeminiMessagesCompatService) writeGeminiNativeUpstreamError(c *gin.Cont
 	respBody = unwrapIfNeeded(isOAuth, respBody)
 	upstreamMsg := s.recordGeminiNativeUpstreamError(c, account, resp.StatusCode, respBody, requestID)
 
+	MarkResponseCommitted(c)
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+		c.JSON(http.StatusBadGateway, gin.H{
+			"error": gin.H{
+				"code":    http.StatusBadGateway,
+				"message": "Upstream authentication failed",
+				"status":  "UNAVAILABLE",
+			},
+		})
+		if upstreamMsg == "" {
+			return fmt.Errorf("gemini upstream error: %d", resp.StatusCode)
+		}
+		return fmt.Errorf("gemini upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
+	}
+
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	MarkResponseCommitted(c)
 	c.Data(resp.StatusCode, contentType, respBody)
 	if upstreamMsg == "" {
 		return fmt.Errorf("gemini upstream error: %d", resp.StatusCode)

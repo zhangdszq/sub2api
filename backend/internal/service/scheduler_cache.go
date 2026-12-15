@@ -22,11 +22,14 @@ var (
 	ErrSchedulerGroupLifecycleLeaseLost    = errors.New("scheduler group lifecycle lease lost")
 )
 
-// SchedulerBucketWriteToken fences a snapshot writer to one bucket epoch.
-// Tokens must be captured before any database load or queued rebuild work.
+// SchedulerBucketWriteToken fences a snapshot writer to one bucket epoch and
+// pre-reserved publication sequence. Tokens must be captured before any
+// database load or queued rebuild work so stale snapshots cannot overwrite a
+// newer publication.
 type SchedulerBucketWriteToken struct {
-	Bucket SchedulerBucket
-	Epoch  int64
+	Bucket  SchedulerBucket
+	Epoch   int64
+	Version int64
 }
 
 func (t SchedulerBucketWriteToken) ValidFor(bucket SchedulerBucket) bool {

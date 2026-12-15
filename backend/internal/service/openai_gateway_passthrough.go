@@ -395,7 +395,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying passthrough request after %s (account: %s)", reason, account.Name)
 				continue
 			}
-			if !agentTaskRecoveryTried && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, probeBody) {
+			if !agentTaskRecoveryTried && !managedRelay(account) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, probeBody) {
 				agentTaskRecoveryTried = true
 				expectedTaskID := account.GetCredential("task_id")
 				if recoveryErr := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); recoveryErr != nil {
@@ -741,6 +741,12 @@ func stripOpenAILegacyResponsesBeta(headers http.Header) {
 }
 
 func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, responseBody []byte) bool {
+	// An authoritative HTTP 401 from a managed regional relay always indicates
+	// relay credential rejection and must enter failover/auth-hold regardless of
+	// body heuristics such as cyber_policy or context-window patterns.
+	if statusCode == http.StatusUnauthorized && managedRelay(account) {
+		return true
+	}
 	if hit, _, _ := detectOpenAICyberPolicy(responseBody); hit {
 		return false
 	}
@@ -988,30 +994,36 @@ func writeOpenAIPassthroughStructuredErrorEnvelope(
 	}
 	upstreamAuthFailure := downstreamStatus == http.StatusUnauthorized ||
 		(len(upstreamStatus) > 0 && upstreamStatus[0] == http.StatusUnauthorized)
-	if downstreamStatus == http.StatusUnauthorized {
+	if upstreamAuthFailure {
 		downstreamStatus = http.StatusBadGateway
 	}
-	errType := openAIPassthroughClientErrorField(account, gjson.GetBytes(body, "error.type"))
-	if errType == "" {
-		errType = fallbackType
-	}
-	if errType == "" {
-		errType = "upstream_error"
-	}
+	errType := "upstream_error"
 	errorPayload := gin.H{"type": errType}
-	code := openAIPassthroughClientErrorCode(account, body)
-	if code != "" {
-		errorPayload["code"] = code
-	}
-	if param := openAIPassthroughClientErrorField(account, gjson.GetBytes(body, "error.param")); param != "" {
-		errorPayload["param"] = param
-	}
-	message := sanitizeOpenAIPassthroughClientErrorText(account, upstreamMsg)
-	if message == "" {
-		message = fallbackMessage
-	}
-	if message == "" {
-		message = "Upstream request failed"
+	code := ""
+	message := "Upstream authentication failed"
+	if !upstreamAuthFailure {
+		errType = openAIPassthroughClientErrorField(account, gjson.GetBytes(body, "error.type"))
+		if errType == "" {
+			errType = fallbackType
+		}
+		if errType == "" {
+			errType = "upstream_error"
+		}
+		errorPayload = gin.H{"type": errType}
+		code = openAIPassthroughClientErrorCode(account, body)
+		if code != "" {
+			errorPayload["code"] = code
+		}
+		if param := openAIPassthroughClientErrorField(account, gjson.GetBytes(body, "error.param")); param != "" {
+			errorPayload["param"] = param
+		}
+		message = sanitizeOpenAIPassthroughClientErrorText(account, upstreamMsg)
+		if message == "" {
+			message = fallbackMessage
+		}
+		if message == "" {
+			message = "Upstream request failed"
+		}
 	}
 	errorPayload["message"] = message
 

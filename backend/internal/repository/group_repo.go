@@ -102,10 +102,12 @@ func lockAccountsForGroupMutation(ctx context.Context, exec sqlExecutor, account
 }
 
 // lockGroupAccountsForGroupMutation locks all live parent accounts currently
-// bound to groupID in deterministic ID order before bulk junction-table writes.
-func lockGroupAccountsForGroupMutation(ctx context.Context, exec sqlExecutor, groupID int64) error {
+// bound to groupID in deterministic ID order before bulk junction-table writes
+// and returns the exact locked account IDs so callers can restrict DML to the
+// prelocked set under PostgreSQL READ COMMITTED.
+func lockGroupAccountsForGroupMutation(ctx context.Context, exec sqlExecutor, groupID int64) ([]int64, error) {
 	if groupID <= 0 {
-		return nil
+		return nil, nil
 	}
 	rows, err := exec.QueryContext(ctx, `/* account_group_group_accounts_lock */
 		SELECT id FROM accounts
@@ -114,12 +116,21 @@ func lockGroupAccountsForGroupMutation(ctx context.Context, exec sqlExecutor, gr
 		ORDER BY id
 		FOR NO KEY UPDATE`, groupID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	var accountIDs []int64
 	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		accountIDs = append(accountIDs, id)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return accountIDs, nil
 }
 
 func NewGroupRepository(client *dbent.Client, sqlDB *sql.DB) service.GroupRepository {
@@ -284,29 +295,51 @@ func (r *groupRepository) CreateFromSource(ctx context.Context, groupIn *service
 	if err := createGroupRecord(ctx, txClient, groupIn); err != nil {
 		return err
 	}
-	if err := lockGroupAccountsForGroupMutation(ctx, txClient, sourceGroupID); err != nil {
-		return err
-	}
-	result, err := txClient.ExecContext(
-		ctx,
-		`INSERT INTO account_groups (account_id, group_id, priority, created_at)
-		 SELECT ag.account_id, $2, ag.priority, NOW()
-		 FROM account_groups ag
-		 JOIN accounts a ON a.id = ag.account_id
-		 WHERE ag.group_id = $1
-		   AND a.deleted_at IS NULL
-		   AND (NOT $3 OR a.type <> $4)
-		 ON CONFLICT (account_id, group_id) DO NOTHING`,
-		sourceGroupID,
-		groupIn.ID,
-		groupIn.RequireOAuthOnly,
-		service.AccountTypeAPIKey,
-	)
+	// Follow global lock order (groups -> accounts -> account_groups) and pin
+	// the bulk INSERT to the exact prelocked account IDs so a concurrent insert
+	// into sourceGroupID under READ COMMITTED cannot cause out-of-order parent
+	// trigger updates.
+	srcRows, err := txClient.QueryContext(ctx, `/* account_group_source_group_lock */
+		SELECT id FROM groups WHERE id = $1 FOR SHARE`, sourceGroupID)
 	if err != nil {
 		return err
 	}
-	if count, countErr := result.RowsAffected(); countErr == nil {
-		groupIn.AccountCount = count
+	for srcRows.Next() {
+	}
+	if closeErr := srcRows.Close(); closeErr != nil {
+		return closeErr
+	}
+	if err := srcRows.Err(); err != nil {
+		return err
+	}
+	lockedAccountIDs, err := lockGroupAccountsForGroupMutation(ctx, txClient, sourceGroupID)
+	if err != nil {
+		return err
+	}
+	if len(lockedAccountIDs) > 0 {
+		result, err := txClient.ExecContext(
+			ctx,
+			`INSERT INTO account_groups (account_id, group_id, priority, created_at)
+			 SELECT ag.account_id, $2, ag.priority, NOW()
+			 FROM account_groups ag
+			 JOIN accounts a ON a.id = ag.account_id
+			 WHERE ag.group_id = $1
+			   AND ag.account_id = ANY($5)
+			   AND a.deleted_at IS NULL
+			   AND (NOT $3 OR a.type <> $4)
+			 ON CONFLICT (account_id, group_id) DO NOTHING`,
+			sourceGroupID,
+			groupIn.ID,
+			groupIn.RequireOAuthOnly,
+			service.AccountTypeAPIKey,
+			pq.Array(lockedAccountIDs),
+		)
+		if err != nil {
+			return err
+		}
+		if count, countErr := result.RowsAffected(); countErr == nil {
+			groupIn.AccountCount = count
+		}
 	}
 	if err := enqueueSchedulerOutbox(ctx, txClient, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
 		return err
@@ -923,9 +956,12 @@ func (r *groupRepository) DeleteAccountGroupsByGroupID(ctx context.Context, grou
 		defer func() { _ = tx.Rollback() }()
 		exec = tx.Client()
 	}
-	// Follow global lock order: groups -> accounts -> account_groups.
-	rows, err := exec.QueryContext(ctx, `/* account_group_live_group_lock */
-		SELECT id FROM groups WHERE id = $1 AND deleted_at IS NULL FOR SHARE`, groupID)
+	// Follow global lock order: groups (exclusive FOR UPDATE) -> accounts ->
+	// account_groups. Exclusive FOR UPDATE on the group prevents concurrent
+	// FOR SHARE binders from adding new accounts to this group between
+	// parent-account locking and the bulk DELETE under READ COMMITTED.
+	rows, err := exec.QueryContext(ctx, `/* account_group_clear_group_lock */
+		SELECT id FROM groups WHERE id = $1 FOR UPDATE`, groupID)
 	if err != nil {
 		return 0, err
 	}
@@ -937,7 +973,7 @@ func (r *groupRepository) DeleteAccountGroupsByGroupID(ctx context.Context, grou
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	if err := lockGroupAccountsForGroupMutation(ctx, exec, groupID); err != nil {
+	if _, err := lockGroupAccountsForGroupMutation(ctx, exec, groupID); err != nil {
 		return 0, err
 	}
 	res, err := exec.ExecContext(ctx, "DELETE FROM account_groups WHERE group_id = $1", groupID)
@@ -1052,7 +1088,7 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 	}
 
 	// 3. Lock affected parent accounts in deterministic ID order, then delete account_groups join rows.
-	if err := lockGroupAccountsForGroupMutation(ctx, exec, id); err != nil {
+	if _, err := lockGroupAccountsForGroupMutation(ctx, exec, id); err != nil {
 		return nil, err
 	}
 	if _, err := exec.ExecContext(ctx, "DELETE FROM account_groups WHERE group_id = $1", id); err != nil {

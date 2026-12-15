@@ -1406,6 +1406,18 @@ func writeGrokMediaResponse(c *gin.Context, resp *http.Response, body []byte, fi
 	if c == nil || resp == nil {
 		return
 	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+		c.JSON(http.StatusBadGateway, gin.H{
+			"error": gin.H{
+				"type":    "upstream_error",
+				"message": "Upstream authentication failed",
+			},
+		})
+		return
+	}
 	writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, filter)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -346,4 +347,153 @@ func TestAnthropicPoolModeManagedRelay401ExcludesAccountAtFailoverLoopBoundary(t
 	_, excluded := state.FailedAccountIDs[relay.ID]
 	require.True(t, excluded, "failover loop must immediately exclude managed relay after 401")
 	require.Equal(t, 1, state.SwitchCount, "failover loop must charge an account switch")
+}
+
+func TestExhaustedFailover401SanitizesHeadersAndMasksAuthBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secretBody := []byte(`{"error":{"type":"authentication_error","code":"invalid_api_key","message":"secret-upstream-key-rejected"}}`)
+	upstreamHeaders := http.Header{
+		"Retry-After":      []string{"10"},
+		"Www-Authenticate": []string{"Bearer realm=\"upstream\""},
+	}
+	code503 := http.StatusServiceUnavailable
+	code401 := http.StatusUnauthorized
+
+	newRuleSvc := func(rules []*model.ErrorPassthroughRule) *service.ErrorPassthroughService {
+		if len(rules) == 0 {
+			return nil
+		}
+		return service.NewErrorPassthroughService(&errorPassthroughRepoStub{rules: rules}, nil)
+	}
+
+	cases := []struct {
+		name         string
+		statusCode   int
+		rules        []*model.ErrorPassthroughRule
+		expectCustom string
+	}{
+		{
+			name:       "default_401_no_rule",
+			statusCode: http.StatusUnauthorized,
+		},
+		{
+			name:       "passthrough_code_and_body_401",
+			statusCode: http.StatusUnauthorized,
+			rules: []*model.ErrorPassthroughRule{{
+				ID: 1, Name: "pass-401", Enabled: true, Priority: 1,
+				ErrorCodes:      []int{http.StatusUnauthorized},
+				Platforms:       []string{service.PlatformOpenAI, service.PlatformGemini},
+				PassthroughCode: true,
+				PassthroughBody: true,
+			}},
+		},
+		{
+			name:       "mapped_503_with_body_passthrough_from_401",
+			statusCode: http.StatusUnauthorized,
+			rules: []*model.ErrorPassthroughRule{{
+				ID: 2, Name: "map-401-to-503", Enabled: true, Priority: 1,
+				ErrorCodes:      []int{http.StatusUnauthorized},
+				Platforms:       []string{service.PlatformOpenAI, service.PlatformGemini},
+				PassthroughCode: false,
+				ResponseCode:    &code503,
+				PassthroughBody: true,
+			}},
+		},
+		{
+			name:       "rule_mapping_500_to_401_is_clamped_to_502",
+			statusCode: http.StatusInternalServerError,
+			rules: []*model.ErrorPassthroughRule{{
+				ID: 3, Name: "map-500-to-401", Enabled: true, Priority: 1,
+				ErrorCodes:      []int{http.StatusInternalServerError},
+				Platforms:       []string{service.PlatformOpenAI, service.PlatformGemini},
+				PassthroughCode: false,
+				ResponseCode:    &code401,
+				PassthroughBody: false,
+			}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("openai_"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			h := &OpenAIGatewayHandler{errorPassthroughService: newRuleSvc(tc.rules)}
+			h.handleFailoverExhausted(c, &service.UpstreamFailoverError{
+				StatusCode:      tc.statusCode,
+				ResponseBody:    secretBody,
+				ResponseHeaders: upstreamHeaders.Clone(),
+			}, false)
+
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+			require.Empty(t, rec.Header().Get("Retry-After"))
+			require.Empty(t, rec.Header().Get("WWW-Authenticate"))
+			if tc.statusCode == http.StatusUnauthorized {
+				require.NotContains(t, rec.Body.String(), "secret-upstream-key-rejected")
+			}
+		})
+
+		t.Run("openai_anthropic_"+tc.name, func(t *testing.T) {
+			if tc.statusCode != http.StatusUnauthorized {
+				return
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			h := &OpenAIGatewayHandler{errorPassthroughService: newRuleSvc(tc.rules)}
+			h.handleAnthropicFailoverExhausted(c, &service.UpstreamFailoverError{
+				StatusCode:      tc.statusCode,
+				ResponseBody:    secretBody,
+				ResponseHeaders: upstreamHeaders.Clone(),
+			}, false)
+
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+			require.Empty(t, rec.Header().Get("Retry-After"))
+			require.Empty(t, rec.Header().Get("WWW-Authenticate"))
+			require.NotContains(t, rec.Body.String(), "secret-upstream-key-rejected")
+		})
+
+		t.Run("gateway_openai_"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			h := &GatewayHandler{errorPassthroughService: newRuleSvc(tc.rules)}
+			h.handleFailoverExhausted(c, &service.UpstreamFailoverError{
+				StatusCode:      tc.statusCode,
+				ResponseBody:    secretBody,
+				ResponseHeaders: upstreamHeaders.Clone(),
+			}, service.PlatformOpenAI, false)
+
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+			require.Empty(t, rec.Header().Get("Retry-After"))
+			require.Empty(t, rec.Header().Get("WWW-Authenticate"))
+			if tc.statusCode == http.StatusUnauthorized {
+				require.NotContains(t, rec.Body.String(), "secret-upstream-key-rejected")
+			}
+		})
+
+		t.Run("gemini_"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:generateContent", nil)
+			h := &GatewayHandler{errorPassthroughService: newRuleSvc(tc.rules)}
+			h.handleGeminiCachedContentFailoverExhausted(c, &service.UpstreamFailoverError{
+				StatusCode:               tc.statusCode,
+				ResponseBody:             secretBody,
+				ResponseHeaders:          upstreamHeaders.Clone(),
+				BoundUpstreamPassthrough: tc.statusCode == http.StatusUnauthorized,
+			})
+
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+			require.Empty(t, rec.Header().Get("Retry-After"))
+			require.Empty(t, rec.Header().Get("WWW-Authenticate"))
+			if tc.statusCode == http.StatusUnauthorized {
+				require.NotContains(t, rec.Body.String(), "secret-upstream-key-rejected")
+			}
+		})
+	}
 }

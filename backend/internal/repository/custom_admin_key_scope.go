@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.PaginationParams, platform, kind, status, search string, groupID int64) ([]service.Account, int64, error) {
@@ -187,6 +188,38 @@ func (r *accountRepository) scopedAdminBindGroups(ctx context.Context, accountID
 	if dbent.TxFromContext(ctx) == nil {
 		return fmt.Errorf("受限分组写入需要数据库事务")
 	}
+	// Follow global lock order (groups -> accounts -> account_groups): lock every
+	// target group FOR SHARE before locking the parent account so a concurrent
+	// removal cannot force a second group lock after acquiring the account lock.
+	liveGroups := make(map[int64]bool, len(groupIDs))
+	if len(groupIDs) > 0 {
+		rows, err := r.client.QueryContext(ctx, `/* account_group_live_group_lock */
+			SELECT id, deleted_at IS NULL FROM groups
+			WHERE id = ANY($1)
+			ORDER BY id
+			FOR SHARE`, pq.Array(groupIDs))
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			var live bool
+			if scanErr := rows.Scan(&id, &live); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			liveGroups[id] = live
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return closeErr
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	if err := lockAccountsForGroupMutation(ctx, r.client, []int64{accountID}); err != nil {
+		return err
+	}
 	existing, err := r.loadAccountGroupIDs(ctx, accountID)
 	if err != nil {
 		return err
@@ -195,24 +228,10 @@ func (r *accountRepository) scopedAdminBindGroups(ctx context.Context, accountID
 	if len(added) == 0 && len(removed) == 0 {
 		return nil
 	}
-	if err := lockLiveGroups(ctx, r.client, added); err != nil {
-		return err
-	}
-	if err := lockAccountsForGroupMutation(ctx, r.client, []int64{accountID}); err != nil {
-		return err
-	}
-	// Re-read current bindings under the parent account lock so concurrent group
-	// writers cannot leave stale diffs.
-	existing, err = r.loadAccountGroupIDs(ctx, accountID)
-	if err != nil {
-		return err
-	}
-	added, removed = diffScopedAdminGroups(existing, groupIDs)
-	if len(added) == 0 && len(removed) == 0 {
-		return nil
-	}
-	if err := lockLiveGroups(ctx, r.client, added); err != nil {
-		return err
+	for _, id := range added {
+		if !liveGroups[id] {
+			return service.ErrGroupNotFound
+		}
 	}
 	if len(removed) > 0 {
 		if _, err := r.client.AccountGroup.Delete().Where(dbaccountgroup.AccountIDEQ(accountID), dbaccountgroup.GroupIDIn(removed...)).Exec(ctx); err != nil {

@@ -97,14 +97,18 @@ return updated
 // setSchedulerAccountIfNewerScript atomically publishes full + metadata account
 // records only when the candidate publication token ("%020d:%020d" of
 // relay_cache_ver and updated_at_nano) is >= the current token stored for the
-// account (while both full and meta payloads still exist). Returns:
+// account. Stale candidates are rejected unconditionally whenever a newer
+// version token survives (even after partial payload eviction) so an older
+// snapshot can never roll back a hold or recovery; missing payloads are
+// repopulated from authoritative PostgreSQL or a newer write.
+// Returns:
 //   - 0 if skipped because a strictly newer version is already cached
 //   - 1 if written and no previous metadata existed
 //   - previous metadata string if written and replaced an existing metadata key
 var setSchedulerAccountIfNewerScript = redis.NewScript(`
 local candidate = ARGV[3]
 local current = redis.call('GET', KEYS[3])
-if current ~= false and candidate < current and redis.call('EXISTS', KEYS[1]) == 1 and redis.call('EXISTS', KEYS[2]) == 1 then
+if current ~= false and candidate < current then
     return 0
 end
 local prevMeta = redis.call('GET', KEYS[2])
@@ -119,25 +123,60 @@ return prevMeta
 
 var (
 	// epoch 标识 bucket writer 的代际，retired key 是持久退休标记。
-	// Capture、allocate、activate 都在 Lua 内同时校验两者：-1 表示已退休，-2 表示 epoch 无效或与 token 代际不匹配；
-	// allocate 与 activate 的双重校验可拦截快照写入期间发生的 Retire。
-	// Retire 仅在首次退休时推进 epoch，Reopen 只清除标记并沿用该代际，因此重复调用保持幂等。
+	// Capture 在读库前就预分配单调快照版本号（KEYS[3]），防止延迟的旧读库覆盖更新的快照（如中继恢复后重新入桶）；
+	// validate 与 activate 双重校验退休标记、epoch 与激活版本。
+	// Retire 仅在首次退休时推进 epoch，Reopen 在真正从 retired 恢复时推进版本、已打开时幂等返回当前 (epoch, version)。
 	captureBucketWriteTokenScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[2]) == 1 then
+    return {-1, 0}
+end
+
+local currentEpoch = redis.call('GET', KEYS[1])
+local parsedEpoch
+if currentEpoch == false then
+    redis.call('SET', KEYS[1], '1')
+    parsedEpoch = 1
+else
+    parsedEpoch = tonumber(currentEpoch)
+    if parsedEpoch == nil or parsedEpoch < 1 then
+        return {-2, 0}
+    end
+end
+
+local version = redis.call('INCR', KEYS[3])
+local currentActive = tonumber(redis.call('GET', KEYS[4]))
+if currentActive ~= nil and version <= currentActive then
+    version = currentActive + 1
+    redis.call('SET', KEYS[3], tostring(version))
+end
+return {parsedEpoch, version}
+`)
+
+	validateBucketWriteTokenScript = redis.NewScript(`
 if redis.call('EXISTS', KEYS[2]) == 1 then
     return -1
 end
 
-local currentEpoch = redis.call('GET', KEYS[1])
-if currentEpoch == false then
-    redis.call('SET', KEYS[1], '1')
-    return 1
-end
-
-local parsedEpoch = tonumber(currentEpoch)
-if parsedEpoch == nil or parsedEpoch < 1 then
+local currentEpoch = tonumber(redis.call('GET', KEYS[1]))
+local expectedEpoch = tonumber(ARGV[1])
+if currentEpoch == nil or expectedEpoch == nil or currentEpoch ~= expectedEpoch then
     return -2
 end
-return parsedEpoch
+
+local candidateVersion = tonumber(ARGV[2])
+if candidateVersion == nil or candidateVersion < 1 then
+    return -2
+end
+
+local currentActive = redis.call('GET', KEYS[3])
+if currentActive ~= false then
+    local curVersion = tonumber(currentActive)
+    if curVersion and candidateVersion <= curVersion then
+        return -2
+    end
+end
+
+return candidateVersion
 `)
 
 	allocateSnapshotVersionScript = redis.NewScript(`
@@ -151,7 +190,13 @@ if currentEpoch == nil or expectedEpoch == nil or currentEpoch ~= expectedEpoch 
     return -2
 end
 
-return redis.call('INCR', KEYS[3])
+local version = redis.call('INCR', KEYS[3])
+local currentActive = tonumber(redis.call('GET', KEYS[4]))
+if currentActive ~= nil and version <= currentActive then
+    version = currentActive + 1
+    redis.call('SET', KEYS[3], tostring(version))
+end
+return version
 `)
 
 	retireBucketScript = redis.NewScript(`
@@ -257,9 +302,11 @@ local newVersion = tonumber(ARGV[1])
 
 if currentActive ~= false then
 	local curVersion = tonumber(currentActive)
-	if curVersion and newVersion < curVersion then
-		redis.call('DEL', KEYS[4])
-		return 0
+	if curVersion and newVersion <= curVersion then
+		if currentActive ~= ARGV[1] then
+			redis.call('DEL', KEYS[4])
+		end
+		return -2
 	end
 end
 
@@ -718,17 +765,22 @@ func schedulerCacheOptionalString(value any) (string, error) {
 }
 
 func (c *schedulerCache) CaptureBucketWriteToken(ctx context.Context, bucket service.SchedulerBucket) (service.SchedulerBucketWriteToken, error) {
-	result, err := captureBucketWriteTokenScript.Run(ctx, c.rdb, []string{
+	values, err := captureBucketWriteTokenScript.Run(ctx, c.rdb, []string{
 		schedulerBucketKey(schedulerEpochPrefix, bucket),
 		schedulerBucketKey(schedulerRetiredPrefix, bucket),
-	}).Int64()
+		schedulerBucketKey(schedulerVersionPrefix, bucket),
+		schedulerBucketKey(schedulerActivePrefix, bucket),
+	}).Int64Slice()
 	if err != nil {
 		return service.SchedulerBucketWriteToken{}, err
 	}
-	if err := schedulerBucketWriteResultError(result, bucket); err != nil {
+	if len(values) < 2 {
+		return service.SchedulerBucketWriteToken{}, fmt.Errorf("capture scheduler bucket write token returned invalid response for %s", bucket.String())
+	}
+	if err := schedulerBucketWriteResultError(values[0], bucket); err != nil {
 		return service.SchedulerBucketWriteToken{}, err
 	}
-	return service.SchedulerBucketWriteToken{Bucket: bucket, Epoch: result}, nil
+	return service.SchedulerBucketWriteToken{Bucket: bucket, Epoch: values[0], Version: values[1]}, nil
 }
 
 func (c *schedulerCache) RetireBucket(ctx context.Context, bucket service.SchedulerBucket) error {
@@ -765,6 +817,32 @@ func (c *schedulerCache) ReopenBucket(ctx context.Context, bucket service.Schedu
 		return service.SchedulerBucketWriteToken{}, err
 	}
 	return service.SchedulerBucketWriteToken{Bucket: bucket, Epoch: result}, nil
+}
+
+// ReserveBucketWriteVersion pre-reserves a monotonic publication version for an
+// existing epoch-only token (such as one returned by ReopenBucket) before the
+// caller reads PostgreSQL, ensuring stale reads cannot overwrite newer publishes.
+func (c *schedulerCache) ReserveBucketWriteVersion(ctx context.Context, bucket service.SchedulerBucket, token service.SchedulerBucketWriteToken) (service.SchedulerBucketWriteToken, error) {
+	if !token.ValidFor(bucket) {
+		return service.SchedulerBucketWriteToken{}, fmt.Errorf("%w: bucket=%s", service.ErrSchedulerBucketWriteFenced, bucket.String())
+	}
+	if token.Version > 0 {
+		return token, nil
+	}
+	result, err := allocateSnapshotVersionScript.Run(ctx, c.rdb, []string{
+		schedulerBucketKey(schedulerEpochPrefix, bucket),
+		schedulerBucketKey(schedulerRetiredPrefix, bucket),
+		schedulerBucketKey(schedulerVersionPrefix, bucket),
+		schedulerBucketKey(schedulerActivePrefix, bucket),
+	}, token.Epoch).Int64()
+	if err != nil {
+		return service.SchedulerBucketWriteToken{}, err
+	}
+	if err := schedulerBucketWriteResultError(result, bucket); err != nil {
+		return service.SchedulerBucketWriteToken{}, err
+	}
+	token.Version = result
+	return token, nil
 }
 
 func (c *schedulerCache) TryAcquireGroupLifecycleLease(ctx context.Context, groupID int64, ttl time.Duration) (service.SchedulerGroupLifecycleLease, bool, error) {
@@ -873,10 +951,25 @@ func (c *schedulerCache) SetSnapshotByAccountIDs(ctx context.Context, bucket ser
 }
 
 func (c *schedulerCache) allocateSnapshotVersion(ctx context.Context, bucket service.SchedulerBucket, token service.SchedulerBucketWriteToken) (string, error) {
+	if token.Version > 0 {
+		result, err := validateBucketWriteTokenScript.Run(ctx, c.rdb, []string{
+			schedulerBucketKey(schedulerEpochPrefix, bucket),
+			schedulerBucketKey(schedulerRetiredPrefix, bucket),
+			schedulerBucketKey(schedulerActivePrefix, bucket),
+		}, token.Epoch, token.Version).Int64()
+		if err != nil {
+			return "", err
+		}
+		if err := schedulerBucketWriteResultError(result, bucket); err != nil {
+			return "", err
+		}
+		return strconv.FormatInt(result, 10), nil
+	}
 	result, err := allocateSnapshotVersionScript.Run(ctx, c.rdb, []string{
 		schedulerBucketKey(schedulerEpochPrefix, bucket),
 		schedulerBucketKey(schedulerRetiredPrefix, bucket),
 		schedulerBucketKey(schedulerVersionPrefix, bucket),
+		schedulerBucketKey(schedulerActivePrefix, bucket),
 	}, token.Epoch).Int64()
 	if err != nil {
 		return "", err

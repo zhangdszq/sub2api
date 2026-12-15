@@ -2062,6 +2062,9 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 		return
 	}
 
+	if statusCode == http.StatusUnauthorized {
+		sanitizeExhaustedUpstream401(c, streamStarted)
+	}
 	// 先检查透传规则
 	if h.errorPassthroughService != nil && len(responseBody) > 0 {
 		if rule := h.errorPassthroughService.MatchRule(platform, statusCode, responseBody); rule != nil {
@@ -2072,12 +2075,15 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 			}
 			if statusCode == http.StatusUnauthorized || respCode == http.StatusUnauthorized {
 				respCode = http.StatusBadGateway
+				sanitizeExhaustedUpstream401(c, streamStarted)
 			}
 
 			// 确定响应消息
 			msg := service.ExtractUpstreamErrorMessage(responseBody)
 			if !rule.PassthroughBody && rule.CustomMessage != nil {
 				msg = *rule.CustomMessage
+			} else if statusCode == http.StatusUnauthorized {
+				msg = "Upstream authentication failed"
 			}
 
 			if rule.SkipMonitoring {
@@ -2100,6 +2106,9 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 
 // handleFailoverExhaustedSimple 简化版本，用于没有响应体的情况
 func (h *GatewayHandler) handleFailoverExhaustedSimple(c *gin.Context, statusCode int, streamStarted bool) {
+	if statusCode == http.StatusUnauthorized {
+		sanitizeExhaustedUpstream401(c, streamStarted)
+	}
 	status, errType, errMsg := h.mapUpstreamError(statusCode)
 	service.SetOpsUpstreamError(c, statusCode, errMsg, "")
 	h.handleStreamingAwareError(c, status, errType, errMsg, streamStarted)

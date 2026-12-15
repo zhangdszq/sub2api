@@ -95,6 +95,23 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 			s.handleUpstreamError(ctx, prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, 0, "", false)
 		}
 
+		// Upstream auth failures must never be exposed as HTTP 401 to downstream callers.
+		if resp.StatusCode == http.StatusUnauthorized {
+			c.Writer.Header().Del("WWW-Authenticate")
+			c.Writer.Header().Del("Retry-After")
+			c.Header("X-Should-Retry", "false")
+			c.JSON(http.StatusBadGateway, gin.H{
+				"type": "error",
+				"error": gin.H{
+					"type":    "upstream_error",
+					"message": "Upstream authentication failed",
+				},
+			})
+			return &ForwardResult{
+				Model: originalModel,
+			}, nil
+		}
+
 		// 透传上游错误
 		c.Header("Content-Type", resp.Header.Get("Content-Type"))
 		c.Status(resp.StatusCode)
