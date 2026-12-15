@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -221,14 +222,124 @@ func TestProLoadUntrackedAccountsUseUsageOnly(t *testing.T) {
 func TestProLoadStickyAndWaitDoNotAdvanceAdmission(t *testing.T) {
 	svc := &GatewayService{}
 	a := proTestAccount(1)
-	svc.recordGatewaySelection(context.Background(), &a, true)
+	svc.recordGatewaySelection(context.Background(), &a, selectionAdmission)
 	before := svc.selectionFreshness.entries[1]
 	require.False(t, before.proAdmission.IsZero())
-	svc.recordGatewaySelection(context.WithValue(context.Background(), relayStickyKey{}, a.ID), &a, true)
-	svc.recordGatewaySelection(context.Background(), &a, false)
+	svc.recordGatewaySelection(context.WithValue(context.Background(), relayStickyKey{}, a.ID), &a, selectionAdmission)
+	svc.recordGatewaySelection(context.WithValue(context.Background(), relayStickyKey{}, a.ID), &a, selectionQueued)
+	require.True(t, svc.selectionFreshness.entries[1].proQueued.IsZero())
+	svc.recordGatewaySelection(context.Background(), &a, selectionQueued)
 	after := svc.selectionFreshness.entries[1]
 	require.True(t, after.at.After(before.at))
 	require.Equal(t, before.proAdmission, after.proAdmission)
+	require.Equal(t, after.at, after.proQueued)
+}
+
+func TestProLoadWaitPlanRotation(t *testing.T) {
+	for _, path := range []string{"fallback", "routed", "legacy"} {
+		for _, uneven := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/uneven-active=%t", path, uneven), func(t *testing.T) {
+				const model = "claude-sonnet-5-5"
+				a := []Account{proTestAccount(1), proTestAccount(2), proTestAccount(3)}
+				g := &Group{ID: 12, Platform: PlatformAnthropic, Status: StatusActive, Hydrated: true}
+				limit := 100
+				if path == "routed" {
+					g.ModelRoutingEnabled = true
+					g.ModelRouting = map[string][]int64{model: {1, 2, 3}}
+					limit = 3
+				}
+				loads := make(map[int64]*AccountLoadInfo)
+				snap := proTestSnapshot()
+				for i := range a {
+					id := a[i].ID
+					a[i].AccountGroups = []AccountGroup{{GroupID: g.ID, AccountID: id}}
+					// Routed queues are reached after a slot race on a stale load
+					// snapshot. The ordinary fallback sees a fully occupied pool.
+					loads[id] = &AccountLoadInfo{AccountID: id}
+					if path != "routed" {
+						loads[id].LoadRate = 100
+					}
+					if uneven {
+						v := snap.accounts[id]
+						v.active = 2 - i
+						snap.accounts[id] = v
+					}
+				}
+				acquire := map[int64]bool{1: false, 2: false, 3: false}
+				svc, _ := newCapacitySchedulingService(a, g, loads, acquire, nil)
+				cfg := &svc.cfg.Gateway.Scheduling
+				cfg.LoadBatchEnabled = path != "legacy"
+				cfg.FallbackSelectionMode = "last_used"
+				cfg.FallbackMaxWaiting = 100
+				cfg.StickySessionMaxWaiting = 3
+				svc.proLoad.latest = snap
+				var got []int64
+				for i := 0; i < 6; i++ {
+					if i == 2 {
+						// A successful refresh must not reset the queue cursor.
+						svc.proLoad.latest = &proLoadSnapshot{at: time.Now(), accounts: snap.accounts}
+					}
+					result, err := svc.SelectAccountWithLoadAwareness(context.Background(), &g.ID, fmt.Sprintf("wait-%d", i), model, nil, "", 0)
+					require.NoError(t, err)
+					require.False(t, result.Acquired)
+					require.False(t, result.StickyHonored)
+					require.NotNil(t, result.WaitPlan)
+					defer result.WaitPlan.Release()
+					require.Equal(t, limit, result.WaitPlan.MaxWaiting)
+					got = append(got, result.WaitPlan.AccountID)
+					require.True(t, svc.selectionFreshness.entries[result.Account.ID].proAdmission.IsZero())
+					require.Empty(t, svc.selectionFreshness.pending)
+				}
+				require.ElementsMatch(t, []int64{1, 2, 3}, got[:3], "queue choices %v", got)
+				require.Equal(t, got[:3], got[3:])
+				if !uneven {
+					// Move past the cached full-pool observation without a sleep.
+					svc.concurrencyService.SetAccountLoadBatchCacheTTL(0)
+					for id, load := range loads {
+						acquire[id], load.LoadRate = true, 0
+					}
+					var recovered []int64
+					for i := 0; i < 3; i++ {
+						result, err := svc.SelectAccountWithLoadAwareness(context.Background(), &g.ID, fmt.Sprintf("ready-%d", i), model, nil, "", 0)
+						require.NoError(t, err)
+						require.True(t, result.Acquired)
+						result.ReleaseFunc()
+						recovered = append(recovered, result.Account.ID)
+					}
+					require.ElementsMatch(t, []int64{1, 2, 3}, recovered)
+				}
+			})
+		}
+	}
+}
+
+func TestProLoadQueueRotationScope(t *testing.T) {
+	a := []Account{proTestAccount(1), proTestAccount(2), proTestAccount(3), proTestAccount(4)}
+	a[2].Priority, a[3].Priority = 80, 80
+	svc := &GatewayService{}
+	snap := proTestSnapshot()
+	snap.accounts[1] = proLoad{idle: time.Minute, active: 3}
+	snap.accounts[4] = proLoad{idle: time.Minute}
+	svc.proLoad.latest = snap
+	items := []accountWithLoad{{account: &a[0]}, {account: &a[1]}, {account: &a[2]}, {account: &a[3]}}
+	choose := func(mayQueue bool) int64 {
+		order := svc.newSchedulingOrder(items, "", schedulingOrderOptions{mayQueue: mayQueue})
+		defer order.close()
+		return order.next().account.ID
+	}
+	svc.recordGatewaySelection(context.Background(), &a[1], selectionAdmission)
+	require.EqualValues(t, 2, choose(true), "legacy path without waiters still compares active sessions first")
+	svc.recordGatewaySelection(context.Background(), &a[2], selectionQueued)
+	require.EqualValues(t, 2, choose(true), "different priority must not activate rotation")
+	ready := svc.newSchedulingOrder(items, "", schedulingOrderOptions{mayQueue: true})
+	defer ready.close()
+	svc.recordGatewaySelection(context.Background(), &a[1], selectionQueued)
+	require.EqualValues(t, 1, ready.next().account.ID, "see a queue placement committed after this order was prepared")
+	ready.close()
+	require.EqualValues(t, 1, choose(true))
+	require.EqualValues(t, 2, choose(false), "slot-only choices ignore queue placement timestamps")
+	svc.recordGatewaySelection(context.Background(), &a[1], selectionAdmission)
+	require.EqualValues(t, 2, choose(true), "after recovery an older queue hint no longer steers selection")
 }
 
 func TestProLoadMixedSessionTracking(t *testing.T) {
@@ -271,8 +382,8 @@ func TestProLoadEmptyRedisBatchKeepsUnexpiredSnapshot(t *testing.T) {
 	require.Same(t, prev, p.latest)
 	a, b := proTestAccount(1), proTestAccount(2)
 	items := []accountWithLoad{{account: &a}, {account: &b}}
-	require.NotNil(t, p.forOrder(items, "", time.Now()))
-	require.Nil(t, p.forOrder(items, "", prev.at.Add(proSampleMaxAge+time.Second)))
+	require.NotNil(t, p.forOrder(items, "", time.Now(), nil))
+	require.Nil(t, p.forOrder(items, "", prev.at.Add(proSampleMaxAge+time.Second), nil))
 }
 
 func TestProLoadSamplingCoalescesWithoutBlocking(t *testing.T) {
@@ -297,15 +408,15 @@ func TestProLoadSamplingCoalescesWithoutBlocking(t *testing.T) {
 		go func() { defer wg.Done(); svc.observeProAccounts(a) }()
 	}
 	wg.Wait()
-	require.Nil(t, svc.proLoad.forOrder(items, "", time.Now()))
+	require.Nil(t, svc.proLoad.forOrder(items, "", time.Now(), nil))
 	close(r.resume)
-	require.Eventually(t, func() bool { return svc.proLoad.forOrder(items, "", time.Now()) != nil }, 2*time.Second, time.Millisecond)
-	snap := svc.proLoad.forOrder(items, "", time.Now())
+	require.Eventually(t, func() bool { return svc.proLoad.forOrder(items, "", time.Now(), nil) != nil }, 2*time.Second, time.Millisecond)
+	snap := svc.proLoad.forOrder(items, "", time.Now(), nil)
 	require.Equal(t, proLoad{active: 2, requests: 42, tokens: 50000, idle: time.Minute}, snap.accounts[1])
 	require.EqualValues(t, 2, svc.selectByCapacityOrLRU(items, false).account.ID)
-	svc.recordGatewaySelection(context.Background(), &a[1], true)
+	svc.recordGatewaySelection(context.Background(), &a[1], selectionAdmission)
 	require.EqualValues(t, 2, svc.selectByCapacityOrLRU(items, false).account.ID, "recent use must not outweigh two active sessions")
-	require.Nil(t, svc.proLoad.forOrder(items, "", time.Now().Add(time.Minute)))
+	require.Nil(t, svc.proLoad.forOrder(items, "", time.Now().Add(time.Minute), nil))
 	svc.observeProAccounts(a)
 	require.EqualValues(t, 1, r.calls.Load())
 	require.EqualValues(t, 1, sessions.calls.Load())
@@ -327,7 +438,7 @@ func TestProLoadPendingAndBurstRotation(t *testing.T) {
 	require.Empty(t, svc.selectionFreshness.pending)
 	for _, id := range []int64{3, 2, 1, 3, 2, 1} {
 		require.Equal(t, id, svc.selectByCapacityOrLRU(items, false).account.ID)
-		svc.recordGatewaySelection(context.Background(), &a[id-1], true)
+		svc.recordGatewaySelection(context.Background(), &a[id-1], selectionAdmission)
 	}
 	end := time.Now().Add(time.Minute)
 	a[0].SessionWindowEnd = &end

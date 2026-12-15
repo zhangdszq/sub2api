@@ -693,7 +693,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 						}
 					}
 				}
-				waitOrder := s.newSchedulingOrder(routingWaitCandidates, requestedModel, schedulingOrderOptions{queueLimit: cfg.StickySessionMaxWaiting})
+				waitOrder := s.newSchedulingOrder(routingWaitCandidates, requestedModel, schedulingOrderOptions{mayQueue: true, queueLimit: cfg.StickySessionMaxWaiting})
 				defer waitOrder.close()
 				for candidate := waitOrder.next(); candidate != nil; candidate = waitOrder.next() {
 					selected, err := waitQueues.try(ctx, s, candidate.account, requestedModel, sessionHash, cfg.StickySessionWaitTimeout, cfg.StickySessionMaxWaiting, isChannelRestricted)
@@ -1044,6 +1044,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 	order := s.newSchedulingOrder(waitCandidates, requestedModel, schedulingOrderOptions{
 		preferOAuth: preferOAuth,
 		random:      cfg.FallbackSelectionMode == "random",
+		mayQueue:    true,
 		queueLimit:  cfg.FallbackMaxWaiting,
 		ignoreLoad:  true,
 	})
@@ -2429,7 +2430,13 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, account *Accoun
 		}
 		return nil, err
 	}
-	s.recordGatewaySelection(ctx, hydrated, acquired)
+	activity := selectionUse
+	if acquired {
+		activity = selectionAdmission
+	} else if waitPlan != nil {
+		activity = selectionQueued
+	}
+	s.recordGatewaySelection(ctx, hydrated, activity)
 	return s.hydratedSelectionResult(ctx, hydrated, acquired, release, waitPlan), nil
 }
 

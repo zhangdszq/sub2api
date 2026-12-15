@@ -39,6 +39,7 @@ type proLoad struct {
 	active           int
 	idle             time.Duration
 	requests, tokens int64
+	rotateQueue      bool // set only on the per-order copy
 }
 
 func isProMember(a *Account) bool {
@@ -161,7 +162,7 @@ func (p *proLoadSampler) refresh(reader usageLogWindowStatsBatchProvider, sessio
 
 // Never compare unknown telemetry with zero. Only use these hints inside
 // homogeneous Pro tiers. Other account types retain their original order.
-func (p *proLoadSampler) forOrder(items []accountWithLoad, model string, now time.Time) *proLoadSnapshot {
+func (p *proLoadSampler) forOrder(items []accountWithLoad, model string, now time.Time, queues *localSelectionFreshness) *proLoadSnapshot {
 	if len(items) < 2 {
 		return nil
 	}
@@ -174,9 +175,10 @@ func (p *proLoadSampler) forOrder(items []accountWithLoad, model string, now tim
 	// Invalidate only the affected priority. An unrelated fallback tier
 	// with missing data shouldn't disable a complete primary tier.
 	type tier struct {
-		count     int
-		window    time.Duration
-		usageOnly bool
+		count       int
+		window      time.Duration
+		usageOnly   bool
+		rotateQueue bool
 	}
 	tiers := make(map[int]tier)
 	for _, item := range items {
@@ -204,6 +206,14 @@ func (p *proLoadSampler) forOrder(items []accountWithLoad, model string, now tim
 		if t.count > 0 && t.window != window {
 			t.usageOnly = true
 		}
+		// The legacy path may queue, but normally acquires immediately.
+		// Only a recent non-sticky wait in this tier enables queue rotation.
+		if queues != nil && !t.rotateQueue {
+			queues.mu.RLock()
+			last := queues.entries[a.ID]
+			queues.mu.RUnlock()
+			t.rotateQueue = last.recentProQueue(now)
+		}
 		t.window = window
 		t.count++
 		tiers[priority] = t
@@ -222,6 +232,7 @@ func (p *proLoadSampler) forOrder(items []accountWithLoad, model string, now tim
 			result = &proLoadSnapshot{at: snap.at, accounts: make(map[int64]proLoad, len(items))}
 		}
 		load := snap.accounts[a.ID]
+		load.rotateQueue = t.rotateQueue
 		// Session counts are comparable only for a common, tracked window.
 		if t.usageOnly {
 			load.active = 0

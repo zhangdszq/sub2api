@@ -83,15 +83,20 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 		}
 		// The legacy lookup can discover a binding after the ingress lookup.
 		// A count-only selection can also establish a new binding without a slot.
-		newAdmission := !sticky && selection.Acquired
+		activity := selectionUse
+		if !sticky && selection.Acquired {
+			activity = selectionAdmission
+		} else if !sticky && selection.WaitPlan != nil {
+			activity = selectionQueued
+		}
 		if !sticky && admit == nil && sessionHash != "" && s.cache != nil {
 			if err := s.bindGatewayStickySessionForAccountDuringSelection(ctx, groupID, sessionHash, selection.Account); err != nil {
 				logger.LegacyPrintf("service.gateway", "set session account failed: session=%s account_id=%d err=%v", sessionHash, account.ID, err)
-			} else {
-				newAdmission = !gatewayProfitControlGateActive(ctx) && !stickyBindingSuppressed(ctx, account.ID)
+			} else if !gatewayProfitControlGateActive(ctx) && !stickyBindingSuppressed(ctx, account.ID) {
+				activity = selectionAdmission
 			}
 		}
-		s.recordGatewaySelection(ctx, selection.Account, newAdmission)
+		s.recordGatewaySelection(ctx, selection.Account, activity)
 		return &legacyAccountChoice{Account: selection.Account, sticky: sticky, routedIDs: route, selection: selection}, nil
 	}
 
@@ -168,7 +173,7 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 	s.observeProAccounts(accounts)
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
-	opts := schedulingOrderOptions{preferOAuth: platform == PlatformGemini}
+	opts := schedulingOrderOptions{preferOAuth: platform == PlatformGemini, mayQueue: admit != nil}
 	if mixed {
 		opts.preferOAuthPlatform = PlatformGemini
 	}

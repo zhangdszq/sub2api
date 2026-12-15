@@ -36,18 +36,31 @@ type localSelectionFreshness struct {
 type selectionTimestamp struct {
 	at           time.Time
 	proAdmission time.Time
+	proQueued    time.Time
 	position     *list.Element
 }
+
+func (t selectionTimestamp) recentProQueue(now time.Time) bool {
+	return t.proQueued.After(t.proAdmission) && now.Sub(t.proQueued) <= proSampleMaxAge
+}
+
+type selectionActivity uint8
+
+const (
+	selectionUse selectionActivity = iota
+	selectionAdmission
+	selectionQueued
+)
 
 func (f *localSelectionFreshness) record(accountID int64) {
 	f.recordAt(accountID, time.Now())
 }
 
 func (f *localSelectionFreshness) recordAt(accountID int64, now time.Time) {
-	f.recordSelectionAt(accountID, now, false)
+	f.recordSelectionAt(accountID, now, selectionUse)
 }
 
-func (f *localSelectionFreshness) recordSelectionAt(accountID int64, now time.Time, proAdmission bool) {
+func (f *localSelectionFreshness) recordSelectionAt(accountID int64, now time.Time, activity selectionActivity) {
 	if f == nil || accountID <= 0 {
 		return
 	}
@@ -68,8 +81,11 @@ func (f *localSelectionFreshness) recordSelectionAt(accountID int64, now time.Ti
 		f.oldestFirst.MoveToBack(entry.position)
 	}
 	entry.at = ts
-	if proAdmission {
+	switch activity {
+	case selectionAdmission:
 		entry.proAdmission = ts
+	case selectionQueued:
+		entry.proQueued = ts
 	}
 	f.entries[accountID] = entry
 
@@ -110,17 +126,16 @@ func (s *GatewayService) recordLocalSelection(accountID int64) {
 	s.selectionFreshness.record(accountID)
 }
 
-// Update ordinary LRU for all selections. Only newly admitted Pro traffic
-// participates in burst rotation. Sticky turns and wait plans are not arrivals.
-// Record both clocks together before releasing the order's pending claim.
-func (s *GatewayService) recordGatewaySelection(ctx context.Context, account *Account, admitted bool) {
+// Record successful queue placements separately from slot admissions before
+// releasing the order's pending claim. Sticky turns update only ordinary LRU.
+func (s *GatewayService) recordGatewaySelection(ctx context.Context, account *Account, activity selectionActivity) {
 	if account == nil {
 		return
 	}
-	if admitted && isProMember(account) {
+	if activity != selectionUse && isProMember(account) {
 		bound, _ := ctx.Value(relayStickyKey{}).(int64)
 		if bound != account.ID {
-			s.selectionFreshness.recordSelectionAt(account.ID, time.Now(), true)
+			s.selectionFreshness.recordSelectionAt(account.ID, time.Now(), activity)
 			return
 		}
 	}

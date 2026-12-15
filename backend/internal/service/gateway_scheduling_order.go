@@ -13,6 +13,7 @@ type schedulingOrderOptions struct {
 	soonestReset        bool
 	random              bool
 	ignoreLoad          bool
+	mayQueue            bool
 	queueLimit          int
 }
 
@@ -36,7 +37,11 @@ type schedulingOrder struct {
 func (s *GatewayService) newSchedulingOrder(accounts []accountWithLoad, model string, options schedulingOrderOptions) *schedulingOrder {
 	o := &schedulingOrder{input: accounts, model: model, options: options, freshness: &s.selectionFreshness}
 	if !options.random {
-		o.proLoad = s.proLoad.forOrder(accounts, model, time.Now())
+		var queues *localSelectionFreshness
+		if options.mayQueue {
+			queues = o.freshness
+		}
+		o.proLoad = s.proLoad.forOrder(accounts, model, time.Now(), queues)
 	}
 	return o
 }
@@ -212,6 +217,7 @@ func (o *schedulingOrder) first() *accountWithLoad {
 
 type localAccountRank struct {
 	pending          int
+	queueRotation    time.Time
 	admitted         time.Time
 	activeSessions   int
 	requests, tokens int64
@@ -242,6 +248,15 @@ func (o *schedulingOrder) rankLocked(a *Account, now time.Time) localAccountRank
 		if local.proAdmission.After(o.proLoad.at) {
 			r.admitted = local.proAdmission
 		}
+		if o.options.mayQueue && local.recentProQueue(now) {
+			// Check under the same lock as pending. A queue placement may
+			// have committed since this order's candidate snapshot.
+			r.queueRotation = local.proQueued
+		} else if load.rotateQueue && now.Sub(local.proAdmission) <= proSampleMaxAge {
+			// Legacy selection can reserve a queue place or acquire a slot
+			// in the same traversal. Advance rotation on either outcome.
+			r.queueRotation = local.proAdmission
+		}
 		r.activeSessions = load.active
 		r.requests, r.tokens = load.requests, load.tokens
 	}
@@ -250,6 +265,9 @@ func (o *schedulingOrder) rankLocked(a *Account, now time.Time) localAccountRank
 
 func compareLocalRank(a, b localAccountRank) int {
 	if c := cmp.Compare(a.pending, b.pending); c != 0 {
+		return c
+	}
+	if c := a.queueRotation.Compare(b.queueRotation); c != 0 {
 		return c
 	}
 	if c := cmp.Compare(a.activeSessions, b.activeSessions); c != 0 {
