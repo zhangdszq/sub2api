@@ -18,6 +18,7 @@ const messagesDiagnosticKey = "anytoken.enterprise_messages_diagnostic"
 type messagesDiagnostic struct {
 	keyID             int64
 	refused           bool
+	shape             *messageResponseShape
 	response          map[string]any
 	wire              map[string]any
 	accountID, poolID int64
@@ -25,13 +26,19 @@ type messagesDiagnostic struct {
 }
 
 // ObserveEnterpriseMessages is installed by the authenticated Messages middleware.
-// The caller defers the returned function until the request completes. No payload
-// is sent to a worker, and normal responses never need a diagnostic JSON scan.
+// The caller defers the returned function until the request completes. Only
+// zero-output diagnostics additionally inspect the original and forwarded request.
 func ObserveEnterpriseMessages(c *gin.Context, keyID int64, original []byte) func() {
 	d := &messagesDiagnostic{keyID: keyID}
 	c.Set(messagesDiagnosticKey, d)
 	return func() {
-		if d.response == nil || d.wire == nil || c.Writer.Status() != http.StatusOK {
+		if c.Writer.Status() != http.StatusOK {
+			return
+		}
+		if d.shape != nil && d.shape.complete {
+			d.logResponseShape(c)
+		}
+		if d.response == nil || d.wire == nil {
 			return
 		}
 		ctx := c.Request.Context()
@@ -57,21 +64,22 @@ func messagesDiagnosticFor(c *gin.Context) *messagesDiagnostic {
 // Read the original response before any cache accounting, tool name or model rewrites.
 // The final parsed count may come from usage.iterations, not the top-level field.
 func observeMessagesResponse(c *gin.Context, account *Account, resp *http.Response, raw []byte, output int) {
-	if output != 0 || resp.StatusCode != http.StatusOK {
+	shape := beginMessageShape(c, account, resp, false)
+	if shape == nil {
+		return
+	}
+	root := parseRawJSONView(raw)
+	shape.message(root)
+	if output != 0 {
 		return
 	}
 	d := messagesDiagnosticFor(c)
-	if d == nil || account == nil {
-		return
-	}
-	d.identify(account, resp)
-	root := parseRawJSONView(raw)
 	usage, content := root.Get("usage"), root.Get("content")
 	fields := map[string]any{
 		"bytes":             len(raw),
 		"type":              diagnosticEnum(root.Get("type"), "message", "error"),
 		"stop_details_type": diagnosticEnum(root.Get("stop_details.type"), "refusal"),
-		"stop_reason":       diagnosticEnum(root.Get("stop_reason"), "end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal", "model_context_window_exceeded", "compaction"),
+		"stop_reason":       shape.stopReason,
 		"content_kind":      diagnosticKind(content),
 		"usage_kind":        diagnosticKind(usage),
 		"iterations":        usage.Get("iterations").IsArray(),
@@ -82,34 +90,26 @@ func observeMessagesResponse(c *gin.Context, account *Account, resp *http.Respon
 	for _, name := range []string{"input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "completion_tokens"} {
 		fields[name] = diagnosticCounter(usage.Get(name))
 	}
-	blocks := make([]string, 0, 4)
-	textBytes := 0
-	if content.IsArray() {
-		content.ForEach(func(_, b gjson.Result) bool {
-			if len(blocks) == 32 {
-				fields["blocks_truncated"] = true
-				return false
-			}
-			kind := diagnosticEnum(b.Get("type"), "text", "thinking", "redacted_thinking", "tool_use", "server_tool_use", "tool_result", "web_search_tool_result", "compaction", "refusal")
-			blocks = append(blocks, kind)
-			if kind == "text" {
-				textBytes += len(b.Get("text").Str)
-			}
-			return true
-		})
+	if shape.blocks > len(shape.kinds) {
+		fields["blocks_truncated"] = true
 	}
-	fields["block_types"] = blocks
-	fields["text_bytes"] = textBytes
+	fields["block_types"] = shape.kinds
+	fields["text_bytes"] = shape.textBytes
+	fields["text_chars"] = shape.textChars
+	fields["tool_calls"] = shape.toolCalls
 	d.response = fields
 }
 
-// Only called on a completed non-streaming forward. Use the successful attempt,
-// including any existing rectification, rather than the first body built.
-func observeMessagesWire(c *gin.Context, wire []byte, usage *ClaudeUsage) {
-	if usage == nil || usage.OutputTokens != 0 {
+// Only commit the attempt that completed successfully. Failed streams and
+// earlier account selections must not be combined with the final response.
+func finishMessagesDiagnostics(c *gin.Context, wire []byte, usage *ClaudeUsage, disconnected bool) {
+	d := messagesDiagnosticFor(c)
+	if d == nil || d.shape == nil || usage == nil || disconnected {
 		return
 	}
-	if d := messagesDiagnosticFor(c); d != nil && d.response != nil {
+	d.shape.complete = true
+	d.shape.outputTokens = usage.OutputTokens
+	if !d.shape.stream && usage.OutputTokens == 0 && d.response != nil {
 		d.wire = messagesRequestShape(wire)
 	}
 }

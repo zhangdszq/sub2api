@@ -278,8 +278,8 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		if err != nil {
 			return nil, err
 		}
-		observeMessagesWire(c, lastWireBody, usage)
 	}
+	finishMessagesDiagnostics(c, lastWireBody, usage, clientDisconnect)
 	if usage == nil {
 		usage = &ClaudeUsage{}
 	}
@@ -568,6 +568,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	// unknown to this gateway. Track complete SSE data (including multi-line JSON)
 	// only to mark a terminal upstream error and prevent a second synthetic error.
 	preserveProtocol := preserveAnthropicClientSemantics(ctx)
+	shape := beginMessageShape(c, account, resp, true)
 	var preservedEvent string
 	var preservedData []string
 	preservedStreamError := func() error {
@@ -575,6 +576,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			return nil
 		}
 		data := strings.Join(preservedData, "\n")
+		// Observe once per complete native event, including the final event
+		// at EOF. The per-line usage path below can see partial JSON.
+		shape.event(data)
 		if preservedEvent != "error" && gjson.Get(data, "type").String() != "error" {
 			return nil
 		}
@@ -641,6 +645,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
+				if !preserveProtocol {
+					shape.event(trimmed)
+				}
 				observer.ObserveAnthropic([]byte(trimmed))
 				if observeRefusalEvent(c, account, resp, trimmed) || anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
