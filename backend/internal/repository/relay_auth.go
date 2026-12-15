@@ -17,7 +17,8 @@ WITH changed AS (
     UPDATE accounts SET status='error', schedulable=false, error_message=$2,
         relay_auth_hold=jsonb_build_object('event_id',$3::text,'failed_at',now(),
             'reason','relay_401','was_schedulable',true,
-            'manual_only',coalesce(relay_auth_recovered_at > now()-interval '30 minutes',false)),
+            'manual_only',coalesce((relay_auth_hold->>'manual_only')::boolean,false)
+                OR coalesce(relay_auth_recovered_at > now()-interval '30 minutes',false)),
         updated_at=clock_timestamp()
     WHERE id=$1 AND deleted_at IS NULL AND type='apikey' AND platform=$4
         AND extra->>'anytoken_relay_node_code'=$5 AND extra->>'anytoken_cluster_code'=$6
@@ -56,20 +57,20 @@ WHERE id=$1 AND (updated_at=$2 OR NOT $4::boolean) AND relay_auth_hold->>'event_
     AND relay_auth_hold->>'manual_only'='false'
 RETURNING coalesce(relay_auth_hold->'probe'->>'id','')`
 
-func (r *accountRepository) RecordRelayProbe(ctx context.Context, a *service.Account, q service.RelayAuthCheck, passed bool) (string, error) {
+func (r *accountRepository) RecordRelayProbe(ctx context.Context, a *service.Account, q service.RelayAuthCheck, passed bool) (string, bool, error) {
 	rows, err := r.sql.QueryContext(ctx, recordRelayProbeSQL, a.ID, a.UpdatedAt, q.EventID, passed, q.Scope(), uuid.NewString(), q.ObservedMS)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer rows.Close()
 	if !rows.Next() {
-		return "", rows.Err()
+		return "", false, rows.Err()
 	}
 	var proof string
 	if err := rows.Scan(&proof); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return proof, rows.Err()
+	return proof, true, rows.Err()
 }
 
 const recoverRelaySQL = `

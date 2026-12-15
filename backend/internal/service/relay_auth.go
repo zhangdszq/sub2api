@@ -21,7 +21,7 @@ const relayAuthHoldKey = "anytoken_relay_auth_hold"
 // relay control. A failed compare-and-set must never fall back to SetError.
 type relayAuthStore interface {
 	HoldRelayAuth(context.Context, *Account, string) (bool, error)
-	RecordRelayProbe(context.Context, *Account, RelayAuthCheck, bool) (string, error)
+	RecordRelayProbe(context.Context, *Account, RelayAuthCheck, bool) (string, bool, error)
 	RecoverRelayAuth(context.Context, *Account, RelayAuthCheck) (bool, error)
 }
 
@@ -80,7 +80,7 @@ func (q RelayAuthCheck) Scope() string {
 func (q RelayAuthCheck) eligible(a *Account, now time.Time) bool {
 	if !managedRelay(a) || a.Status != StatusError || a.Schedulable || a.ErrorMessage != RelayAuthError ||
 		q.Node != a.GetExtraString("anytoken_relay_node_code") || q.Pool != a.GetExtraString("anytoken_cluster_code") ||
-		q.BaseURL != strings.TrimRight(a.GetCredential("base_url"), "/") ||
+		q.BaseURL != strings.TrimRight(strings.TrimSpace(a.GetCredential("base_url")), "/") ||
 		q.ObservedMS < now.Add(-15*time.Second).UnixMilli() || q.ObservedMS > now.Add(2*time.Second).UnixMilli() {
 		return false
 	}
@@ -148,8 +148,8 @@ func (s *AccountTestService) CheckRelayAuth(ctx context.Context, id int64, q Rel
 	// A timeout must invalidate earlier samples, even if the HTTP caller left.
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	proof, err := store.RecordRelayProbe(saveCtx, a, q, healthy && ctx.Err() == nil)
-	if err != nil || !healthy || ctx.Err() != nil {
+	proof, applied, err := store.RecordRelayProbe(saveCtx, a, q, healthy && ctx.Err() == nil)
+	if err != nil || !applied || !healthy || ctx.Err() != nil {
 		return blocked, err
 	}
 	if proof == "" {

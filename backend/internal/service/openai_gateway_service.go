@@ -944,7 +944,13 @@ func (s *OpenAIGatewayService) writeOpenAIWSFallbackErrorResponse(c *gin.Context
 			Message:            upstreamMessage,
 		})
 	}
-	c.JSON(statusCode, gin.H{
+	clientStatus := statusCode
+	if clientStatus == http.StatusUnauthorized {
+		c.Header("X-Should-Retry", "false")
+		clientStatus = http.StatusBadGateway
+		clientMessage = "Upstream request failed"
+	}
+	c.JSON(clientStatus, gin.H{
 		"error": gin.H{
 			"type":    errType,
 			"message": clientMessage,

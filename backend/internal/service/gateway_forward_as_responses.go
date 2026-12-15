@@ -218,8 +218,14 @@ func (s *GatewayService) ForwardAsResponses(
 			return nil, s.anthropicForwardError(account, resp, respBody, shouldDisable)
 		}
 
-		// Non-failover error: return Responses-formatted error to client
-		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		// Non-failover error: return Responses-formatted error to client.
+		// Never propagate an upstream 401 as a client 401 on a relay hop.
+		if resp.StatusCode == http.StatusUnauthorized {
+			c.Header("X-Should-Retry", "false")
+			writeResponsesError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
+		} else {
+			writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		}
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 

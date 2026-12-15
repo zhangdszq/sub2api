@@ -25,12 +25,15 @@ func TestCompatRelayMemberUnauthorizedIsNotAClient401(t *testing.T) {
 					_, _ = c.Writer.Write([]byte("data: content\n\n"))
 				}
 				write(c, &service.UpstreamFailoverError{StatusCode: http.StatusUnauthorized,
-					ResponseBody: []byte("sensitive"), ClientMessage: "sensitive"}, stream)
+					ResponseHeaders: http.Header{"Retry-After": []string{"30"}, "Www-Authenticate": []string{"Bearer"}},
+					ResponseBody:    []byte("sensitive"), ClientMessage: "sensitive"}, stream)
 				if stream {
 					require.Equal(t, "data: content\n\n", rec.Body.String())
 				} else {
 					require.Equal(t, http.StatusBadGateway, rec.Code)
 					require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+					require.Empty(t, rec.Header().Get("Retry-After"))
+					require.Empty(t, rec.Header().Get("WWW-Authenticate"))
 					require.NotContains(t, rec.Body.String(), "sensitive")
 				}
 			}

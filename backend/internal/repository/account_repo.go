@@ -556,8 +556,10 @@ func (r *accountRepository) updateLockedAccount(
 
 	// A full relay PUT copies both status and the switch from a prior read.
 	// Never overwrite a concurrent hold, operator edit or verified recovery.
-	if account.Type == service.AccountTypeAPIKey && account.GetExtraString("anytoken_relay_node_code") != "" &&
-		!account.UpdatedAt.IsZero() {
+	relayVersionFenced := account.Type == service.AccountTypeAPIKey &&
+		account.GetExtraString("anytoken_relay_node_code") != "" &&
+		!account.UpdatedAt.IsZero()
+	if relayVersionFenced {
 		builder.Where(dbaccount.UpdatedAtEQ(account.UpdatedAt))
 	}
 
@@ -636,7 +638,17 @@ func (r *accountRepository) updateLockedAccount(
 	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
 	builder.SetNillableParentAccountID(account.ParentAccountID)
 
-	return builder.Save(ctx)
+	updated, err := builder.Save(ctx)
+	if err != nil {
+		// lockAndMergeAccountProbeExtra already locked the live row FOR NO KEY UPDATE,
+		// so a NotFoundError here can only come from the optimistic updated_at fence.
+		// Never report a concurrent modification as 404 (callers treat 404 as deleted).
+		if relayVersionFenced && dbent.IsNotFound(err) {
+			return nil, service.ErrAccountConcurrentUpdate
+		}
+		return nil, err
+	}
+	return updated, nil
 }
 
 func lockAndMergeAccountProbeExtra(

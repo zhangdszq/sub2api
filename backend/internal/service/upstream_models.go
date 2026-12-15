@@ -923,7 +923,7 @@ func (s *AccountTestService) ProbeRelayModels(ctx context.Context, account *Acco
 		}
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, buildV1ModelsURL(base), nil)
 		if err == nil {
-			req.Header.Set("Authorization", "Bearer "+account.GetCredential("api_key"))
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(account.GetCredential("api_key")))
 		}
 	} else {
 		req, err = s.buildAnthropicUpstreamModelsRequest(ctx, account)

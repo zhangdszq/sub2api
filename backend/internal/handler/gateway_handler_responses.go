@@ -452,7 +452,9 @@ func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code
 // handleResponsesFailoverExhausted writes a failover-exhausted error in Responses format.
 func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
 	if lastErr != nil {
-		copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
+		if lastErr.StatusCode != http.StatusUnauthorized || lastErr.IsCredentialFailure() {
+			copyFailoverRetryAfter(c, lastErr.ResponseHeaders)
+		}
 		setNoRetryHeaderIfApplicable(c, lastErr.StatusCode, streamStarted, lastErr.Reason == service.AnthropicRetryStoppedReason)
 	}
 	statusCode := http.StatusBadGateway
@@ -465,6 +467,8 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 	} else if statusCode == http.StatusUnauthorized {
 		// Never attribute this hop's failed upstream credential to its caller.
 		if !streamStarted {
+			c.Writer.Header().Del("WWW-Authenticate")
+			c.Writer.Header().Del("Retry-After")
 			c.Header("X-Should-Retry", "false")
 		}
 		status, code, message = http.StatusBadGateway, "upstream_error", "Upstream request failed"

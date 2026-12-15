@@ -164,7 +164,8 @@ func TestResolveOpenAIWSFallbackErrorResponse(t *testing.T) {
 
 func TestWriteOpenAIWSFallbackErrorResponseMarksDefaultClientRouteUnknown(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
 	svc := &OpenAIGatewayService{}
 	account := &Account{ID: 42, Name: "default-client", Platform: PlatformOpenAI}
 
@@ -174,12 +175,16 @@ func TestWriteOpenAIWSFallbackErrorResponseMarksDefaultClientRouteUnknown(t *tes
 		wrapOpenAIWSFallback("auth_failed", errors.New("unauthorized")),
 	)
 	require.True(t, written)
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+	require.NotContains(t, rec.Body.String(), "unauthorized")
 
 	raw, ok := c.Get(OpsUpstreamErrorsKey)
 	require.True(t, ok)
 	events, ok := raw.([]*OpsUpstreamErrorEvent)
 	require.True(t, ok)
 	require.Len(t, events, 1)
+	require.Equal(t, http.StatusUnauthorized, events[0].UpstreamStatusCode)
 	require.Nil(t, events[0].ProxyID)
 	require.Equal(t, opsProxyNameUnknown, events[0].ProxyName)
 }

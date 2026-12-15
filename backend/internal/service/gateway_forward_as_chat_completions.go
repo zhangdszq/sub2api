@@ -208,7 +208,12 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		}
 
 		writeAnthropicResponseIDs(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-		writeGatewayCCError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		if resp.StatusCode == http.StatusUnauthorized {
+			c.Header("X-Should-Retry", "false")
+			writeGatewayCCError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
+		} else {
+			writeGatewayCCError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		}
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 

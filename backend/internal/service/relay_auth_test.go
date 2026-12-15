@@ -19,6 +19,8 @@ type relayIncidentRepo struct {
 	row                                 *Account
 	holds, ordinary, checked, recovered int
 	healthy                             bool
+	probeApplied                        bool
+	probeProof                          string
 }
 
 func (r *relayIncidentRepo) GetByID(context.Context, int64) (*Account, error) { return r.row, nil }
@@ -27,13 +29,16 @@ func (r *relayIncidentRepo) HoldRelayAuth(context.Context, *Account, string) (bo
 	r.holds++
 	return false, nil
 }
-func (r *relayIncidentRepo) RecordRelayProbe(_ context.Context, _ *Account, _ RelayAuthCheck, pass bool) (string, error) {
+func (r *relayIncidentRepo) RecordRelayProbe(_ context.Context, _ *Account, _ RelayAuthCheck, pass bool) (string, bool, error) {
 	r.checked++
 	r.healthy = pass
-	if !pass {
-		return "", nil
+	if !r.probeApplied {
+		return "", false, nil
 	}
-	return "proof", nil
+	if !pass {
+		return "", true, nil
+	}
+	return r.probeProof, true, nil
 }
 func (r *relayIncidentRepo) RecoverRelayAuth(context.Context, *Account, RelayAuthCheck) (bool, error) {
 	r.recovered++
@@ -108,7 +113,7 @@ func TestRelayAuthProbesUseSavedKeyAcrossPlatforms(t *testing.T) {
 		for _, status := range []int{200, 401} {
 			a, q := relayIncidentFixture()
 			a.Platform = platform
-			repo := &relayIncidentRepo{row: a}
+			repo := &relayIncidentRepo{row: a, probeApplied: true, probeProof: "proof"}
 			headers := http.Header{}
 			headers.Set(RelayConcurrencyHeader, "10")
 			up := &httpUpstreamRecorder{resp: &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(`{"data":[]}`))}}
@@ -128,4 +133,19 @@ func TestRelayAuthProbesUseSavedKeyAcrossPlatforms(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestCheckRelayAuthReturnsBlockedWhenProbeCASMisses(t *testing.T) {
+	a, q := relayIncidentFixture()
+	repo := &relayIncidentRepo{row: a, probeApplied: false}
+	headers := http.Header{}
+	headers.Set(RelayConcurrencyHeader, "10")
+	up := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: headers, Body: io.NopCloser(strings.NewReader(`{"data":[]}`))}}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: up, cfg: upstreamModelSyncTestConfig()}
+
+	result, err := svc.CheckRelayAuth(context.Background(), 1, q)
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.checked)
+	require.Equal(t, "blocked", result.State)
+	require.Empty(t, result.ProbeID)
 }

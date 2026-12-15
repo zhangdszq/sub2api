@@ -108,7 +108,12 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 		}
 		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
 		setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
-		writeOpenAIResponsesInputTokensError(c, resp.StatusCode, "upstream_error", "Upstream request failed")
+		clientStatus := resp.StatusCode
+		if clientStatus == http.StatusUnauthorized {
+			c.Header("X-Should-Retry", "false")
+			clientStatus = http.StatusBadGateway
+		}
+		writeOpenAIResponsesInputTokensError(c, clientStatus, "upstream_error", "Upstream request failed")
 		if upstreamMsg == "" {
 			return fmt.Errorf("responses input_tokens: upstream error: %d", resp.StatusCode)
 		}
@@ -364,14 +369,18 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		}
 		setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
 
+		clientStatus := resp.StatusCode
 		errMsg := "Upstream request failed"
 		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			c.Header("X-Should-Retry", "false")
+			clientStatus = http.StatusBadGateway
 		case 429:
 			errMsg = "Rate limit exceeded"
 		case 500, 502, 503, 504, 529:
 			errMsg = "Upstream service temporarily unavailable"
 		}
-		writeAnthropicCountTokensError(c, resp.StatusCode, "upstream_error", errMsg)
+		writeAnthropicCountTokensError(c, clientStatus, "upstream_error", errMsg)
 		if upstreamMsg == "" {
 			return fmt.Errorf("input_tokens upstream error: %d", resp.StatusCode)
 		}

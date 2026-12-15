@@ -9,6 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	"github.com/DATA-DOG/go-sqlmock"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/migrations"
 	"github.com/google/uuid"
@@ -74,11 +78,12 @@ func TestRelayAuthPostgres(t *testing.T) {
 		require.Equal(t, want, ok)
 		reload()
 	}
-	probe := func(pass bool) string {
+	probe := func(pass bool, wantApplied bool) string {
 		t.Helper()
 		q.ObservedMS++
-		token, err := repo.RecordRelayProbe(ctx, a, q, pass)
+		token, applied, err := repo.RecordRelayProbe(ctx, a, q, pass)
 		require.NoError(t, err)
+		require.Equal(t, wantApplied, applied)
 		reload()
 		return token
 	}
@@ -97,19 +102,20 @@ func TestRelayAuthPostgres(t *testing.T) {
 	a.Credentials["api_key"] = "saved"
 	hold(true)
 	check(false, q.EventID, false)
-	require.Empty(t, probe(true))
-	require.Empty(t, probe(true))
+	require.Empty(t, probe(true, true))
+	require.Empty(t, probe(true, true))
 	age()
-	require.Empty(t, probe(false))
-	require.Empty(t, probe(true))
+	require.Empty(t, probe(false, true))
+	require.Empty(t, probe(true, true))
 	age()
-	q.ProbeID = probe(true)
+	q.ProbeID = probe(true, true)
 	require.NotEmpty(t, q.ProbeID)
-	// An older failed sample must not erase a newer proof.
+	// An older failed sample must not erase a newer proof and must report applied=false.
 	late := q
 	late.ObservedMS--
-	_, err = repo.RecordRelayProbe(ctx, a, late, false)
+	_, applied, err := repo.RecordRelayProbe(ctx, a, late, false)
 	require.NoError(t, err)
+	require.False(t, applied)
 	var proof string
 	require.NoError(t, tx.QueryRow("SELECT relay_auth_hold->'probe'->>'id' FROM accounts").Scan(&proof))
 	require.Equal(t, q.ProbeID, proof)
@@ -123,9 +129,9 @@ func TestRelayAuthPostgres(t *testing.T) {
 	hold(false)
 	exec("UPDATE accounts SET schedulable=true,status='active',error_message=''")
 	hold(true)
-	require.Empty(t, probe(true))
+	require.Empty(t, probe(true, true))
 	age()
-	q.ProbeID = probe(true)
+	q.ProbeID = probe(true, true)
 	require.NotEmpty(t, q.ProbeID)
 	previous := q
 	hold(true)
@@ -133,15 +139,15 @@ func TestRelayAuthPostgres(t *testing.T) {
 	q = previous
 	recoverEvent(false)
 	q = current
-	require.Empty(t, probe(true))
+	require.Empty(t, probe(true, true))
 	age()
-	q.ProbeID = probe(true)
+	q.ProbeID = probe(true, true)
 	exec("UPDATE accounts SET overload_until=now()+interval '1 hour'")
 	recoverEvent(false)
 	exec("UPDATE accounts SET overload_until=now()-interval '1 hour'")
 	exec(`UPDATE accounts SET relay_auth_hold=jsonb_set(relay_auth_hold,'{probe,at}',to_jsonb(now()-interval '16 seconds'))`)
 	recoverEvent(false)
-	q.ProbeID = probe(true)
+	q.ProbeID = probe(true, true)
 	recoverEvent(true)
 	reload()
 	recoverEvent(false)
@@ -151,7 +157,46 @@ func TestRelayAuthPostgres(t *testing.T) {
 	require.Equal(t, 4, n)
 	hold(true)
 	check(false, q.EventID, true)
-	require.Empty(t, probe(true))
+	require.Empty(t, probe(true, false))
+	// A subsequent 401 after 30 minutes must NOT clear manual_only back to false.
+	exec("UPDATE accounts SET relay_auth_recovered_at=now()-interval '31 minutes'")
+	hold(true)
+	check(false, q.EventID, true)
+	require.Empty(t, probe(true, false))
 	exec(`UPDATE accounts SET extra=extra || '{"anytoken_cluster_code":"other"}'`)
 	check(false, "", false)
+}
+
+func TestRelayPutConcurrentModificationReturnsConflictNotNotFound(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = client.Close() })
+	repo := newAccountRepositoryWithSQL(client, db, nil)
+
+	account := &service.Account{
+		ID:        42,
+		Platform:  service.PlatformAnthropic,
+		Type:      service.AccountTypeAPIKey,
+		Status:    "inactive",
+		UpdatedAt: time.Now().UTC().Add(-time.Second),
+		Extra:     map[string]any{"anytoken_relay_node_code": "us-worker-01"},
+	}
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("(?s)SELECT.*FOR NO KEY UPDATE").
+		WillReturnRows(sqlmock.NewRows([]string{"identity", "ollama_group", "ollama_proxy", "enabled", "rate_sync", "probe", "session", "auto", "snapshot", "opencode_group", "opencode_auto", "opencode_snapshot", "grok", "metadata", "groups"}).
+			AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, nil))
+	mock.ExpectExec(`(?s)UPDATE .*accounts.*SET.*WHERE .*"id".*"updated_at"`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`(?s)SELECT EXISTS.*FROM "accounts" WHERE "id" = \$1 AND "accounts"\."updated_at" = \$2`).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+	mock.ExpectRollback()
+
+	err = repo.UpdateWithAccountBillingSettings(context.Background(), account, service.AccountBillingSettingsUpdate{
+		SkipCredentialsUpdate: true,
+	})
+	require.ErrorIs(t, err, service.ErrAccountConcurrentUpdate)
+	require.NotErrorIs(t, err, service.ErrAccountNotFound)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

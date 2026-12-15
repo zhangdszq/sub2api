@@ -435,3 +435,61 @@ func maxLocalInt(a, b int) int {
 	}
 	return b
 }
+
+func TestOpenAIGatewayService_CountTokensUpstream401SanitizedTo502(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	account := &Account{
+		ID:          109,
+		Name:        "openai-apikey-member",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Concurrency: 1,
+		Credentials: map[string]any{
+			"api_key":  "sk-member",
+			"base_url": "https://api.openai.com",
+		},
+	}
+
+	makeService := func() *OpenAIGatewayService {
+		return &OpenAIGatewayService{
+			cfg: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{
+				Enabled:           false,
+				AllowInsecureHTTP: true,
+			}}},
+			httpUpstream: &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"Incorrect API key provided: sk-member"}}`)),
+			}},
+		}
+	}
+
+	t.Run("responses_input_tokens", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		body := []byte(`{"model":"gpt-5.3-codex","input":"hello"}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/input_tokens", bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		err := makeService().ForwardResponsesInputTokens(context.Background(), c, account, body)
+		require.Error(t, err)
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+		require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+		require.NotContains(t, rec.Body.String(), "sk-member")
+	})
+
+	t.Run("anthropic_count_tokens", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		body := []byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hello"}]}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		err := makeService().ForwardCountTokensAsAnthropic(context.Background(), c, account, body, "gpt-5.3-codex")
+		require.Error(t, err)
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+		require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+		require.NotContains(t, rec.Body.String(), "sk-member")
+	})
+}
