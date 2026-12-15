@@ -119,7 +119,9 @@ func isOpenAIInstructionsRequiredError(upstreamStatusCode int, upstreamMsg strin
 }
 
 func isOpenAITransientProcessingError(upstreamStatusCode int, upstreamMsg string, upstreamBody []byte) bool {
-	if upstreamStatusCode < http.StatusBadRequest {
+	// A 401 may only retry under the account's explicit or default status
+	// policy. An overload message must never override an excluded status.
+	if upstreamStatusCode < http.StatusBadRequest || upstreamStatusCode == http.StatusUnauthorized {
 		return false
 	}
 

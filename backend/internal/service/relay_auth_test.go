@@ -1860,3 +1860,50 @@ func TestOpenAI401OverridesClientBodyHeuristics(t *testing.T) {
 		require.NotContains(t, rec.Body.String(), "internal-sentinel")
 	}
 }
+
+func TestOpenAIPool401RetryPolicyOverridesOverloadBody(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		codes []any
+		body  string
+		retry bool
+	}{
+		{"empty", []any{}, `{"error":{"code":"slow_down"}}`, false},
+		{"excluded", []any{429, 503}, `{"error":{"code":"server_is_overloaded"}}`, false},
+		{"message", []any{429}, `{"error":{"message":"Our servers are currently overloaded. Please try again later."}}`, false},
+		{"included", []any{401}, `{"error":{"code":"server_is_overloaded"}}`, true},
+		{"default", nil, `{"error":{"code":"slow_down"}}`, true},
+	} {
+		for _, path := range []string{"responses", "compat", "grok-compat"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				resp := &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: &httpUpstreamRecorder{resp: resp}}
+				account := &Account{ID: 161, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
+					Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.example.test", "pool_mode": true},
+					Extra:       map[string]any{"openai_responses_supported": true},
+				}
+				if tc.codes != nil {
+					account.Credentials["pool_mode_retry_status_codes"] = tc.codes
+				}
+				var failover *UpstreamFailoverError
+				if path == "responses" {
+					_, err := svc.Forward(c.Request.Context(), c, account, []byte(`{"model":"gpt-5.2","stream":false,"input":"hello"}`))
+					require.ErrorAs(t, err, &failover)
+				} else {
+					if path == "grok-compat" {
+						account.Platform = PlatformGrok
+					}
+					body := []byte(tc.body)
+					failover = svc.failoverOpenAIUpstreamHTTPError(c.Request.Context(), c, account, resp, body, extractUpstreamErrorMessage(body), "model")
+					require.NotNil(t, failover)
+				}
+				require.Equal(t, http.StatusUnauthorized, failover.StatusCode)
+				require.Equal(t, tc.retry, failover.RetryableOnSameAccount)
+				require.False(t, failover.RequestScopedTransient)
+				require.False(t, c.Writer.Written())
+			})
+		}
+	}
+}
