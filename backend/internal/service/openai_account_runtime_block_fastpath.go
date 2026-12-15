@@ -120,7 +120,19 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
+	if statusCode == http.StatusUnauthorized && managedRelay(account) {
+		if isNonAuthoritativeRelayAuthError(stateCtx) {
+			return false
+		}
+		if s != nil && s.rateLimitService != nil {
+			return s.rateLimitService.HandleUpstreamError(stateCtx, account, statusCode, headers, responseBody)
+		}
+		return false
+	}
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
+		if managedRelay(account) && isNonAuthoritativeRelayAuthError(stateCtx) {
+			return false
+		}
 		message := "OpenAI upstream account or workspace is unavailable"
 		if upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(responseBody)); upstreamMsg != "" {
 			message = upstreamMsg

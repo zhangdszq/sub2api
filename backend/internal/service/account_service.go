@@ -146,6 +146,8 @@ type AccountBillingSettingsUpdate struct {
 	SkipCredentialsUpdate                           bool
 	PreserveUsageObservations                       bool
 	RelayVersionFenced                              bool
+	ExpectedUpdatedAt                               *time.Time
+	PreserveRelayAuthHold                           bool
 }
 
 type AccountBillingSettingsRepository interface {

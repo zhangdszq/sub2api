@@ -161,6 +161,7 @@ type UpdateAccountRequest struct {
 	GroupSyncEnabled        *bool          `json:"upstream_billing_group_sync_enabled"`
 	RateSyncEnabled         *bool          `json:"upstream_billing_rate_sync_enabled"`
 	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	ExpectedUpdatedAt       *string        `json:"expected_updated_at"`        // 可选乐观锁版本（RFC3339Nano），不匹配返回 409
 }
 
 // BulkUpdateAccountsRequest represents the payload for bulk editing accounts
@@ -1238,6 +1239,7 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		GroupSyncEnabled:      req.GroupSyncEnabled,
 		RateSyncEnabled:       req.RateSyncEnabled,
 		SkipMixedChannelCheck: skipCheck,
+		ExpectedUpdatedAt:     req.ExpectedUpdatedAt,
 	})
 	if err != nil {
 		// 检查是否为混合渠道错误

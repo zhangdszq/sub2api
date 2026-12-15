@@ -25,7 +25,8 @@ import (
 )
 
 var (
-	ErrAPIKeyNotFound       = infraerrors.NotFound("API_KEY_NOT_FOUND", "api key not found")
+	ErrAPIKeyNotFound         = infraerrors.NotFound("API_KEY_NOT_FOUND", "api key not found")
+	ErrAPIKeyConcurrentUpdate = infraerrors.Conflict("API_KEY_CONCURRENT_UPDATE", "api key was modified concurrently; retry after reading the latest state")
 	ErrGroupNotAllowed      = infraerrors.Forbidden("GROUP_NOT_ALLOWED", "user is not allowed to bind this group")
 	ErrAPIKeyExists         = infraerrors.Conflict("API_KEY_EXISTS", "api key already exists")
 	ErrAPIKeyTooShort       = infraerrors.BadRequest("API_KEY_TOO_SHORT", "api key must be at least 16 characters")
@@ -67,7 +68,11 @@ const (
 type APIKeyUpdateFields struct {
 	// PreviousKey guards an in-place credential rotation against concurrent changes.
 	PreviousKey string
-	Name        bool
+	// Optional atomic CAS preconditions on admin group binding (0 means NULL group_id).
+	ExpectedGroupID *int64
+	ExpectedUserID  *int64
+	RequireActive   bool
+	Name            bool
 	Status      bool
 	Quota       bool
 	GroupID     bool
@@ -89,7 +94,18 @@ type APIKeyUpdateFields struct {
 
 // IsEmpty 报告该次 Update 是否不写任何列。
 func (f APIKeyUpdateFields) IsEmpty() bool {
-	return f == APIKeyUpdateFields{}
+	return f.PreviousKey == "" &&
+		!f.Name &&
+		!f.Status &&
+		!f.Quota &&
+		!f.GroupID &&
+		!f.ExpiresAt &&
+		!f.QuotaUsed &&
+		!f.RateLimits &&
+		!f.RateLimitUsage &&
+		!f.IPRules &&
+		!f.MinuteLimits &&
+		!f.OverflowGroupID
 }
 
 type APIKeyRepository interface {

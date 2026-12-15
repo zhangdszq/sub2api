@@ -8,7 +8,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"os"
+	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"entgo.io/ent/dialect"
@@ -49,13 +51,23 @@ func TestRelayAuthPostgres(t *testing.T) {
         rate_limit_reset_at timestamptz,auto_pause_on_expired boolean,expires_at timestamptz);
         CREATE TABLE account_groups(account_id bigint, group_id bigint);
         CREATE TABLE scheduler_outbox(event_type text,account_id bigint)`)
-	migration, err := migrations.FS.ReadFile("258_relay_auth_hold.sql")
+	migration258, err := migrations.FS.ReadFile("258_relay_auth_hold.sql")
 	require.NoError(t, err)
-	exec(string(migration))
-	exec(string(migration))
+	sum258 := sha256.Sum256([]byte(strings.TrimSpace(string(migration258))))
+	require.True(t, strings.HasPrefix(hex.EncodeToString(sum258[:]), "6486741a1f15940a"),
+		"258_relay_auth_hold.sql must remain immutable for already-upgraded databases")
+	migration259, err := migrations.FS.ReadFile("259_relay_auth_hold_epoch_and_key_fp.sql")
+	require.NoError(t, err)
+	exec(string(migration258))
+	exec(string(migration258))
+	exec(string(migration259))
+	exec(string(migration259))
 	exec(`INSERT INTO accounts(id,status,schedulable,platform,type,credentials,extra)
         VALUES(42,'active',true,'anthropic','apikey','{"base_url":"https://region","api_key":"saved"}',
           '{"anytoken_relay_node_code":"N","anytoken_cluster_code":"P","operator":"keep","anytoken_relay_auth_hold":{"fake":true},"anytoken_relay_auth_epoch":99}')`)
+	exec(`INSERT INTO accounts(id,status,schedulable,platform,type,credentials,extra)
+        VALUES(43,'active',true,'anthropic','apikey','{"base_url":"https://region","api_key":"saved-b"}',
+          '{"anytoken_relay_node_code":"N","anytoken_cluster_code":"P2"}')`)
 	repo := &accountRepository{sql: tx}
 	a := &service.Account{ID: 42, Platform: "anthropic", Credentials: map[string]any{"api_key": "saved", "base_url": "https://region"},
 		Extra: map[string]any{"anytoken_relay_node_code": "N", "anytoken_cluster_code": "P"}}
@@ -65,7 +77,7 @@ func TestRelayAuthPostgres(t *testing.T) {
 		var on, blocked bool
 		var projected, operator string
 		err := tx.QueryRow(`SELECT schedulable,coalesce(extra->'anytoken_relay_auth_hold'->>'event_id',''),
-            coalesce((relay_auth_hold->>'manual_only')::boolean,false),extra->>'operator' FROM accounts`).Scan(&on, &projected, &blocked, &operator)
+            coalesce((relay_auth_hold->>'manual_only')::boolean,false),extra->>'operator' FROM accounts WHERE id=42`).Scan(&on, &projected, &blocked, &operator)
 		require.NoError(t, err)
 		require.Equal(t, want, on)
 		require.Equal(t, event, projected)
@@ -74,7 +86,7 @@ func TestRelayAuthPostgres(t *testing.T) {
 	}
 	reload := func() {
 		var epoch int64
-		require.NoError(t, tx.QueryRow("SELECT updated_at, relay_auth_epoch FROM accounts").Scan(&a.UpdatedAt, &epoch))
+		require.NoError(t, tx.QueryRow("SELECT updated_at, relay_auth_epoch FROM accounts WHERE id=42").Scan(&a.UpdatedAt, &epoch))
 		if epoch > 0 {
 			a.Extra["anytoken_relay_auth_epoch"] = float64(epoch)
 		} else {
@@ -84,7 +96,7 @@ func TestRelayAuthPostgres(t *testing.T) {
 	// INSERT trigger must strip both spoofed hold and spoofed epoch.
 	var initialEpoch int64
 	var initialEpochProjected string
-	require.NoError(t, tx.QueryRow("SELECT relay_auth_epoch, coalesce(extra->>'anytoken_relay_auth_epoch','') FROM accounts").Scan(&initialEpoch, &initialEpochProjected))
+	require.NoError(t, tx.QueryRow("SELECT relay_auth_epoch, coalesce(extra->>'anytoken_relay_auth_epoch','') FROM accounts WHERE id=42").Scan(&initialEpoch, &initialEpochProjected))
 	require.Zero(t, initialEpoch)
 	require.Empty(t, initialEpochProjected)
 	hold := func(want bool) {
@@ -111,7 +123,7 @@ func TestRelayAuthPostgres(t *testing.T) {
 		require.Equal(t, want, ok)
 	}
 	age := func() {
-		exec(`UPDATE accounts SET relay_auth_hold=jsonb_set(relay_auth_hold,'{probe,first_at}',to_jsonb(now()-interval '31 seconds'))`)
+		exec(`UPDATE accounts SET relay_auth_hold=jsonb_set(relay_auth_hold,'{probe,first_at}',to_jsonb(now()-interval '31 seconds')) WHERE id=42`)
 	}
 	check(true, "", false)
 	a.Credentials["api_key"] = "old"
@@ -121,7 +133,7 @@ func TestRelayAuthPostgres(t *testing.T) {
 	check(false, q.EventID, false)
 	// key_fp is projected for rotation drift detection and is domain-separated from key_proof.
 	var keyFP string
-	require.NoError(t, tx.QueryRow("SELECT coalesce(extra->'anytoken_relay_auth_hold'->>'key_fp','') FROM accounts").Scan(&keyFP))
+	require.NoError(t, tx.QueryRow("SELECT coalesce(extra->'anytoken_relay_auth_hold'->>'key_fp','') FROM accounts WHERE id=42").Scan(&keyFP))
 	wantFP := sha256.Sum256([]byte(service.RelayKeyFingerprintPrefix + q.EventID + ":saved"))
 	keyProof := sha256.Sum256([]byte(q.EventID + ":saved"))
 	require.Equal(t, hex.EncodeToString(wantFP[:]), keyFP)
@@ -141,17 +153,17 @@ func TestRelayAuthPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, applied)
 	var proof string
-	require.NoError(t, tx.QueryRow("SELECT relay_auth_hold->'probe'->>'id' FROM accounts").Scan(&proof))
+	require.NoError(t, tx.QueryRow("SELECT relay_auth_hold->'probe'->>'id' FROM accounts WHERE id=42").Scan(&proof))
 	require.Equal(t, q.ProbeID, proof)
 	q.KeyID++
 	recoverEvent(false)
 	q.KeyID--
 	// A second explicit OFF must revoke ownership even though the switch already reads false.
-	exec("UPDATE accounts SET schedulable=false")
+	exec("UPDATE accounts SET schedulable=false WHERE id=42")
 	check(false, "", false)
 	recoverEvent(false)
 	hold(false)
-	exec("UPDATE accounts SET schedulable=true,status='active',error_message=''")
+	exec("UPDATE accounts SET schedulable=true,status='active',error_message='' WHERE id=42")
 	reload()
 	// Snapshot dispatched BEFORE the next hold + recovery (carries current epoch).
 	preRecoverySnapshot := &service.Account{
@@ -177,10 +189,10 @@ func TestRelayAuthPostgres(t *testing.T) {
 	require.Empty(t, probe(true, true))
 	age()
 	q.ProbeID = probe(true, true)
-	exec("UPDATE accounts SET overload_until=now()+interval '1 hour'")
+	exec("UPDATE accounts SET overload_until=now()+interval '1 hour' WHERE id=42")
 	recoverEvent(false)
-	exec("UPDATE accounts SET overload_until=now()-interval '1 hour'")
-	exec(`UPDATE accounts SET relay_auth_hold=jsonb_set(relay_auth_hold,'{probe,at}',to_jsonb(now()-interval '16 seconds'))`)
+	exec("UPDATE accounts SET overload_until=now()-interval '1 hour' WHERE id=42")
+	exec(`UPDATE accounts SET relay_auth_hold=jsonb_set(relay_auth_hold,'{probe,at}',to_jsonb(now()-interval '16 seconds')) WHERE id=42`)
 	recoverEvent(false)
 	q.ProbeID = probe(true, true)
 	recoverEvent(true)
@@ -190,9 +202,9 @@ func TestRelayAuthPostgres(t *testing.T) {
 	// Routine traffic updates (updated_at / extra) while active must NOT bump relay_auth_epoch.
 	epochAfterRecover := a.RelayAuthEpoch()
 	require.Greater(t, epochAfterRecover, preRecoverySnapshot.RelayAuthEpoch())
-	exec(`UPDATE accounts SET updated_at = clock_timestamp(), extra = extra || '{"last_seen":1}'`)
+	exec(`UPDATE accounts SET updated_at = clock_timestamp(), extra = extra || '{"last_seen":1}' WHERE id=42`)
 	var epochAfterTraffic int64
-	require.NoError(t, tx.QueryRow("SELECT relay_auth_epoch FROM accounts").Scan(&epochAfterTraffic))
+	require.NoError(t, tx.QueryRow("SELECT relay_auth_epoch FROM accounts WHERE id=42").Scan(&epochAfterTraffic))
 	require.Equal(t, epochAfterRecover, epochAfterTraffic)
 	// A delayed 401 from a pre-recovery in-flight request must NOT re-hold or set manual_only=true.
 	staleApplied, err := repo.HoldRelayAuth(ctx, preRecoverySnapshot, uuid.NewString())
@@ -207,21 +219,121 @@ func TestRelayAuthPostgres(t *testing.T) {
 	check(false, q.EventID, true)
 	require.Empty(t, probe(true, false))
 	// A subsequent 401 after 30 minutes must NOT clear manual_only back to false.
-	exec("UPDATE accounts SET relay_auth_recovered_at=now()-interval '31 minutes'")
+	exec("UPDATE accounts SET relay_auth_recovered_at=now()-interval '31 minutes' WHERE id=42")
 	hold(true)
 	check(false, q.EventID, true)
 	require.Empty(t, probe(true, false))
-	// A bulk/direct group rebind (account_groups change) must clear relay_auth_hold atomically.
+	// A bulk/direct group rebind (account_groups change) must clear relay_auth_hold and advance relay_auth_epoch.
+	epochBeforeGroupInsert := a.RelayAuthEpoch()
 	exec(`INSERT INTO account_groups(account_id, group_id) VALUES (42, 99)`)
 	check(false, "", false)
-	// Re-activate after >30m since last recovery; new hold starts with manual_only=false,
-	// and a cluster code change in extra clears relay_auth_hold.
-	exec("UPDATE accounts SET schedulable=true,status='active',error_message=''")
+	reload()
+	require.Greater(t, a.RelayAuthEpoch(), epochBeforeGroupInsert)
+	// Re-activate both relays and hold both; reassigning account_groups.account_id from 42 to 43
+	// must invalidate holds and advance relay_auth_epoch on BOTH source (42) and destination (43).
+	exec("UPDATE accounts SET schedulable=true,status='active',error_message='' WHERE id IN (42, 43)")
 	reload()
 	hold(true)
 	check(false, q.EventID, false)
-	exec(`UPDATE accounts SET extra=extra || '{"anytoken_cluster_code":"other"}'`)
+	b := &service.Account{ID: 43, Platform: "anthropic", Credentials: map[string]any{"api_key": "saved-b", "base_url": "https://region"},
+		Extra: map[string]any{"anytoken_relay_node_code": "N", "anytoken_cluster_code": "P2"}}
+	var epoch43Before int64
+	require.NoError(t, tx.QueryRow("SELECT relay_auth_epoch FROM accounts WHERE id=43").Scan(&epoch43Before))
+	b.Extra["anytoken_relay_auth_epoch"] = float64(epoch43Before)
+	bHeld, err := repo.HoldRelayAuth(ctx, b, uuid.NewString())
+	require.NoError(t, err)
+	require.True(t, bHeld)
+	epoch42BeforeReassign := a.RelayAuthEpoch()
+	exec(`UPDATE account_groups SET account_id = 43 WHERE account_id = 42 AND group_id = 99`)
 	check(false, "", false)
+	reload()
+	require.Greater(t, a.RelayAuthEpoch(), epoch42BeforeReassign, "source account epoch must advance on reassignment")
+	var bEvent string
+	var epoch43After int64
+	require.NoError(t, tx.QueryRow("SELECT coalesce(extra->'anytoken_relay_auth_hold'->>'event_id',''), relay_auth_epoch FROM accounts WHERE id=43").Scan(&bEvent, &epoch43After))
+	require.Empty(t, bEvent, "destination account hold must clear on reassignment")
+	require.Greater(t, epoch43After, epoch43Before, "destination account epoch must advance on reassignment")
+	// Re-activate after reassignment; cluster code change in extra still clears relay_auth_hold.
+	exec("UPDATE accounts SET schedulable=true,status='active',error_message='' WHERE id=42")
+	reload()
+	hold(true)
+	check(false, q.EventID, false)
+	exec(`UPDATE accounts SET extra=extra || '{"anytoken_cluster_code":"other"}' WHERE id=42`)
+	check(false, "", false)
+}
+
+// Exercises an in-place upgrade from the earlier 258-only revision through the
+// actual migration runner checksum verification, confirming 258 stays immutable
+// and 259 backfills key_fp onto pre-existing genuine holds.
+func TestRelayAuthMigrationUpgradeViaRunnerPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_RELAY_AUTH_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_RELAY_AUTH_POSTGRES_DSN for the PostgreSQL upgrade regression")
+	}
+	ctx := context.Background()
+	schemaName := "relay_upg_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	adminDB, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	defer adminDB.Close()
+	_, err = adminDB.ExecContext(ctx, "CREATE SCHEMA "+pq.QuoteIdentifier(schemaName))
+	require.NoError(t, err)
+	defer func() {
+		_, _ = adminDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+pq.QuoteIdentifier(schemaName)+" CASCADE")
+	}()
+
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	schemaDB, err := sql.Open("postgres", dsn+sep+"search_path="+schemaName)
+	require.NoError(t, err)
+	defer schemaDB.Close()
+	schemaDB.SetMaxOpenConns(1)
+
+	_, err = schemaDB.ExecContext(ctx, `
+		CREATE TABLE accounts(id bigint PRIMARY KEY, status text, schedulable boolean, error_message text,
+			deleted_at timestamptz, platform text, type text, credentials jsonb, extra jsonb, proxy_id bigint,
+			updated_at timestamptz DEFAULT now());
+		CREATE TABLE account_groups(account_id bigint, group_id bigint);
+	`)
+	require.NoError(t, err)
+
+	m258, err := migrations.FS.ReadFile("258_relay_auth_hold.sql")
+	require.NoError(t, err)
+	m259, err := migrations.FS.ReadFile("259_relay_auth_hold_epoch_and_key_fp.sql")
+	require.NoError(t, err)
+
+	fsOld := fstest.MapFS{
+		"258_relay_auth_hold.sql": &fstest.MapFile{Data: m258},
+	}
+	require.NoError(t, applyMigrationsFS(ctx, schemaDB, fsOld))
+
+	// Simulate a pre-259 genuine hold recorded without key_fp.
+	eventID := uuid.NewString()
+	_, err = schemaDB.ExecContext(ctx, `
+		INSERT INTO accounts(id,status,schedulable,platform,type,credentials,extra,relay_auth_hold)
+		VALUES(7,'error',false,'anthropic','apikey',
+			'{"base_url":"https://region","api_key":"legacy-secret"}',
+			'{"anytoken_relay_node_code":"N","anytoken_cluster_code":"P"}',
+			jsonb_build_object('event_id',$1::text,'reason','relay_401','was_schedulable',true,'manual_only',false))
+	`, eventID)
+	require.NoError(t, err)
+
+	fsNew := fstest.MapFS{
+		"258_relay_auth_hold.sql":                  &fstest.MapFile{Data: m258},
+		"259_relay_auth_hold_epoch_and_key_fp.sql": &fstest.MapFile{Data: m259},
+	}
+	require.NoError(t, applyMigrationsFS(ctx, schemaDB, fsNew))
+
+	var projectedFP, storedFP string
+	require.NoError(t, schemaDB.QueryRowContext(ctx, `
+		SELECT coalesce(extra->'anytoken_relay_auth_hold'->>'key_fp',''),
+		       coalesce(relay_auth_hold->>'key_fp','')
+		FROM accounts WHERE id = 7
+	`).Scan(&projectedFP, &storedFP))
+	want := sha256.Sum256([]byte(service.RelayKeyFingerprintPrefix + eventID + ":legacy-secret"))
+	require.Equal(t, hex.EncodeToString(want[:]), storedFP)
+	require.Equal(t, hex.EncodeToString(want[:]), projectedFP)
 }
 
 func TestRelayPutConcurrentModificationReturnsConflictNotNotFound(t *testing.T) {
@@ -275,4 +387,117 @@ func TestRelayPutConcurrentModificationReturnsConflictNotNotFound(t *testing.T) 
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestRelayPutExpectedUpdatedAtAndPreserveHold(t *testing.T) {
+	t.Run("expected_updated_at_fence_returns_conflict", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		t.Cleanup(func() { _ = client.Close() })
+		repo := newAccountRepositoryWithSQL(client, db, nil)
+
+		expected := time.Now().UTC().Add(-10 * time.Second).Truncate(time.Microsecond)
+		account := &service.Account{
+			ID:        42,
+			Platform:  service.PlatformAnthropic,
+			Type:      service.AccountTypeAPIKey,
+			Status:    service.StatusError,
+			UpdatedAt: time.Now().UTC(),
+			Extra:     map[string]any{"anytoken_relay_node_code": "us-worker-01"},
+		}
+
+		mock.ExpectBegin()
+		mock.ExpectQuery("(?s)SELECT.*FOR NO KEY UPDATE").
+			WillReturnRows(sqlmock.NewRows([]string{"identity", "ollama_group", "ollama_proxy", "enabled", "rate_sync", "probe", "session", "auto", "snapshot", "opencode_group", "opencode_auto", "opencode_snapshot", "grok", "metadata", "groups"}).
+				AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, nil))
+		mock.ExpectExec(`(?s)UPDATE .*accounts.*SET.*WHERE .*"id".*"updated_at"`).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`(?s)SELECT EXISTS.*FROM "accounts" WHERE "id" = \$1 AND "accounts"\."updated_at" = \$2`).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectRollback()
+
+		err = repo.UpdateWithAccountBillingSettings(context.Background(), account, service.AccountBillingSettingsUpdate{
+			ExpectedUpdatedAt:     &expected,
+			PreserveRelayAuthHold: true,
+		})
+		require.ErrorIs(t, err, service.ErrAccountConcurrentUpdate)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("preserve_hold_omits_invalidation_trigger_columns", func(t *testing.T) {
+		var capturedUpdateSQL string
+		matcher := sqlmock.QueryMatcherFunc(func(expectedSQL, actualSQL string) error {
+			if expectedSQL == "CAPTURE_UPDATE_ACCOUNTS" {
+				capturedUpdateSQL = actualSQL
+				return nil
+			}
+			return sqlmock.QueryMatcherRegexp.Match(expectedSQL, actualSQL)
+		})
+		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
+		require.NoError(t, err)
+		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		t.Cleanup(func() { _ = client.Close() })
+		repo := newAccountRepositoryWithSQL(client, db, nil)
+
+		updatedAt := time.Now().UTC().Truncate(time.Microsecond)
+		account := &service.Account{
+			ID:        42,
+			Platform:  service.PlatformAnthropic,
+			Type:      service.AccountTypeAPIKey,
+			Status:    service.StatusError,
+			UpdatedAt: updatedAt,
+			Extra:     map[string]any{"anytoken_relay_node_code": "us-worker-01"},
+		}
+
+		mock.ExpectBegin()
+		mock.ExpectQuery("(?s)SELECT.*FOR NO KEY UPDATE").
+			WillReturnRows(sqlmock.NewRows([]string{"identity", "ollama_group", "ollama_proxy", "enabled", "rate_sync", "probe", "session", "auto", "snapshot", "opencode_group", "opencode_auto", "opencode_snapshot", "grok", "metadata", "groups"}).
+				AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, nil))
+		mock.ExpectExec("CAPTURE_UPDATE_ACCOUNTS").
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`(?s)SELECT EXISTS.*FROM "accounts"`).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectRollback()
+
+		err = repo.UpdateWithAccountBillingSettings(context.Background(), account, service.AccountBillingSettingsUpdate{
+			RelayVersionFenced:    true,
+			PreserveRelayAuthHold: true,
+		})
+		require.ErrorIs(t, err, service.ErrAccountConcurrentUpdate)
+		require.NoError(t, mock.ExpectationsWereMet())
+
+		setClause, _, hasWhere := strings.Cut(capturedUpdateSQL, " WHERE ")
+		require.True(t, hasWhere, "expected UPDATE with WHERE clause: %s", capturedUpdateSQL)
+		for _, forbidden := range []string{`"status"`, `"schedulable"`, `"error_message"`, `"platform"`, `"type"`, `"credentials"`, `"proxy_id"`} {
+			require.NotContains(t, setClause, forbidden, "PreserveRelayAuthHold must not touch invalidate_relay_auth_hold trigger column %s", forbidden)
+		}
+	})
+}
+
+func TestAPIKeyUpdateConditionalCAS(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = client.Close() })
+	repo := &apiKeyRepository{client: client}
+
+	expectedGroup := int64(0)
+	expectedUser := int64(1)
+	newGroup := int64(55)
+	key := &service.APIKey{ID: 9, UserID: 1, GroupID: &newGroup, Status: service.StatusActive}
+
+	mock.ExpectExec(`(?s)UPDATE "api_keys" SET .*"group_id" = .*WHERE .*"api_keys"\."id" = .*AND "api_keys"\."deleted_at" IS NULL.*AND "api_keys"\."user_id" = .*AND "api_keys"\."status" = .*AND "api_keys"\."group_id" IS NULL`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`(?s)SELECT "api_keys"\."id" FROM "api_keys" WHERE .*"api_keys"\."id" = \$1 AND "api_keys"\."deleted_at" IS NULL.*LIMIT 1`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(9))
+
+	err = repo.Update(context.Background(), key, service.APIKeyUpdateFields{
+		GroupID:         true,
+		ExpectedGroupID: &expectedGroup,
+		ExpectedUserID:  &expectedUser,
+		RequireActive:   true,
+	})
+	require.ErrorIs(t, err, service.ErrAPIKeyConcurrentUpdate)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

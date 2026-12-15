@@ -968,8 +968,8 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 
 	// If the account is not configured to handle this status code, fall back to
 	// a generic gateway error without exposing upstream internals (mirrors
-	// handleCompatErrorResponse).
-	if !account.ShouldHandleErrorCode(resp.StatusCode) {
+	// handleCompatErrorResponse). Managed-relay 401 still takes precedence.
+	if !account.ShouldHandleErrorCode(resp.StatusCode) && !(resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) {
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID:            opsUpstreamProxyID(account),
 			ProxyName:          opsUpstreamProxyName(account),
@@ -2119,6 +2119,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 	writerSizeBeforeResponse int,
 	err error,
 ) error {
+	// This helper only runs after the upstream HTTP status was already 2xx, so
+	// any semantic 401 inside the stream belongs to a regional member, not relay auth.
+	ctx = WithNonAuthoritativeRelayAuthError(ctx)
 	responseWritten := c != nil && c.Writer != nil && OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeResponse
 	if code, message, ok := OpenAIUpstreamStreamReadErrorDetails(err); ok {
 		// A body transport failure after a successful HTTP status is retryable only

@@ -544,29 +544,36 @@ func (r *accountRepository) updateLockedAccount(
 	}
 
 	builder := client.Account.UpdateOneID(account.ID).
-		SetPlatform(account.Platform).
-		SetType(account.Type).
 		SetExtra(extra).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
-		SetStatus(account.Status).
-		SetErrorMessage(account.ErrorMessage).
-		SetSchedulable(schedulable).
 		SetAutoPauseOnExpired(account.AutoPauseOnExpired)
+	if !settings.PreserveRelayAuthHold {
+		builder.
+			SetPlatform(account.Platform).
+			SetType(account.Type).
+			SetStatus(account.Status).
+			SetErrorMessage(account.ErrorMessage).
+			SetSchedulable(schedulable)
+	}
 
 	// A full relay PUT copies both status and the switch from a prior read.
 	// Never overwrite a concurrent hold, operator edit or verified recovery,
 	// even if the PUT itself removes anytoken_relay_node_code.
-	relayVersionFenced := (settings.RelayVersionFenced || (account.Type == service.AccountTypeAPIKey &&
-		account.GetExtraString("anytoken_relay_node_code") != "")) &&
-		!account.UpdatedAt.IsZero()
+	expectedUpdatedAt := account.UpdatedAt
+	if settings.ExpectedUpdatedAt != nil && !settings.ExpectedUpdatedAt.IsZero() {
+		expectedUpdatedAt = *settings.ExpectedUpdatedAt
+	}
+	relayVersionFenced := (settings.RelayVersionFenced || settings.ExpectedUpdatedAt != nil ||
+		(account.Type == service.AccountTypeAPIKey && account.GetExtraString("anytoken_relay_node_code") != "")) &&
+		!expectedUpdatedAt.IsZero()
 	if relayVersionFenced {
-		builder.Where(dbaccount.UpdatedAtEQ(account.UpdatedAt))
+		builder.Where(dbaccount.UpdatedAtEQ(expectedUpdatedAt))
 	}
 
 	// 策略/元数据局部更新（未传 credentials）禁止回写内存快照里的旧 credentials，
 	// 防止与后台并发 OAuth token 刷新产生竞态覆写。
-	if !settings.SkipCredentialsUpdate {
+	if !settings.SkipCredentialsUpdate && !settings.PreserveRelayAuthHold {
 		builder.SetCredentials(normalizeJSONMap(account.Credentials))
 	}
 
@@ -589,10 +596,12 @@ func (r *accountRepository) updateLockedAccount(
 		builder.ClearLoadFactor()
 	}
 
-	if account.ProxyID != nil {
-		builder.SetProxyID(*account.ProxyID)
-	} else {
-		builder.ClearProxyID()
+	if !settings.PreserveRelayAuthHold {
+		if account.ProxyID != nil {
+			builder.SetProxyID(*account.ProxyID)
+		} else {
+			builder.ClearProxyID()
+		}
 	}
 	if account.LastUsedAt != nil {
 		builder.SetLastUsedAt(*account.LastUsedAt)
@@ -2054,6 +2063,9 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 	if err != nil {
 		return err
 	}
+	if equalInt64Slice(existingGroupIDs, groupIDs) {
+		return nil
+	}
 	// 使用事务保证删除旧绑定与创建新绑定的原子性
 	tx, err := r.client.Tx(ctx)
 	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
@@ -2078,7 +2090,16 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 
 	if len(groupIDs) == 0 {
 		if tx != nil {
-			return tx.Commit()
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+		}
+		payload := buildSchedulerGroupPayload(existingGroupIDs)
+		if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountGroupsChanged, &accountID, nil, payload); err != nil {
+			logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue bind groups failed: account=%d err=%v", accountID, err)
+		}
+		if dbent.TxFromContext(ctx) == nil {
+			r.syncSchedulerAccountSnapshot(ctx, accountID)
 		}
 		return nil
 	}
@@ -2104,6 +2125,9 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 	payload := buildSchedulerGroupPayload(mergeGroupIDs(existingGroupIDs, groupIDs))
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountGroupsChanged, &accountID, nil, payload); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue bind groups failed: account=%d err=%v", accountID, err)
+	}
+	if dbent.TxFromContext(ctx) == nil {
+		r.syncSchedulerAccountSnapshot(ctx, accountID)
 	}
 	return nil
 }
@@ -3777,6 +3801,7 @@ func (r *accountRepository) loadAccountGroupIDs(ctx context.Context, accountID i
 	entries, err := r.client.AccountGroup.
 		Query().
 		Where(dbaccountgroup.AccountIDEQ(accountID)).
+		Order(dbent.Asc(dbaccountgroup.FieldPriority), dbent.Asc(dbaccountgroup.FieldGroupID)).
 		All(ctx)
 	if err != nil {
 		return nil, err
@@ -3786,6 +3811,18 @@ func (r *accountRepository) loadAccountGroupIDs(ctx context.Context, accountID i
 		ids = append(ids, entry.GroupID)
 	}
 	return ids, nil
+}
+
+func equalInt64Slice(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func mergeGroupIDs(a []int64, b []int64) []int64 {

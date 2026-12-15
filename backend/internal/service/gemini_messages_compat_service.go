@@ -3160,7 +3160,23 @@ func asInt(v any) (int, bool) {
 	}
 }
 
+// HandleManagedRelayModelsUnauthorized records a durable auth hold when a
+// managed Gemini relay's own API key is rejected with HTTP 401 on /v1beta/models.
+func (s *GeminiMessagesCompatService) HandleManagedRelayModelsUnauthorized(ctx context.Context, account *Account, headers http.Header, body []byte) {
+	if s == nil || s.rateLimitService == nil || !managedRelay(account) {
+		return
+	}
+	s.rateLimitService.HandleUpstreamError(ctx, account, http.StatusUnauthorized, headers, body)
+}
+
 func (s *GeminiMessagesCompatService) handleGeminiUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, body []byte) {
+	// Authoritative managed-relay 401 takes precedence over custom error code filters.
+	if statusCode == http.StatusUnauthorized && managedRelay(account) {
+		if s.rateLimitService != nil {
+			s.rateLimitService.HandleUpstreamError(ctx, account, statusCode, headers, body)
+		}
+		return
+	}
 	// 遵守自定义错误码策略：未命中则跳过所有限流处理
 	if !account.ShouldHandleErrorCode(statusCode) {
 		return

@@ -25,6 +25,9 @@ func NewAdminAPIKeyHandler(adminService service.AdminService) *AdminAPIKeyHandle
 // AdminUpdateAPIKeyGroupRequest represents the request to update an API key.
 type AdminUpdateAPIKeyGroupRequest struct {
 	GroupID             *int64 `json:"group_id"`               // nil=不修改, 0=解绑, >0=绑定到目标分组
+	ExpectedGroupID     *int64 `json:"expected_group_id"`      // 可选原子 CAS 预期原分组（0=必须未绑定，不匹配返回 409）
+	ExpectedUserID      *int64 `json:"expected_user_id"`       // 可选原子 CAS 预期归属用户 ID
+	RequireActive       *bool  `json:"require_active"`         // 可选原子 CAS 要求 Key 当前为 active
 	ResetRateLimitUsage *bool  `json:"reset_rate_limit_usage"` // true=重置 5h/1d/7d 限速用量
 }
 
@@ -52,7 +55,15 @@ func (h *AdminAPIKeyHandler) UpdateGroup(c *gin.Context) {
 		}
 	}
 
-	result, err := h.adminService.AdminUpdateAPIKeyGroupID(c.Request.Context(), keyID, req.GroupID)
+	updateCtx := c.Request.Context()
+	if req.ExpectedGroupID != nil || req.ExpectedUserID != nil || (req.RequireActive != nil && *req.RequireActive) {
+		updateCtx = service.WithAdminAPIKeyGroupCondition(updateCtx, service.AdminAPIKeyGroupUpdateCondition{
+			ExpectedGroupID: req.ExpectedGroupID,
+			ExpectedUserID:  req.ExpectedUserID,
+			RequireActive:   req.RequireActive != nil && *req.RequireActive,
+		})
+	}
+	result, err := h.adminService.AdminUpdateAPIKeyGroupID(updateCtx, keyID, req.GroupID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

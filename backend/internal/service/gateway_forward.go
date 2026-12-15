@@ -53,6 +53,11 @@ func (s *GatewayService) shouldRetryUpstreamError(account *Account, statusCode i
 	if account.IsOAuth() {
 		return statusCode == 403
 	}
+	// Managed relay 401 is an authoritative credential rejection; never retry it
+	// as an unhandled custom error code.
+	if statusCode == http.StatusUnauthorized && managedRelay(account) {
+		return false
+	}
 
 	// API Key 账号：未配置的错误码重试
 	return !account.ShouldHandleErrorCode(statusCode)

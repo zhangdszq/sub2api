@@ -115,6 +115,14 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		c.JSON(http.StatusOK, gemini.ModelsListResponse{Models: filterGeminiModels(mergeGeminiModelLists(gemini.DefaultModels(), agModels))})
 		return
 	}
+	if res.StatusCode == http.StatusUnauthorized {
+		h.geminiCompatService.HandleManagedRelayModelsUnauthorized(c.Request.Context(), account, res.Headers, res.Body)
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+		googleError(c, http.StatusBadGateway, "Upstream authentication failed")
+		return
+	}
 	if res.StatusCode == http.StatusOK && len(agModels) > 0 {
 		if merged, ok := appendUpstreamGeminiModels(res.Body, agModels); ok {
 			res.Body = merged
@@ -330,6 +338,14 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 	}
 	if shouldFallbackGeminiModel(modelName, res) {
 		c.JSON(http.StatusOK, gemini.FallbackModel(modelName))
+		return
+	}
+	if res.StatusCode == http.StatusUnauthorized {
+		h.geminiCompatService.HandleManagedRelayModelsUnauthorized(c.Request.Context(), account, res.Headers, res.Body)
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+		googleError(c, http.StatusBadGateway, "Upstream authentication failed")
 		return
 	}
 	writeUpstreamResponse(c, res)

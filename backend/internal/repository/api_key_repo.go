@@ -271,6 +271,19 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 	if fields.PreviousKey != "" {
 		builder.Where(apikey.UserIDEQ(key.UserID), apikey.KeyEQ(fields.PreviousKey)).SetKey(key.Key)
 	}
+	if fields.ExpectedUserID != nil {
+		builder.Where(apikey.UserIDEQ(*fields.ExpectedUserID))
+	}
+	if fields.RequireActive {
+		builder.Where(apikey.StatusEQ(service.StatusActive))
+	}
+	if fields.ExpectedGroupID != nil {
+		if *fields.ExpectedGroupID == 0 {
+			builder.Where(apikey.GroupIDIsNil())
+		} else {
+			builder.Where(apikey.GroupIDEQ(*fields.ExpectedGroupID))
+		}
+	}
 	if fields.Name {
 		builder.SetName(key.Name)
 	}
@@ -360,6 +373,17 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 		return err
 	}
 	if affected == 0 {
+		if fields.ExpectedGroupID != nil || fields.ExpectedUserID != nil || fields.RequireActive {
+			exists, existErr := client.APIKey.Query().
+				Where(apikey.IDEQ(key.ID), apikey.DeletedAtIsNil()).
+				Exist(ctx)
+			if existErr != nil {
+				return existErr
+			}
+			if exists {
+				return service.ErrAPIKeyConcurrentUpdate
+			}
+		}
 		// 更新影响行数为 0，说明记录不存在或已被软删除。
 		return service.ErrAPIKeyNotFound
 	}

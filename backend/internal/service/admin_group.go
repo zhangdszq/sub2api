@@ -1358,12 +1358,66 @@ func (s *adminServiceImpl) UpdateGroupSortOrders(ctx context.Context, updates []
 	return s.groupRepo.UpdateSortOrders(ctx, updates)
 }
 
+// AdminAPIKeyGroupUpdateCondition fences an admin group assignment against
+// concurrent group, owner, or status changes. ExpectedGroupID == 0 requires NULL.
+type AdminAPIKeyGroupUpdateCondition struct {
+	ExpectedGroupID *int64
+	ExpectedUserID  *int64
+	RequireActive   bool
+}
+
+type adminAPIKeyGroupConditionKey struct{}
+
+func WithAdminAPIKeyGroupCondition(ctx context.Context, cond AdminAPIKeyGroupUpdateCondition) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, adminAPIKeyGroupConditionKey{}, cond)
+}
+
+func adminAPIKeyGroupConditionFromContext(ctx context.Context) (AdminAPIKeyGroupUpdateCondition, bool) {
+	if ctx == nil {
+		return AdminAPIKeyGroupUpdateCondition{}, false
+	}
+	cond, ok := ctx.Value(adminAPIKeyGroupConditionKey{}).(AdminAPIKeyGroupUpdateCondition)
+	return cond, ok
+}
+
 // AdminUpdateAPIKeyGroupID 管理员修改 API Key 分组绑定
 // groupID: nil=不修改, 指向0=解绑, 指向正整数=绑定到目标分组
 func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64) (*AdminUpdateAPIKeyGroupIDResult, error) {
 	apiKey, err := s.apiKeyRepo.GetByID(ctx, keyID)
 	if err != nil {
 		return nil, err
+	}
+
+	cond, hasCond := adminAPIKeyGroupConditionFromContext(ctx)
+	if hasCond {
+		if cond.ExpectedUserID != nil && apiKey.UserID != *cond.ExpectedUserID {
+			return nil, ErrAPIKeyConcurrentUpdate
+		}
+		if cond.RequireActive && apiKey.Status != StatusActive {
+			return nil, ErrAPIKeyConcurrentUpdate
+		}
+		if cond.ExpectedGroupID != nil {
+			want := *cond.ExpectedGroupID
+			if want < 0 {
+				return nil, infraerrors.BadRequest("INVALID_EXPECTED_GROUP_ID", "expected_group_id must be non-negative")
+			}
+			var current int64
+			if apiKey.GroupID != nil {
+				current = *apiKey.GroupID
+			}
+			if current != want {
+				return nil, ErrAPIKeyConcurrentUpdate
+			}
+		}
+	}
+	updateFields := APIKeyUpdateFields{GroupID: true}
+	if hasCond {
+		updateFields.ExpectedGroupID = cond.ExpectedGroupID
+		updateFields.ExpectedUserID = cond.ExpectedUserID
+		updateFields.RequireActive = cond.RequireActive
 	}
 
 	if groupID == nil {
@@ -1426,7 +1480,7 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 			if addErr := s.userRepo.AddGroupToAllowedGroups(opCtx, apiKey.UserID, gid); addErr != nil {
 				return nil, fmt.Errorf("add group to user allowed groups: %w", addErr)
 			}
-			if err := s.apiKeyRepo.Update(opCtx, apiKey, APIKeyUpdateFields{GroupID: true}); err != nil {
+			if err := s.apiKeyRepo.Update(opCtx, apiKey, updateFields); err != nil {
 				return nil, fmt.Errorf("update api key: %w", err)
 			}
 			if tx != nil {
@@ -1450,7 +1504,7 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 	}
 
 	// 非专属分组 / 解绑：无需事务，单步更新即可
-	if err := s.apiKeyRepo.Update(ctx, apiKey, APIKeyUpdateFields{GroupID: true}); err != nil {
+	if err := s.apiKeyRepo.Update(ctx, apiKey, updateFields); err != nil {
 		return nil, fmt.Errorf("update api key: %w", err)
 	}
 

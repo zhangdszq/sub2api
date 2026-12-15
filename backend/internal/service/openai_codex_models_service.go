@@ -1884,7 +1884,14 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 		useAPIKeyUpstream:   useAPIKeyUpstream,
 	}
 	if useAPIKeyUpstream {
-		return s.fetchCachedOpenAIModels(ctx, request, s.fetchCodexModelsManifestUpstreamForRequest(request), ifNoneMatch)
+		apiKeyFetch := s.fetchCodexModelsManifestUpstreamForRequest(request)
+		return s.fetchCachedOpenAIModels(ctx, request, func(fetchCtx context.Context, etag string) (*OpenAIModelsResponse, error) {
+			manifest, fetchErr := apiKeyFetch(fetchCtx, etag)
+			if fetchErr != nil && managedRelay(account) {
+				s.handleCodexModelsManifestAccountAuthError(fetchCtx, account, credAccount, fetchErr)
+			}
+			return manifest, fetchErr
+		}, ifNoneMatch)
 	}
 	// OAuth 账号同样经过账号级缓存；闭包保留 agent identity 任务恢复逻辑，
 	// 错误时仍交给 handleCodexModelsManifestAccountAuthError 处理账号状态。
@@ -1938,7 +1945,8 @@ func (s *OpenAIGatewayService) handleCodexModelsManifestAccountAuthError(ctx con
 	if s == nil || account == nil || err == nil {
 		return
 	}
-	if credAccount == nil || !credAccount.IsOpenAIOAuth() || credAccount.IsOpenAIAgentIdentity() {
+	isOAuth := credAccount != nil && credAccount.IsOpenAIOAuth() && !credAccount.IsOpenAIAgentIdentity()
+	if !isOAuth && !managedRelay(account) {
 		return
 	}
 	var upstreamErr *codexModelsManifestUpstreamError

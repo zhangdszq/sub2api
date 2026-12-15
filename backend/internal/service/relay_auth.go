@@ -25,6 +25,23 @@ const relayAuthEpochKey = "anytoken_relay_auth_epoch"
 // of the regional plaintext key on POST /relay-auth-check).
 const RelayKeyFingerprintPrefix = "relay-key-fp:"
 
+type relayNonAuthoritativeAuthKey struct{}
+
+// WithNonAuthoritativeRelayAuthError marks errors delivered inside an already
+// authenticated transport (HTTP 200 SSE response.failed or post-handshake WS
+// event). On a managed relay those failures belong to a regional member, not
+// to rejection of the relay's own credential, so they must not hold the relay.
+func WithNonAuthoritativeRelayAuthError(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, relayNonAuthoritativeAuthKey{}, true)
+}
+
+func isNonAuthoritativeRelayAuthError(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(relayNonAuthoritativeAuthKey{}) == true
+}
+
 // RelayAuthEpoch returns the monotonic recovery/activation epoch projected into
 // extra by PostgreSQL triggers. Missing or non-numeric values return 0.
 func (a *Account) RelayAuthEpoch() int64 {

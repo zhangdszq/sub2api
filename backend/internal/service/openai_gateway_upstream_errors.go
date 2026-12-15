@@ -700,8 +700,8 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
 	}
 
-	// Check custom error codes
-	if !account.ShouldHandleErrorCode(resp.StatusCode) {
+	// Check custom error codes (authoritative managed-relay 401 always takes precedence)
+	if !account.ShouldHandleErrorCode(resp.StatusCode) && !(resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) {
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID:            opsUpstreamProxyID(account),
 			ProxyName:          opsUpstreamProxyName(account),
@@ -907,7 +907,8 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 
 	// Check custom error codes — if the account does not handle this status,
 	// return a generic error without exposing upstream details.
-	if !account.ShouldHandleErrorCode(resp.StatusCode) {
+	// Authoritative managed-relay 401 still takes precedence.
+	if !account.ShouldHandleErrorCode(resp.StatusCode) && !(resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) {
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID:            opsUpstreamProxyID(account),
 			ProxyName:          opsUpstreamProxyName(account),

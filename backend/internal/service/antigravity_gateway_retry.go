@@ -1247,8 +1247,8 @@ func (s *AntigravityGatewayService) handleUpstreamError(
 	requestedModel string,
 	groupID int64, sessionHash string, isStickySession bool,
 ) *handleModelRateLimitResult {
-	// 遵守自定义错误码策略：未命中则跳过所有限流处理
-	if !account.ShouldHandleErrorCode(statusCode) {
+	// 遵守自定义错误码策略：未命中则跳过所有限流处理（受管中继 401 始终优先进入凭据隔离）
+	if !account.ShouldHandleErrorCode(statusCode) && !(statusCode == http.StatusUnauthorized && managedRelay(account)) {
 		return nil
 	}
 	// 模型级限流处理（优先）

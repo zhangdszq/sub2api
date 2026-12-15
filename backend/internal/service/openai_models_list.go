@@ -52,8 +52,14 @@ func (s *OpenAIGatewayService) FetchOpenAIModelsList(ctx context.Context, accoun
 	}
 	response, err := s.fetchCachedOpenAIModels(ctx, request, func(fetchCtx context.Context, etag string) (*OpenAIModelsResponse, error) {
 		response, err := s.fetchOpenAIModelsUpstream(fetchCtx, request, etag)
-		if err != nil || response.NotModified {
+		if err != nil {
+			if managedRelay(account) {
+				s.handleCodexModelsManifestAccountAuthError(fetchCtx, account, credentialAccount, err)
+			}
 			return response, err
+		}
+		if response.NotModified {
+			return response, nil
 		}
 		body, err := standardOpenAIModelsBody(response.Body, false)
 		if err != nil {

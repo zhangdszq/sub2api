@@ -240,3 +240,333 @@ func TestErrorPassthroughRuleMasksUpstream401To502(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIStreamAndWSError401DoesNotHoldManagedRelay(t *testing.T) {
+	makeRelay := func() *Account {
+		a, _ := relayIncidentFixture()
+		a.Platform = PlatformOpenAI
+		a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+		delete(a.Extra, relayAuthHoldKey)
+		return a
+	}
+
+	t.Run("sse_response_failed_401_does_not_hold_relay", func(t *testing.T) {
+		a := makeRelay()
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+		openaiSvc := &OpenAIGatewayService{rateLimitService: rl}
+
+		payload := []byte(`{"type":"response.failed","response":{"error":{"status_code":401,"code":"invalid_api_key","type":"authentication_error","message":"Incorrect API key provided"}}}`)
+		status, shouldDisable := openaiSvc.handleOpenAIStreamTerminalAccountSideEffects(nil, a, payload, "Incorrect API key provided", http.Header{}, "gpt-5.4")
+		require.Equal(t, http.StatusUnauthorized, status)
+		require.False(t, shouldDisable)
+		require.Zero(t, repo.holds, "stream response.failed 401 belongs to regional member and must not hold relay")
+		require.Zero(t, repo.ordinary)
+	})
+
+	t.Run("sse_deactivated_workspace_403_does_not_disable_relay", func(t *testing.T) {
+		a := makeRelay()
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+		openaiSvc := &OpenAIGatewayService{rateLimitService: rl}
+
+		payload := []byte(`{"type":"response.failed","response":{"error":{"status_code":403,"code":"deactivated_workspace","message":"workspace deactivated"}}}`)
+		_, shouldDisable := openaiSvc.handleOpenAIStreamTerminalAccountSideEffects(nil, a, payload, "workspace deactivated", http.Header{}, "gpt-5.4")
+		require.False(t, shouldDisable)
+		require.Zero(t, repo.holds)
+		require.Zero(t, repo.ordinary)
+	})
+
+	t.Run("ws_event_401_does_not_hold_relay", func(t *testing.T) {
+		a := makeRelay()
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+		openaiSvc := &OpenAIGatewayService{rateLimitService: rl}
+
+		payload := []byte(`{"type":"response.failed","response":{"error":{"status_code":401,"code":"invalid_api_key","message":"unauthorized"}}}`)
+		handled := openaiSvc.handleOpenAIWSFailureAccountSideEffects(context.Background(), a, "gpt-5.4", http.Header{}, payload)
+		require.True(t, handled)
+		require.Zero(t, repo.holds, "post-handshake WS frame 401 must not hold relay")
+		require.Zero(t, repo.ordinary)
+	})
+}
+
+func TestOpenAIWSHandshake401HoldsManagedRelay(t *testing.T) {
+	a, _ := relayIncidentFixture()
+	a.Platform = PlatformOpenAI
+	a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+	delete(a.Extra, relayAuthHoldKey)
+
+	repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+	rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+	openaiSvc := &OpenAIGatewayService{rateLimitService: rl}
+
+	dialErr := &openAIWSDialError{
+		StatusCode:   http.StatusUnauthorized,
+		ResponseBody: []byte(`{"error":{"type":"authentication_error","message":"invalid api key"}}`),
+		Err:          fmt.Errorf("unexpected status 401"),
+	}
+	openaiSvc.handleOpenAIWSDialTransientFailure(context.Background(), a, "gpt-5.4", dialErr)
+	require.Equal(t, 1, repo.holds, "WS handshake 401 rejects relay credential and must hold relay")
+	require.Zero(t, repo.ordinary)
+
+	// Non-managed API key account retains prior behavior on WS dial 401.
+	plain := &Account{ID: 99, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	openaiSvc.handleOpenAIWSDialTransientFailure(context.Background(), plain, "gpt-5.4", dialErr)
+	require.Equal(t, 1, repo.holds)
+	require.Zero(t, repo.ordinary)
+}
+
+func TestManagedRelay401PrecedenceOverPoolModeCustomCodesAndTempUnsched(t *testing.T) {
+	newRelay := func(creds map[string]any) *Account {
+		a, _ := relayIncidentFixture()
+		a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+		delete(a.Extra, relayAuthHoldKey)
+		for k, v := range creds {
+			a.Credentials[k] = v
+		}
+		return a
+	}
+
+	t.Run("pool_mode_still_holds_managed_relay", func(t *testing.T) {
+		a := newRelay(map[string]any{"pool_mode": true})
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+		require.Equal(t, ErrorPolicyMatched, rl.CheckErrorPolicy(context.Background(), a, http.StatusUnauthorized, nil))
+		require.True(t, rl.HandleUpstreamError(context.Background(), a, http.StatusUnauthorized, http.Header{}, nil))
+		require.Equal(t, 1, repo.holds)
+	})
+
+	t.Run("custom_error_codes_excluding_401_still_holds_managed_relay", func(t *testing.T) {
+		a := newRelay(map[string]any{
+			"custom_error_codes_enabled": true,
+			"custom_error_codes":         []any{float64(429), float64(503)},
+		})
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+		gw := &GatewayService{}
+		require.False(t, gw.shouldRetryUpstreamError(a, http.StatusUnauthorized))
+		require.Equal(t, ErrorPolicyMatched, rl.CheckErrorPolicy(context.Background(), a, http.StatusUnauthorized, nil))
+		require.True(t, rl.HandleUpstreamError(context.Background(), a, http.StatusUnauthorized, http.Header{}, nil))
+		require.Equal(t, 1, repo.holds)
+	})
+
+	t.Run("ordinary_account_keeps_pool_mode_and_custom_code_skip", func(t *testing.T) {
+		a := &Account{
+			ID: 77, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
+			Credentials: map[string]any{
+				"api_key":                    "ordinary",
+				"custom_error_codes_enabled": true,
+				"custom_error_codes":         []any{float64(429), float64(503)},
+			},
+		}
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+		require.Equal(t, ErrorPolicySkipped, rl.CheckErrorPolicy(context.Background(), a, http.StatusUnauthorized, nil))
+		require.False(t, rl.HandleUpstreamError(context.Background(), a, http.StatusUnauthorized, http.Header{}, nil))
+		require.Zero(t, repo.holds)
+		require.Zero(t, repo.ordinary)
+	})
+}
+
+func TestOpenAIModelsDiscovery401HoldsManagedRelay(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		call  func(svc *OpenAIGatewayService, a *Account) error
+	}{
+		{
+			name: "standard_models_list",
+			call: func(svc *OpenAIGatewayService, a *Account) error {
+				_, err := svc.FetchOpenAIModelsList(context.Background(), a)
+				return err
+			},
+		},
+		{
+			name: "codex_models_manifest",
+			call: func(svc *OpenAIGatewayService, a *Account) error {
+				_, err := svc.FetchCodexModelsManifest(context.Background(), a, CodexCanonicalClientVersion(), "")
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := relayIncidentFixture()
+			a.Platform = PlatformOpenAI
+			a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+			delete(a.Extra, relayAuthHoldKey)
+
+			repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+			rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+			up := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Www-Authenticate": []string{"Bearer"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"invalid relay key"}}`)),
+			}}
+			svc := &OpenAIGatewayService{
+				accountRepo:      repo,
+				rateLimitService: rl,
+				httpUpstream:     up,
+				cfg:              upstreamModelSyncTestConfig(),
+			}
+
+			err := tc.call(svc, a)
+			require.Error(t, err)
+			require.Equal(t, 1, repo.holds, "managed relay 401 on models discovery must record hold")
+
+			// Ordinary custom API key provider must not be disabled on /models 401.
+			plain := &Account{
+				ID: 88, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true,
+				Credentials: map[string]any{"api_key": "custom", "base_url": "https://custom.example.com"},
+			}
+			up.resp = &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"nope"}}`)),
+			}
+			err = tc.call(svc, plain)
+			require.Error(t, err)
+			require.Equal(t, 1, repo.holds)
+			require.Zero(t, repo.ordinary)
+		})
+	}
+}
+
+type relayAdminAccountBillingStub struct {
+	AccountRepository
+	row          *Account
+	lastSettings AccountBillingSettingsUpdate
+	updates      int
+}
+
+func (s *relayAdminAccountBillingStub) GetByID(context.Context, int64) (*Account, error) {
+	cp := *s.row
+	cp.Credentials = make(map[string]any, len(s.row.Credentials))
+	for k, v := range s.row.Credentials {
+		cp.Credentials[k] = v
+	}
+	cp.Extra = make(map[string]any, len(s.row.Extra))
+	for k, v := range s.row.Extra {
+		cp.Extra[k] = v
+	}
+	cp.GroupIDs = append([]int64(nil), s.row.GroupIDs...)
+	return &cp, nil
+}
+
+func (s *relayAdminAccountBillingStub) UpdateWithAccountBillingSettings(_ context.Context, _ *Account, settings AccountBillingSettingsUpdate) error {
+	s.updates++
+	s.lastSettings = settings
+	return nil
+}
+
+func TestAdminUpdateAccountExpectedUpdatedAtAndPreserveHold(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	held, _ := relayIncidentFixture()
+	held.UpdatedAt = now
+	held.Schedulable = false
+	held.GroupIDs = []int64{10}
+
+	t.Run("stale_expected_updated_at_returns_conflict", func(t *testing.T) {
+		stub := &relayAdminAccountBillingStub{row: held}
+		svc := &adminServiceImpl{accountRepo: stub, accountBillingRepo: stub}
+		stale := now.Add(-5 * time.Second).Format(time.RFC3339Nano)
+		_, err := svc.UpdateAccount(context.Background(), held.ID, &UpdateAccountInput{
+			ExpectedUpdatedAt: &stale,
+			Status:            StatusActive,
+		})
+		require.ErrorIs(t, err, ErrAccountConcurrentUpdate)
+		require.Zero(t, stub.updates)
+	})
+
+	t.Run("rolling_upgrade_routine_put_preserves_hold", func(t *testing.T) {
+		stub := &relayAdminAccountBillingStub{row: held}
+		svc := &adminServiceImpl{accountRepo: stub, accountBillingRepo: stub}
+		conc := 20
+		_, err := svc.UpdateAccount(context.Background(), held.ID, &UpdateAccountInput{
+			Type:        AccountTypeAPIKey,
+			Concurrency: &conc,
+			Credentials: map[string]any{"base_url": held.Credentials["base_url"], "api_key": "saved"},
+			Extra:       map[string]any{"anytoken_cluster_code": "POOL", "anytoken_relay_node_code": "region"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, stub.updates)
+		require.True(t, stub.lastSettings.PreserveRelayAuthHold)
+		require.True(t, stub.lastSettings.RelayVersionFenced)
+	})
+
+	t.Run("credentials_change_does_not_silently_preserve_hold", func(t *testing.T) {
+		stub := &relayAdminAccountBillingStub{row: held}
+		svc := &adminServiceImpl{accountRepo: stub, accountBillingRepo: stub}
+		_, err := svc.UpdateAccount(context.Background(), held.ID, &UpdateAccountInput{
+			Credentials: map[string]any{"base_url": held.Credentials["base_url"], "api_key": "saved", "model_mapping": map[string]any{"a": "b"}},
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, stub.updates)
+		require.False(t, stub.lastSettings.PreserveRelayAuthHold)
+	})
+}
+
+type relayCASAPIKeyRepoStub struct {
+	APIKeyRepository
+	key        *APIKey
+	lastFields APIKeyUpdateFields
+	updated    int
+}
+
+func (r *relayCASAPIKeyRepoStub) GetByID(context.Context, int64) (*APIKey, error) {
+	cp := *r.key
+	return &cp, nil
+}
+
+func (r *relayCASAPIKeyRepoStub) Update(_ context.Context, _ *APIKey, fields APIKeyUpdateFields) error {
+	r.updated++
+	r.lastFields = fields
+	return nil
+}
+
+type relayCASGroupRepoStub struct {
+	GroupRepository
+	group *Group
+}
+
+func (r *relayCASGroupRepoStub) GetByID(context.Context, int64) (*Group, error) {
+	return r.group, nil
+}
+
+func TestAdminUpdateAPIKeyGroupConditionalCAS(t *testing.T) {
+	existingGroup := int64(99)
+	targetGroup := int64(55)
+	expectedUnbound := int64(0)
+	expectedOwner := int64(1)
+
+	t.Run("rejects_key_bound_to_other_group", func(t *testing.T) {
+		keyRepo := &relayCASAPIKeyRepoStub{key: &APIKey{ID: 7, UserID: 1, Status: StatusActive, GroupID: &existingGroup}}
+		svc := &adminServiceImpl{apiKeyRepo: keyRepo}
+		ctx := WithAdminAPIKeyGroupCondition(context.Background(), AdminAPIKeyGroupUpdateCondition{
+			ExpectedGroupID: &expectedUnbound,
+			ExpectedUserID:  &expectedOwner,
+			RequireActive:   true,
+		})
+		_, err := svc.AdminUpdateAPIKeyGroupID(ctx, 7, &targetGroup)
+		require.ErrorIs(t, err, ErrAPIKeyConcurrentUpdate)
+		require.Zero(t, keyRepo.updated)
+	})
+
+	t.Run("propagates_cas_fields_to_repository_update", func(t *testing.T) {
+		keyRepo := &relayCASAPIKeyRepoStub{key: &APIKey{ID: 7, UserID: 1, Status: StatusActive, GroupID: nil}}
+		groupRepo := &relayCASGroupRepoStub{group: &Group{ID: targetGroup, Status: StatusActive}}
+		svc := &adminServiceImpl{apiKeyRepo: keyRepo, groupRepo: groupRepo}
+		ctx := WithAdminAPIKeyGroupCondition(context.Background(), AdminAPIKeyGroupUpdateCondition{
+			ExpectedGroupID: &expectedUnbound,
+			ExpectedUserID:  &expectedOwner,
+			RequireActive:   true,
+		})
+		_, err := svc.AdminUpdateAPIKeyGroupID(ctx, 7, &targetGroup)
+		require.NoError(t, err)
+		require.Equal(t, 1, keyRepo.updated)
+		require.NotNil(t, keyRepo.lastFields.ExpectedGroupID)
+		require.Zero(t, *keyRepo.lastFields.ExpectedGroupID)
+		require.NotNil(t, keyRepo.lastFields.ExpectedUserID)
+		require.Equal(t, int64(1), *keyRepo.lastFields.ExpectedUserID)
+		require.True(t, keyRepo.lastFields.RequireActive)
+	})
+}

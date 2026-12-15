@@ -1,11 +1,16 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -87,5 +92,151 @@ func TestGatewayModelsRelayProbeBypassesPinnedOpenAIModels(t *testing.T) {
 		h.Models(c)
 
 		require.Equal(t, http.StatusInternalServerError, rec.Code)
+	})
+}
+
+type geminiModelsRelayAccountRepoStub struct {
+	service.AccountRepository
+	account *service.Account
+	holds   int
+}
+
+func (r *geminiModelsRelayAccountRepoStub) ListSchedulableByGroupIDAndPlatform(_ context.Context, _ int64, platform string) ([]service.Account, error) {
+	if r.account == nil || r.account.Platform != platform {
+		return nil, nil
+	}
+	return []service.Account{*r.account}, nil
+}
+
+func (r *geminiModelsRelayAccountRepoStub) ListSchedulableByPlatform(_ context.Context, platform string) ([]service.Account, error) {
+	if r.account == nil || r.account.Platform != platform {
+		return nil, nil
+	}
+	return []service.Account{*r.account}, nil
+}
+
+func (r *geminiModelsRelayAccountRepoStub) ListSchedulableByGroupIDAndPlatforms(_ context.Context, _ int64, platforms []string) ([]service.Account, error) {
+	if r.account == nil {
+		return nil, nil
+	}
+	for _, p := range platforms {
+		if r.account.Platform == p {
+			return []service.Account{*r.account}, nil
+		}
+	}
+	return nil, nil
+}
+
+func (r *geminiModelsRelayAccountRepoStub) ListSchedulableByPlatforms(_ context.Context, platforms []string) ([]service.Account, error) {
+	return r.ListSchedulableByGroupIDAndPlatforms(context.Background(), 0, platforms)
+}
+
+func (r *geminiModelsRelayAccountRepoStub) HoldRelayAuth(context.Context, *service.Account, string) (bool, error) {
+	r.holds++
+	return true, nil
+}
+
+func (r *geminiModelsRelayAccountRepoStub) RecordRelayProbe(context.Context, *service.Account, service.RelayAuthCheck, bool) (string, bool, error) {
+	return "", false, nil
+}
+
+func (r *geminiModelsRelayAccountRepoStub) RecoverRelayAuth(context.Context, *service.Account, service.RelayAuthCheck) (bool, error) {
+	return false, nil
+}
+
+type geminiModelsHTTPUpstreamStub struct {
+	status  int
+	headers http.Header
+	body    string
+}
+
+func (u *geminiModelsHTTPUpstreamStub) Do(*http.Request, string, int64, int) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: u.status,
+		Header:     u.headers.Clone(),
+		Body:       io.NopCloser(strings.NewReader(u.body)),
+	}, nil
+}
+
+func (u *geminiModelsHTTPUpstreamStub) DoWithTLS(*http.Request, string, int64, int, *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(nil, "", 0, 0)
+}
+
+func TestGeminiV1BetaModelsUnauthorizedHoldsRelayAndSanitizesResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(88)
+	makeHandler := func(status int, hdrs http.Header, body string) (*GatewayHandler, *geminiModelsRelayAccountRepoStub) {
+		acc := &service.Account{
+			ID: 5, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey,
+			Status: service.StatusActive, Schedulable: true,
+			Credentials: map[string]any{"api_key": "relay-secret", "base_url": "https://region.example.com"},
+			Extra:       map[string]any{"anytoken_relay_node_code": "jp-node", "anytoken_cluster_code": "GEM"},
+		}
+		repo := &geminiModelsRelayAccountRepoStub{account: acc}
+		cfg := &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}}
+		rl := service.NewRateLimitService(repo, nil, cfg, nil, nil)
+		up := &geminiModelsHTTPUpstreamStub{status: status, headers: hdrs, body: body}
+		compat := service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, rl, up, nil, cfg)
+		return &GatewayHandler{geminiCompatService: compat}, repo
+	}
+
+	for _, tc := range []struct {
+		name string
+		call func(h *GatewayHandler, c *gin.Context)
+	}{
+		{
+			name: "list_models_401_holds_and_sanitizes",
+			call: func(h *GatewayHandler, c *gin.Context) {
+				c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
+				h.GeminiV1BetaListModels(c)
+			},
+		},
+		{
+			name: "get_model_401_holds_and_sanitizes",
+			call: func(h *GatewayHandler, c *gin.Context) {
+				c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models/gemini-2.5-pro", nil)
+				c.Params = gin.Params{{Key: "model", Value: "gemini-2.5-pro"}}
+				h.GeminiV1BetaGetModel(c)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, repo := makeHandler(
+				http.StatusUnauthorized,
+				http.Header{"Www-Authenticate": []string{"Bearer error=invalid_token"}, "Retry-After": []string{"15"}},
+				`{"error":{"message":"leaked relay token detail"}}`,
+			)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+				ID: 1, GroupID: &groupID, Group: &service.Group{ID: groupID, Platform: service.PlatformGemini},
+			})
+			tc.call(h, c)
+
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+			require.Empty(t, rec.Header().Get("WWW-Authenticate"))
+			require.Empty(t, rec.Header().Get("Retry-After"))
+			require.NotContains(t, rec.Body.String(), "leaked relay token detail")
+			require.Equal(t, 1, repo.holds, "managed Gemini relay 401 on models endpoint must hold relay")
+		})
+	}
+
+	t.Run("insufficient_scope_still_falls_back_without_holding", func(t *testing.T) {
+		h, repo := makeHandler(
+			http.StatusUnauthorized,
+			http.Header{"Www-Authenticate": []string{`Bearer error="insufficient_scope"`}},
+			`{"error":{"message":"insufficient authentication scopes"}}`,
+		)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+			ID: 1, GroupID: &groupID, Group: &service.Group{ID: groupID, Platform: service.PlatformGemini},
+		})
+		h.GeminiV1BetaListModels(c)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Zero(t, repo.holds)
 	})
 }

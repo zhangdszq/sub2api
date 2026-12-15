@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -599,7 +600,25 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if err != nil {
 		return nil, err
 	}
+	var expectedUpdatedAt *time.Time
+	if input.ExpectedUpdatedAt != nil && strings.TrimSpace(*input.ExpectedUpdatedAt) != "" {
+		parsed, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(*input.ExpectedUpdatedAt))
+		if parseErr != nil {
+			return nil, infraerrors.BadRequest("INVALID_EXPECTED_UPDATED_AT", "invalid expected_updated_at timestamp")
+		}
+		if !account.UpdatedAt.IsZero() && !account.UpdatedAt.Equal(parsed) {
+			return nil, ErrAccountConcurrentUpdate
+		}
+		expectedUpdatedAt = &parsed
+	}
 	wasManagedRelay := account.Type == AccountTypeAPIKey && account.GetExtraString("anytoken_relay_node_code") != ""
+	hadRelayAuthHold := wasManagedRelay && account.Status == StatusError && !account.Schedulable && account.Extra != nil && account.Extra[relayAuthHoldKey] != nil
+	origType := account.Type
+	origProxyID := account.ProxyID
+	origNodeCode := account.GetExtraString("anytoken_relay_node_code")
+	origClusterCode := account.GetExtraString("anytoken_cluster_code")
+	origCredsJSON, origCredsErr := marshalJSONMapForCompare(account.Credentials)
+	origGroupIDs := append([]int64(nil), account.GroupIDs...)
 	if account.Platform == PlatformTypeSafe && input.Type != "" && input.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
@@ -932,6 +951,20 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		updater, _ = s.accountRepo.(AccountBillingSettingsRepository)
 	}
 	credentialsModified := (account.IsCredentialShadow() && input.Credentials != nil) || len(input.Credentials) > 0
+	newCredsJSON, newCredsErr := marshalJSONMapForCompare(account.Credentials)
+	credentialsUnchanged := origCredsErr == nil && newCredsErr == nil && bytes.Equal(origCredsJSON, newCredsJSON)
+	// During rolling upgrades, an older control plane may send a routine reconcile
+	// PUT (concurrency/priority/extra with identical credentials, proxy, groups and no
+	// status change) on an already-held relay. Preserve the owned incident when no
+	// auth-, scheduling- or routing-relevant field actually changed.
+	preserveRelayAuthHold := hadRelayAuthHold &&
+		input.Status == "" &&
+		account.Type == origType &&
+		int64PtrEqual(account.ProxyID, origProxyID) &&
+		account.GetExtraString("anytoken_relay_node_code") == origNodeCode &&
+		account.GetExtraString("anytoken_cluster_code") == origClusterCode &&
+		credentialsUnchanged &&
+		(input.GroupIDs == nil || sameInt64Slice(origGroupIDs, *input.GroupIDs))
 	if updater != nil {
 		if err := updater.UpdateWithAccountBillingSettings(
 			ctx, account, AccountBillingSettingsUpdate{
@@ -940,7 +973,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				SetName: input.Name != "", SetNotes: input.Notes != nil,
 				SkipCredentialsUpdate:     !credentialsModified,
 				PreserveUsageObservations: account.Platform == PlatformAnthropic,
-				RelayVersionFenced:        wasManagedRelay,
+				RelayVersionFenced:        wasManagedRelay || expectedUpdatedAt != nil,
+				ExpectedUpdatedAt:         expectedUpdatedAt,
+				PreserveRelayAuthHold:     preserveRelayAuthHold,
 			},
 		); err != nil {
 			return nil, err
@@ -990,6 +1025,35 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		return nil, err
 	}
 	return updated, nil
+}
+
+func int64PtrEqual(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func sameInt64Slice(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func marshalJSONMapForCompare(m map[string]any) ([]byte, error) {
+	if len(m) == 0 {
+		return []byte("{}"), nil
+	}
+	return json.Marshal(m)
 }
 
 // PreserveAnthropicUsageObservations keeps the gateway's latest samples and
