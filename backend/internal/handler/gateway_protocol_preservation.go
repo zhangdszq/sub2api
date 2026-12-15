@@ -101,7 +101,10 @@ func (h *GatewayHandler) validateMessagesTopLevelFields(c *gin.Context, key *ser
 func (h *GatewayHandler) generateMessagesSessionHash(c *gin.Context, key *service.APIKey, parsed *service.ParsedRequest) string {
 	platform := resolveMessagesTargetPlatform(c, key)
 	if platform == service.PlatformAnthropic && h.gatewayService.NativeAnthropicProtocolForUser(c.Request.Context()) {
-		return h.gatewayService.GenerateNativeAnthropicSessionHash(parsed)
+		hash := h.gatewayService.GenerateNativeAnthropicSessionHash(parsed)
+		// Save the ingress choice before the forwarding copy drops metadata.
+		service.SetNativeMessagesRelaySession(c, hash)
+		return hash
 	}
 	return h.gatewayService.GenerateSessionHash(parsed)
 }

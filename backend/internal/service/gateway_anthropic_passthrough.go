@@ -1000,7 +1000,16 @@ func writeAnthropicPassthroughResponseHeaders(dst http.Header, src http.Header, 
 	if dst == nil || src == nil {
 		return
 	}
-	responseheaders.WriteFilteredHeaders(dst, src, filter)
+	// The worker echoes our internal binding. Only echo the original client
+	// ID set by the handler, even with a custom response header allowlist.
+	for name, values := range responseheaders.FilterHeaders(src, filter) {
+		if strings.EqualFold(name, ClientSessionIDHeader) {
+			continue
+		}
+		for _, value := range values {
+			dst.Add(name, value)
+		}
+	}
 	// Never expose an upstream marker via custom header allowlists. A local
 	// masked 401 has an empty source header set and its own trusted marker.
 	if len(src.Values(relayFailureHeader)) != 0 {

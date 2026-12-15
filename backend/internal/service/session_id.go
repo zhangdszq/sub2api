@@ -82,6 +82,16 @@ func apiKeyIDFromGinContext(c *gin.Context) int64 {
 // preserve sticky routing even when the client did not send X-Session-Id.
 const responsesPromptCacheKeyRelayContextKey = "anytoken_responses_prompt_cache_key"
 
+const nativeMessagesRelaySessionKey = "anytoken_native_messages_relay_session"
+
+// SetNativeMessagesRelaySession remembers the native affinity hash for Messages
+// and count_tokens. The trace ID may come from a different header.
+func SetNativeMessagesRelaySession(c *gin.Context, hash string) {
+	if c != nil {
+		c.Set(nativeMessagesRelaySessionKey, hash)
+	}
+}
+
 // setResponsesPromptCacheKeyForRelay attaches a sanitized prompt_cache_key to c
 // for downstream AnyToken relay session propagation.
 func setResponsesPromptCacheKeyForRelay(c *gin.Context, raw string) {
@@ -125,10 +135,18 @@ func applyAnyTokenRelaySessionHeader(c *gin.Context, account *Account, req *http
 			sid = "prompt-cache-key:" + pck
 		}
 	}
-	if sid == "" {
+	keyID := apiKeyIDFromGinContext(c)
+	if keyID <= 0 {
 		return
 	}
-	relaySID := DeriveAnyTokenRelaySessionID(apiKeyIDFromGinContext(c), sid)
+	relaySID := DeriveAnyTokenRelaySessionID(keyID, sid)
+	if relaySID == "" && account.Platform == PlatformAnthropic {
+		if hash := c.GetString(nativeMessagesRelaySessionKey); hash != "" {
+			// Keep generated bindings distinct from identical caller-supplied IDs.
+			sum := sha256.Sum256([]byte("anytoken-messages-relay-v1\n" + strconv.FormatInt(keyID, 10) + "\n" + hash))
+			relaySID = "at-sid-v1-" + hex.EncodeToString(sum[:16])
+		}
+	}
 	if relaySID != "" {
 		req.Header.Set(ClientSessionIDHeader, relaySID)
 	}

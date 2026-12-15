@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -240,6 +242,60 @@ func TestApplyAnyTokenRelaySessionHeader_TrustedRelayOnly(t *testing.T) {
 	thirdPartyReq.Header.Set("X-Session-Id", "leaked-header")
 	applyAnyTokenRelaySessionHeader(c, nonRelayCustom, thirdPartyReq)
 	require.Empty(t, thirdPartyReq.Header.Get(ClientSessionIDHeader))
+}
+
+func TestNativeMessagesRelayPreservesAffinityAfterMetadataRemoval(t *testing.T) {
+	svc := &GatewayService{}
+	relay := &Account{Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+		Credentials: map[string]any{"base_url": "https://worker.internal"},
+		Extra:       map[string]any{"anytoken_relay_node_code": "worker"}}
+	session := func(id int64, user, tool, path string) (string, string) {
+		body := []byte(`{"metadata":{"user_id":"` + user + `"},"tools":[{"name":"` + tool + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello"}]}`)
+		p, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
+		require.NoError(t, err)
+		p.SessionContext = &SessionContext{APIKeyID: id}
+		hash := svc.GenerateNativeAnthropicSessionHash(p)
+		c := newSessionHeaderContext(t, nil)
+		c.Set("api_key", &APIKey{ID: id})
+		SetNativeMessagesRelaySession(c, hash)
+		wire, err := svc.anthropicForwardingRequest(context.Background(), relay, p)
+		require.NoError(t, err)
+		require.Empty(t, wire.MetadataUserID)
+		req := httptest.NewRequest(http.MethodPost, "https://worker.internal"+path, nil)
+		applyAnyTokenRelaySessionHeader(c, relay, req)
+		sid := req.Header.Get(ClientSessionIDHeader)
+		require.NotEmpty(t, sid)
+		require.NotContains(t, sid, user)
+		require.NotEqual(t, DeriveAnyTokenRelaySessionID(id, hash), sid)
+		wire.SessionContext = &SessionContext{APIKeyID: 200, ExplicitSessionID: sid}
+		workerHash := svc.GenerateNativeAnthropicSessionHash(wire)
+		req.URL.Host = "api.anthropic.com"
+		applyAnyTokenRelaySessionHeader(c, relay, req)
+		require.Empty(t, req.Header.Get(ClientSessionIDHeader))
+		return sid, workerHash
+	}
+	id, a := session(7, "user-1", "tool-a", "/v1/messages")
+	id2, b := session(7, "user-1", "tool-b", "/v1/messages/count_tokens")
+	require.Equal(t, id, id2)
+	require.Equal(t, a, b)
+	_, other := session(7, "user-2", "tool-a", "/v1/messages")
+	require.NotEqual(t, a, other)
+	_, anotherTenant := session(8, "user-1", "tool-a", "/v1/messages")
+	require.NotEqual(t, a, anotherTenant)
+}
+
+func TestNativeMessagesRelayDoesNotEchoWorkerSession(t *testing.T) {
+	filter := responseheaders.CompileHeaderFilter(config.ResponseHeaderConfig{
+		Enabled: true, AdditionalAllowed: []string{ClientSessionIDHeader, "x-extra"},
+	})
+	src := http.Header{"x-session-id": {"at-sid-v1-worker"}, "X-Extra": {"value"}}
+	dst := make(http.Header)
+	writeAnthropicPassthroughResponseHeaders(dst, src, filter)
+	require.Empty(t, dst.Values(ClientSessionIDHeader))
+	require.Equal(t, "value", dst.Get("X-Extra"))
+	dst.Set(ClientSessionIDHeader, "client")
+	writeAnthropicPassthroughResponseHeaders(dst, src, filter)
+	require.Equal(t, []string{"client"}, dst.Values(ClientSessionIDHeader))
 }
 
 func TestResolveTraceSessionID_ExplicitHeaderPrecedesFallback(t *testing.T) {

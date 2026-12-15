@@ -980,6 +980,7 @@ type GatewayService struct {
 	primaryPoolCandidatesTTL   time.Duration
 	egressCanary               *anthropicEgressCanary
 	selectionFreshness         localSelectionFreshness
+	proLoad                    proLoadSampler
 }
 
 func (s *GatewayService) anthropicEgressCanary() *anthropicEgressCanary {

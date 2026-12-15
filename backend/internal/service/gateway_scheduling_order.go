@@ -23,6 +23,7 @@ type schedulingOrder struct {
 	options       schedulingOrderOptions
 	model         string
 	freshness     *localSelectionFreshness
+	proLoad       *proLoadSnapshot
 	input         []accountWithLoad
 	retries       []rankedAccount
 	firstTried    int64
@@ -33,7 +34,11 @@ type schedulingOrder struct {
 }
 
 func (s *GatewayService) newSchedulingOrder(accounts []accountWithLoad, model string, options schedulingOrderOptions) *schedulingOrder {
-	return &schedulingOrder{input: accounts, model: model, options: options, freshness: &s.selectionFreshness}
+	o := &schedulingOrder{input: accounts, model: model, options: options, freshness: &s.selectionFreshness}
+	if !options.random {
+		o.proLoad = s.proLoad.forOrder(accounts, model, time.Now())
+	}
+	return o
 }
 
 func (o *schedulingOrder) next() *accountWithLoad {
@@ -206,9 +211,12 @@ func (o *schedulingOrder) first() *accountWithLoad {
 }
 
 type localAccountRank struct {
-	pending   int
-	used      time.Time
-	preferred bool
+	pending          int
+	sinceSample      bool
+	activeSessions   int
+	requests, tokens int64
+	used             time.Time
+	preferred        bool
 }
 
 func (o *schedulingOrder) rankLocked(a *Account, now time.Time) localAccountRank {
@@ -224,11 +232,39 @@ func (o *schedulingOrder) rankLocked(a *Account, now time.Time) localAccountRank
 	if local, ok := o.freshness.entries[a.ID]; ok && now.Sub(local.at) <= localSelectionFreshnessTTL && local.at.After(r.used) {
 		r.used = local.at
 	}
+	if o.proLoad != nil {
+		load, ok := o.proLoad.accounts[a.ID]
+		if !ok {
+			return r
+		}
+		// A just-admitted session may not yet appear in either batch.
+		r.sinceSample = r.used.After(o.proLoad.at)
+		r.activeSessions = load.active
+		r.requests, r.tokens = load.requests, load.tokens
+	}
 	return r
 }
 
 func compareLocalRank(a, b localAccountRank) int {
 	if c := cmp.Compare(a.pending, b.pending); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.activeSessions, b.activeSessions); c != 0 {
+		return c
+	}
+	if c := falseFirst(a.sinceSample, b.sinceSample); c != 0 {
+		return c
+	}
+	// After every peer has been picked, rotate until new counters arrive.
+	if a.sinceSample && b.sinceSample {
+		if c := a.used.Compare(b.used); c != 0 {
+			return c
+		}
+	}
+	if c := cmp.Compare(a.requests, b.requests); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.tokens, b.tokens); c != 0 {
 		return c
 	}
 	if c := a.used.Compare(b.used); c != 0 {

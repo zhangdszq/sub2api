@@ -62,6 +62,9 @@ func TestNativeMessagesSessionPolicyScope(t *testing.T) {
 					got := h.generateMessagesSessionHash(c, key, parsed)
 					if !tc.native {
 						require.Equal(t, svc.GenerateSessionHash(parsed), got)
+						require.Empty(t, c.GetString("anytoken_native_messages_relay_session"))
+					} else {
+						require.Equal(t, got, c.GetString("anytoken_native_messages_relay_session"))
 					}
 					hashes = append(hashes, got)
 				}

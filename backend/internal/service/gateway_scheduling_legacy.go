@@ -160,6 +160,7 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)
 	}
+	s.observeProAccounts(accounts)
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
 	opts := schedulingOrderOptions{preferOAuth: platform == PlatformGemini}

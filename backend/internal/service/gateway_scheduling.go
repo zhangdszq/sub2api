@@ -327,6 +327,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 	if len(accounts) == 0 {
 		return nil, ErrNoAvailableAccounts
 	}
+	s.observeProAccounts(accounts)
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
 
