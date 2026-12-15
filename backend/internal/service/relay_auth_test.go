@@ -277,6 +277,33 @@ func TestOpenAIStreamAndWSError401DoesNotHoldManagedRelay(t *testing.T) {
 		require.Zero(t, repo.ordinary)
 	})
 
+	t.Run("sse_structured_403_invalid_api_key_does_not_disable_relay", func(t *testing.T) {
+		a := makeRelay()
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+		openaiSvc := &OpenAIGatewayService{rateLimitService: rl}
+
+		payload := []byte(`{"type":"response.failed","response":{"error":{"status_code":403,"code":"invalid_api_key","type":"authentication_error","message":"Incorrect API key provided"}}}`)
+		status, shouldDisable := openaiSvc.handleOpenAIStreamTerminalAccountSideEffects(nil, a, payload, "Incorrect API key provided", http.Header{}, "gpt-5.4")
+		require.Equal(t, http.StatusForbidden, status)
+		require.False(t, shouldDisable)
+		require.Zero(t, repo.holds)
+		require.Zero(t, repo.ordinary, "structured stream 403 must not reach ordinary 403 penalty machinery")
+	})
+
+	t.Run("ws_structured_403_invalid_api_key_does_not_disable_relay", func(t *testing.T) {
+		a := makeRelay()
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+		openaiSvc := &OpenAIGatewayService{rateLimitService: rl}
+
+		payload := []byte(`{"type":"response.failed","response":{"error":{"status_code":403,"code":"invalid_api_key","type":"authentication_error","message":"Incorrect API key provided"}}}`)
+		handled := openaiSvc.handleOpenAIWSFailureAccountSideEffects(context.Background(), a, "gpt-5.4", http.Header{}, payload)
+		require.True(t, handled)
+		require.Zero(t, repo.holds)
+		require.Zero(t, repo.ordinary)
+	})
+
 	t.Run("ws_event_401_does_not_hold_relay", func(t *testing.T) {
 		a := makeRelay()
 		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
@@ -493,11 +520,37 @@ func TestAdminUpdateAccountExpectedUpdatedAtAndPreserveHold(t *testing.T) {
 		require.True(t, stub.lastSettings.RelayVersionFenced)
 	})
 
-	t.Run("credentials_change_does_not_silently_preserve_hold", func(t *testing.T) {
+	t.Run("rolling_upgrade_unversioned_active_status_put_rejected_on_held_relay", func(t *testing.T) {
 		stub := &relayAdminAccountBillingStub{row: held}
 		svc := &adminServiceImpl{accountRepo: stub, accountBillingRepo: stub}
 		_, err := svc.UpdateAccount(context.Background(), held.ID, &UpdateAccountInput{
-			Credentials: map[string]any{"base_url": held.Credentials["base_url"], "api_key": "saved", "model_mapping": map[string]any{"a": "b"}},
+			Status:      StatusActive,
+			Credentials: map[string]any{"base_url": held.Credentials["base_url"], "api_key": "saved"},
+			Extra:       map[string]any{"anytoken_cluster_code": "POOL", "anytoken_relay_node_code": "region"},
+		})
+		require.ErrorIs(t, err, ErrAccountConcurrentUpdate)
+		require.Zero(t, stub.updates, "unversioned rolling-upgrade PUT with status=active must not destroy a fresh hold")
+	})
+
+	t.Run("explicit_force_override_allows_operator_put_without_expected_updated_at", func(t *testing.T) {
+		stub := &relayAdminAccountBillingStub{row: held}
+		svc := &adminServiceImpl{accountRepo: stub, accountBillingRepo: stub}
+		_, err := svc.UpdateAccount(context.Background(), held.ID, &UpdateAccountInput{
+			Status:                     "inactive",
+			ForceOverrideRelayAuthHold: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, stub.updates)
+		require.False(t, stub.lastSettings.PreserveRelayAuthHold)
+	})
+
+	t.Run("credentials_change_does_not_silently_preserve_hold", func(t *testing.T) {
+		stub := &relayAdminAccountBillingStub{row: held}
+		svc := &adminServiceImpl{accountRepo: stub, accountBillingRepo: stub}
+		currentRev := now.Format(time.RFC3339Nano)
+		_, err := svc.UpdateAccount(context.Background(), held.ID, &UpdateAccountInput{
+			ExpectedUpdatedAt: &currentRev,
+			Credentials:       map[string]any{"base_url": held.Credentials["base_url"], "api_key": "saved", "model_mapping": map[string]any{"a": "b"}},
 		})
 		require.NoError(t, err)
 		require.Equal(t, 1, stub.updates)
@@ -568,5 +621,179 @@ func TestAdminUpdateAPIKeyGroupConditionalCAS(t *testing.T) {
 		require.NotNil(t, keyRepo.lastFields.ExpectedUserID)
 		require.Equal(t, int64(1), *keyRepo.lastFields.ExpectedUserID)
 		require.True(t, keyRepo.lastFields.RequireActive)
+	})
+
+	t.Run("rejects_stale_expected_updated_at_after_key_rotation", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		stale := now.Add(-10 * time.Second).Format(time.RFC3339Nano)
+		keyRepo := &relayCASAPIKeyRepoStub{key: &APIKey{ID: 7, UserID: 1, Status: StatusActive, GroupID: nil, UpdatedAt: now}}
+		svc := &adminServiceImpl{apiKeyRepo: keyRepo}
+		ctx := WithAdminAPIKeyGroupCondition(context.Background(), AdminAPIKeyGroupUpdateCondition{
+			ExpectedGroupID:   &expectedUnbound,
+			ExpectedUserID:    &expectedOwner,
+			RequireActive:     true,
+			ExpectedUpdatedAt: &stale,
+		})
+		_, err := svc.AdminUpdateAPIKeyGroupID(ctx, 7, &targetGroup)
+		require.ErrorIs(t, err, ErrAPIKeyConcurrentUpdate)
+		require.Zero(t, keyRepo.updated)
+	})
+}
+
+func TestGrokManagedRelay401HoldsAndIgnoresNonAuthoritativeStreamErrors(t *testing.T) {
+	makeGrokRelay := func(poolMode bool) *Account {
+		a, _ := relayIncidentFixture()
+		a.Platform = PlatformGrok
+		a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+		delete(a.Extra, relayAuthHoldKey)
+		if poolMode {
+			a.Credentials["pool_mode"] = true
+		}
+		return a
+	}
+
+	for _, poolMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("authoritative_401_pool_mode_%v", poolMode), func(t *testing.T) {
+			a := makeGrokRelay(poolMode)
+			repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+			rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+			svc := &OpenAIGatewayService{rateLimitService: rl}
+
+			svc.handleGrokAccountUpstreamError(context.Background(), a, http.StatusUnauthorized, http.Header{}, []byte(`{"error":"invalid api key"}`))
+			require.Equal(t, 1, repo.holds, "Grok managed relay authoritative 401 must record durable hold")
+			require.False(t, grokRetryableOnSameAccount(a, http.StatusUnauthorized, nil))
+		})
+	}
+
+	t.Run("non_authoritative_stream_401_and_403_ignored", func(t *testing.T) {
+		a := makeGrokRelay(false)
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+		svc := &OpenAIGatewayService{rateLimitService: rl}
+
+		streamCtx := WithNonAuthoritativeRelayAuthError(context.Background())
+		svc.handleGrokAccountUpstreamError(streamCtx, a, http.StatusUnauthorized, http.Header{}, []byte(`{"error":"invalid api key"}`))
+		svc.handleGrokAccountUpstreamError(streamCtx, a, http.StatusForbidden, http.Header{}, []byte(`{"error":"forbidden"}`))
+		require.Zero(t, repo.holds)
+		require.Zero(t, repo.ordinary)
+	})
+}
+
+type fakeUnauthorizedWSDialer struct {
+	calls int
+}
+
+func (d *fakeUnauthorizedWSDialer) Dial(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error) {
+	d.calls++
+	return nil, http.StatusUnauthorized, http.Header{"Www-Authenticate": []string{"Bearer"}},
+		&openAIWSHandshakeError{Body: []byte(`{"error":{"message":"bad key"}}`), Err: fmt.Errorf("status 401")}
+}
+
+func TestOpenAIWSPoolPrewarmDial401HoldsManagedRelayOnce(t *testing.T) {
+	a, _ := relayIncidentFixture()
+	a.Platform = PlatformOpenAI
+	a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+	delete(a.Extra, relayAuthHoldKey)
+
+	repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+	rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+	svc := &OpenAIGatewayService{rateLimitService: rl, cfg: upstreamModelSyncTestConfig()}
+	pool := svc.getOpenAIWSConnPool()
+	defer pool.Close()
+	dialer := &fakeUnauthorizedWSDialer{}
+	pool.clientDialer = dialer
+
+	_, dialErr := pool.dialConn(context.Background(), openAIWSAcquireRequest{
+		Account: a,
+		WSURL:   "wss://region.example.com/v1/responses",
+		Headers: http.Header{"Authorization": []string{"Bearer saved"}},
+	})
+	require.Error(t, dialErr)
+	require.Equal(t, 1, repo.holds, "pooled WS dial boundary must hold managed relay on 401")
+
+	// Foreground caller also invoking handleOpenAIWSDialTransientFailure must NOT duplicate the hold.
+	svc.handleOpenAIWSDialTransientFailure(context.Background(), a, "gpt-5.4", dialErr)
+	require.Equal(t, 1, repo.holds, "one WS dial 401 must produce at most one hold event")
+}
+
+func TestAuthoritativeRelay401AdditionalEndpointsAndSlowDownBody(t *testing.T) {
+	t.Run("openai_401_with_slow_down_code_still_holds_managed_relay", func(t *testing.T) {
+		a, _ := relayIncidentFixture()
+		a.Platform = PlatformOpenAI
+		a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+		delete(a.Extra, relayAuthHoldKey)
+
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		rl := &RateLimitService{accountRepo: repo, cfg: upstreamModelSyncTestConfig()}
+		svc := &OpenAIGatewayService{rateLimitService: rl}
+
+		body := []byte(`{"error":{"code":"slow_down","message":"invalid key"}}`)
+		shouldDisable := svc.handleOpenAIAccountUpstreamError(context.Background(), a, http.StatusUnauthorized, http.Header{}, body, "gpt-5.4")
+		require.True(t, shouldDisable)
+		require.Equal(t, 1, repo.holds)
+	})
+
+	t.Run("gemini_cached_content_401_holds_managed_relay", func(t *testing.T) {
+		a, _ := relayIncidentFixture()
+		a.Platform = PlatformGemini
+		a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+		delete(a.Extra, relayAuthHoldKey)
+
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		cfg := upstreamModelSyncTestConfig()
+		rl := &RateLimitService{accountRepo: repo, cfg: cfg}
+		up := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Www-Authenticate": []string{"Bearer"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"invalid key"}}`)),
+		}}
+		compat := NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, rl, up, nil, cfg)
+		cacheSvc := &GeminiCachedContentService{compat: compat}
+
+		_, err := cacheSvc.doUpstream(context.Background(), a, http.MethodPost, "https://region.example.com/v1beta/cachedContents", []byte(`{}`), 5*time.Second)
+		require.Error(t, err)
+		require.Equal(t, 1, repo.holds)
+	})
+
+	t.Run("openai_alpha_search_401_holds_managed_relay", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		a, _ := relayIncidentFixture()
+		a.Platform = PlatformOpenAI
+		a.Status, a.ErrorMessage, a.Schedulable = StatusActive, "", true
+		delete(a.Extra, relayAuthHoldKey)
+
+		repo := &appliedRelayHoldRepo{relayIncidentRepo: relayIncidentRepo{row: a}}
+		cfg := upstreamModelSyncTestConfig()
+		rl := &RateLimitService{accountRepo: repo, cfg: cfg}
+		up := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Www-Authenticate": []string{"Bearer"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"invalid relay key"}}`)),
+		}}
+		svc := &OpenAIGatewayService{accountRepo: repo, rateLimitService: rl, httpUpstream: up, cfg: cfg}
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		reqBody := []byte(`{"model":"gpt-5.4","query":"hello"}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(string(reqBody)))
+		_, err := svc.ForwardAlphaSearch(context.Background(), c, a, reqBody)
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, http.StatusUnauthorized, failoverErr.StatusCode)
+		require.Equal(t, 1, repo.holds, "managed relay 401 on /v1/alpha/search must record durable hold")
+	})
+
+	t.Run("openai_passthrough_structured_error_masks_401_to_502", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		body := []byte(`{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"context too long"}}`)
+		hdrs := http.Header{"Www-Authenticate": []string{"Bearer"}, "Retry-After": []string{"30"}}
+		writeOpenAIPassthroughStructuredErrorEnvelope(c, http.StatusUnauthorized, hdrs, body, nil, "upstream_error", "context too long", "Upstream request failed")
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+		require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+		require.Empty(t, rec.Header().Get("WWW-Authenticate"))
+		require.Empty(t, rec.Header().Get("Retry-After"))
 	})
 }

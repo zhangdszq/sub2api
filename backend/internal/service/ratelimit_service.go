@@ -317,11 +317,13 @@ const (
 // 自定义错误码开启时覆盖后续所有逻辑（包括临时不可调度）。
 func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel ...string) ErrorPolicyResult {
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
-	if statusCode == http.StatusUnauthorized && managedRelay(account) {
-		if isNonAuthoritativeRelayAuthError(ctx) {
+	if managedRelay(account) {
+		if isNonAuthoritativeRelayAuthError(ctx) && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) {
 			return ErrorPolicySkipped
 		}
-		return ErrorPolicyMatched
+		if statusCode == http.StatusUnauthorized {
+			return ErrorPolicyMatched
+		}
 	}
 	if account.IsCustomErrorCodesEnabled() {
 		if account.ShouldHandleErrorCode(statusCode) {
@@ -356,14 +358,16 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
 	// Managed-relay credential rejection at the HTTP/WS auth boundary takes
 	// precedence over pool mode, custom error code lists, and model cooldowns.
-	// Conversely, a semantic 401 inside an already-authenticated stream belongs
-	// to a regional member and must never disable the relay.
-	if statusCode == http.StatusUnauthorized && managedRelay(account) {
-		if isNonAuthoritativeRelayAuthError(ctx) {
+	// Conversely, a semantic 401/403 inside an already-authenticated stream
+	// belongs to a regional member and must never disable or penalize the relay.
+	if managedRelay(account) {
+		if isNonAuthoritativeRelayAuthError(ctx) && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) {
 			return false
 		}
-		s.holdRelayAuth(ctx, account)
-		return true
+		if statusCode == http.StatusUnauthorized {
+			s.holdRelayAuth(ctx, account)
+			return true
+		}
 	}
 	// Team 联动熔断必须先于池模式/自定义错误码/临时不可调度的各类早退；
 	// 同请求内与 fastpath 调用点的重复触发由方法内去重吸收。

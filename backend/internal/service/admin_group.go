@@ -1361,9 +1361,10 @@ func (s *adminServiceImpl) UpdateGroupSortOrders(ctx context.Context, updates []
 // AdminAPIKeyGroupUpdateCondition fences an admin group assignment against
 // concurrent group, owner, or status changes. ExpectedGroupID == 0 requires NULL.
 type AdminAPIKeyGroupUpdateCondition struct {
-	ExpectedGroupID *int64
-	ExpectedUserID  *int64
-	RequireActive   bool
+	ExpectedGroupID   *int64
+	ExpectedUserID    *int64
+	RequireActive     bool
+	ExpectedUpdatedAt *string
 }
 
 type adminAPIKeyGroupConditionKey struct{}
@@ -1392,7 +1393,18 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 	}
 
 	cond, hasCond := adminAPIKeyGroupConditionFromContext(ctx)
+	var expectedUpdatedAt *time.Time
 	if hasCond {
+		if cond.ExpectedUpdatedAt != nil && strings.TrimSpace(*cond.ExpectedUpdatedAt) != "" {
+			parsed, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(*cond.ExpectedUpdatedAt))
+			if parseErr != nil {
+				return nil, infraerrors.BadRequest("INVALID_EXPECTED_UPDATED_AT", "invalid expected_updated_at timestamp")
+			}
+			if !apiKey.UpdatedAt.IsZero() && !apiKey.UpdatedAt.Equal(parsed) {
+				return nil, ErrAPIKeyConcurrentUpdate
+			}
+			expectedUpdatedAt = &parsed
+		}
 		if cond.ExpectedUserID != nil && apiKey.UserID != *cond.ExpectedUserID {
 			return nil, ErrAPIKeyConcurrentUpdate
 		}
@@ -1418,6 +1430,7 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 		updateFields.ExpectedGroupID = cond.ExpectedGroupID
 		updateFields.ExpectedUserID = cond.ExpectedUserID
 		updateFields.RequireActive = cond.RequireActive
+		updateFields.ExpectedUpdatedAt = expectedUpdatedAt
 	}
 
 	if groupID == nil {

@@ -284,6 +284,9 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 			builder.Where(apikey.GroupIDEQ(*fields.ExpectedGroupID))
 		}
 	}
+	if fields.ExpectedUpdatedAt != nil && !fields.ExpectedUpdatedAt.IsZero() {
+		builder.Where(apikey.UpdatedAtEQ(*fields.ExpectedUpdatedAt))
+	}
 	if fields.Name {
 		builder.SetName(key.Name)
 	}
@@ -373,7 +376,7 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 		return err
 	}
 	if affected == 0 {
-		if fields.ExpectedGroupID != nil || fields.ExpectedUserID != nil || fields.RequireActive {
+		if fields.ExpectedGroupID != nil || fields.ExpectedUserID != nil || fields.RequireActive || fields.ExpectedUpdatedAt != nil {
 			exists, existErr := client.APIKey.Query().
 				Where(apikey.IDEQ(key.ID), apikey.DeletedAtIsNil()).
 				Exist(ctx)

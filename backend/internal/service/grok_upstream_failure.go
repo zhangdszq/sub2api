@@ -403,6 +403,9 @@ func grokRetryableOnSameAccount(account *Account, statusCode int, responseBody [
 			return true
 		}
 	}
+	if statusCode == http.StatusUnauthorized && managedRelay(account) {
+		return false
+	}
 	return account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode)
 }
 

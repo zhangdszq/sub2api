@@ -148,6 +148,7 @@ type AccountBillingSettingsUpdate struct {
 	RelayVersionFenced                              bool
 	ExpectedUpdatedAt                               *time.Time
 	PreserveRelayAuthHold                           bool
+	GroupIDs                                        *[]int64
 }
 
 type AccountBillingSettingsRepository interface {

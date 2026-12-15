@@ -1108,6 +1108,9 @@ func (s *GeminiCachedContentService) doUpstream(ctx context.Context, account *Ac
 		return nil, err
 	}
 	if !success {
+		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) && s.compat != nil {
+			s.compat.HandleManagedRelayModelsUnauthorized(ctx, account, resp.Header, respBody)
+		}
 		return nil, &GeminiCachedContentUpstreamError{StatusCode: resp.StatusCode, Body: respBody, UpstreamGateway: account.GeminiExplicitCacheUpstreamEnabled()}
 	}
 	return respBody, nil

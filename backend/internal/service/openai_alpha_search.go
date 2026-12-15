@@ -91,16 +91,15 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 
 	if resp.StatusCode >= http.StatusBadRequest {
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) ||
+		if (resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) ||
+			s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) ||
 			isOpenAIAlphaSearchEndpointUnsupported(account, resp.StatusCode) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
-			// alpha/search 是独立的工具端点，单次 401 不能证明账号的模型调用
-			// 凭据全局失效。若沿用通用 401 逻辑，PAT 会因没有 refresh_token
-			// 被永久标记为 error；历史导入且缺少 auth_mode 标记的 at- token 也会
-			// 漏过 PAT 类型判断。这里仍允许本次请求换号，但不修改任何账号状态；
-			// 真正的凭据失效由普通 Responses 请求或 whoami 校验判定。
+			// alpha/search 是独立的工具端点，普通 OAuth/PAT 单次 401 不能证明全局失效；
+			// 但受管中继（managedRelay）与区域网关共享同一中继 API Key，HTTP 401 必须进入凭据隔离。
 			shouldDisable := false
-			if shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(resp.StatusCode, upstreamMessage, respBody) {
+			if (resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) ||
+				shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(resp.StatusCode, upstreamMessage, respBody) {
 				shouldDisable = s.handleFailoverSideEffects(ctx, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
 			}
 			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
@@ -114,6 +113,13 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 		}
 	}
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "message": "Upstream authentication failed"}})
+		return nil, nil
+	}
 	if !account.IsShadow() {
 		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, resp.Header)
 	}
@@ -175,11 +181,13 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 
 	if resp.StatusCode >= http.StatusBadRequest {
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) {
+		if (resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) ||
+			s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
-			// 仍按 alpha/search 工具请求处理：PAT 的工具链路失败不能直接永久置错。
+			// 仍按 alpha/search 工具请求处理：普通 PAT 不永久置错；受管中继 401 仍进入凭据隔离。
 			shouldDisable := false
-			if shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(resp.StatusCode, upstreamMessage, respBody) {
+			if (resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) ||
+				shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(resp.StatusCode, upstreamMessage, respBody) {
 				shouldDisable = s.handleFailoverSideEffects(ctx, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
 			}
 			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
@@ -194,6 +202,13 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		if resp.StatusCode == http.StatusUnauthorized {
+			c.Writer.Header().Del("WWW-Authenticate")
+			c.Writer.Header().Del("Retry-After")
+			c.Header("X-Should-Retry", "false")
+			c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "message": "Upstream authentication failed"}})
+			return nil, nil
+		}
 		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		contentType := resp.Header.Get("Content-Type")
 		if contentType == "" {

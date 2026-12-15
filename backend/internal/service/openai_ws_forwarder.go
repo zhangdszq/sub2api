@@ -277,6 +277,11 @@ func (s *OpenAIGatewayService) getOpenAIWSConnPool() *openAIWSConnPool {
 		if s.openaiWSPool == nil {
 			s.openaiWSPool = newOpenAIWSConnPool(s.cfg)
 		}
+		if s.openaiWSPool.onDialUnauthorized == nil {
+			s.openaiWSPool.onDialUnauthorized = func(ctx context.Context, account *Account, dialErr *openAIWSDialError) {
+				s.handleOpenAIWSDialTransientFailure(ctx, account, "", dialErr)
+			}
+		}
 	})
 	return s.openaiWSPool
 }

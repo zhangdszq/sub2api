@@ -2014,6 +2014,20 @@ func (s *OpenAIGatewayService) handleGrokAccountUpstreamError(ctx context.Contex
 	if s == nil || account == nil {
 		return
 	}
+	// Authoritative managed-relay 401 always enters durable relay hold fencing
+	// (preceding Grok pool_mode skip and 10m temp cooldown). Non-authoritative
+	// 401/403 delivered inside an already-authenticated stream must be ignored.
+	if managedRelay(account) {
+		if isNonAuthoritativeRelayAuthError(ctx) && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) {
+			return
+		}
+		if statusCode == http.StatusUnauthorized {
+			if s.rateLimitService != nil {
+				s.rateLimitService.HandleUpstreamError(ctx, account, statusCode, headers, responseBody)
+			}
+			return
+		}
+	}
 	if isGrokContentPolicyRejection(statusCode, responseBody) {
 		return
 	}

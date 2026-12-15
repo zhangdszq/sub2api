@@ -965,6 +965,13 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		account.GetExtraString("anytoken_cluster_code") == origClusterCode &&
 		credentialsUnchanged &&
 		(input.GroupIDs == nil || sameInt64Slice(origGroupIDs, *input.GroupIDs))
+	// Reject unversioned PUTs (such as a rolling-upgrade pre-hold reconciler
+	// sending status=active without expected_updated_at) that would supersede an
+	// active owned relay auth incident. Callers must either pass the observed
+	// expected_updated_at or explicitly set force_override_relay_auth_hold=true.
+	if hadRelayAuthHold && !preserveRelayAuthHold && expectedUpdatedAt == nil && !input.ForceOverrideRelayAuthHold {
+		return nil, ErrAccountConcurrentUpdate
+	}
 	if updater != nil {
 		if err := updater.UpdateWithAccountBillingSettings(
 			ctx, account, AccountBillingSettingsUpdate{
@@ -976,6 +983,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				RelayVersionFenced:        wasManagedRelay || expectedUpdatedAt != nil,
 				ExpectedUpdatedAt:         expectedUpdatedAt,
 				PreserveRelayAuthHold:     preserveRelayAuthHold,
+				GroupIDs:                  input.GroupIDs,
 			},
 		); err != nil {
 			return nil, err
@@ -1012,8 +1020,8 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 
-	// 绑定分组
-	if input.GroupIDs != nil {
+	// 绑定分组（若已随 UpdateWithAccountBillingSettings 在同一事务内原子落库则无需二次写库）
+	if input.GroupIDs != nil && !billingSettingsAppliedAtomically {
 		if err := s.accountRepo.BindGroups(ctx, account.ID, *input.GroupIDs); err != nil {
 			return nil, err
 		}

@@ -44,10 +44,11 @@ var (
 )
 
 type openAIWSDialError struct {
-	StatusCode      int
-	ResponseHeaders http.Header
-	ResponseBody    []byte
-	Err             error
+	StatusCode          int
+	ResponseHeaders     http.Header
+	ResponseBody        []byte
+	Err                 error
+	ManagedRelayHandled bool
 }
 
 func (e *openAIWSDialError) Error() string {
@@ -865,9 +866,10 @@ type openAIWSConnPool struct {
 
 	metrics openAIWSPoolMetrics
 
-	workerStopCh chan struct{}
-	workerWg     sync.WaitGroup
-	closeOnce    sync.Once
+	workerStopCh       chan struct{}
+	workerWg           sync.WaitGroup
+	closeOnce          sync.Once
+	onDialUnauthorized func(ctx context.Context, account *Account, dialErr *openAIWSDialError)
 }
 
 func newOpenAIWSConnPool(cfg *config.Config) *openAIWSConnPool {
@@ -1973,6 +1975,10 @@ func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequ
 			ap.prewarmFailAt = time.Now()
 			ap.signalChangedLocked()
 			ap.mu.Unlock()
+			var dialErr *openAIWSDialError
+			if errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusUnauthorized && managedRelay(req.Account) {
+				break
+			}
 			continue
 		}
 		if ap.generation != generation || ap.lastAcquire == nil {
@@ -2142,12 +2148,16 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 		if errors.As(err, &handshakeErr) && handshakeErr != nil {
 			responseBody = append([]byte(nil), handshakeErr.Body...)
 		}
-		return nil, &openAIWSDialError{
+		dialErr := &openAIWSDialError{
 			StatusCode:      status,
 			ResponseHeaders: cloneHeader(handshakeHeaders),
 			ResponseBody:    responseBody,
 			Err:             err,
 		}
+		if status == http.StatusUnauthorized && managedRelay(req.Account) && p.onDialUnauthorized != nil {
+			p.onDialUnauthorized(ctx, req.Account, dialErr)
+		}
+		return nil, dialErr
 	}
 	if conn == nil {
 		return nil, &openAIWSDialError{

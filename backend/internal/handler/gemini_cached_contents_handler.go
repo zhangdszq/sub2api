@@ -782,6 +782,11 @@ func (h *GatewayHandler) writeGeminiCachedContentUpstreamError(c *gin.Context, u
 		return
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		if status == http.StatusUnauthorized {
+			c.Writer.Header().Del("WWW-Authenticate")
+			c.Writer.Header().Del("Retry-After")
+			c.Header("X-Should-Retry", "false")
+		}
 		googleError(c, http.StatusBadGateway, "Upstream account rejected the cached content request")
 		return
 	}

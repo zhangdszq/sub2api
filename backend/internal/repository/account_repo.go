@@ -492,6 +492,14 @@ func (r *accountRepository) updateAccount(
 		}
 	}
 
+	// Acquire live group share locks BEFORE locking the account row when group
+	// bindings are part of this atomic update so lock ordering (groups -> accounts)
+	// matches AddToGroup / BindGroups / CreateWithAccountGroups.
+	if settings.GroupIDs != nil && len(*settings.GroupIDs) > 0 && adminaccess.RestrictedFromContext(ctx) == nil {
+		if err := lockLiveGroups(ctx, client, *settings.GroupIDs); err != nil {
+			return err
+		}
+	}
 	updated, err := r.updateLockedAccount(
 		ctx,
 		client,
@@ -500,6 +508,12 @@ func (r *accountRepository) updateAccount(
 	)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	if settings.GroupIDs != nil {
+		if err := r.bindGroupsInTx(ctx, client, account.ID, *settings.GroupIDs); err != nil {
+			return err
+		}
+		account.GroupIDs = append([]int64(nil), (*settings.GroupIDs)...)
 	}
 	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(account.GroupIDs)); err != nil {
 		return err
@@ -2050,6 +2064,37 @@ func (r *accountRepository) GetGroups(ctx context.Context, accountID int64) ([]s
 		outGroups = append(outGroups, *groupEntityToService(groups[i]))
 	}
 	return outGroups, nil
+}
+
+func (r *accountRepository) bindGroupsInTx(ctx context.Context, txClient *dbent.Client, accountID int64, groupIDs []int64) error {
+	if adminaccess.RestrictedFromContext(ctx) != nil {
+		return r.accountTransactionScope(ctx).scopedAdminBindGroups(ctx, accountID, groupIDs)
+	}
+	existingGroupIDs, err := loadAccountGroupIDsWithClient(ctx, txClient, accountID)
+	if err != nil {
+		return err
+	}
+	if equalInt64Slice(existingGroupIDs, groupIDs) {
+		return nil
+	}
+	if _, err := txClient.AccountGroup.Delete().Where(dbaccountgroup.AccountIDEQ(accountID)).Exec(ctx); err != nil {
+		return err
+	}
+	if len(groupIDs) > 0 {
+		builders := make([]*dbent.AccountGroupCreate, 0, len(groupIDs))
+		for i, groupID := range groupIDs {
+			builders = append(builders, txClient.AccountGroup.Create().
+				SetAccountID(accountID).
+				SetGroupID(groupID).
+				SetPriority(i+1),
+			)
+		}
+		if _, err := txClient.AccountGroup.CreateBulk(builders...).Save(ctx); err != nil {
+			return err
+		}
+	}
+	payload := buildSchedulerGroupPayload(mergeGroupIDs(existingGroupIDs, groupIDs))
+	return enqueueSchedulerOutbox(ctx, txClient, service.SchedulerOutboxEventAccountGroupsChanged, &accountID, nil, payload)
 }
 
 func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, groupIDs []int64) error {
@@ -3798,7 +3843,11 @@ func uniquePositiveInt64s(ids []int64) []int64 {
 }
 
 func (r *accountRepository) loadAccountGroupIDs(ctx context.Context, accountID int64) ([]int64, error) {
-	entries, err := r.client.AccountGroup.
+	return loadAccountGroupIDsWithClient(ctx, r.client, accountID)
+}
+
+func loadAccountGroupIDsWithClient(ctx context.Context, client *dbent.Client, accountID int64) ([]int64, error) {
+	entries, err := client.AccountGroup.
 		Query().
 		Where(dbaccountgroup.AccountIDEQ(accountID)).
 		Order(dbent.Asc(dbaccountgroup.FieldPriority), dbent.Asc(dbaccountgroup.FieldGroupID)).

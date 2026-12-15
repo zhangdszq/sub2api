@@ -814,10 +814,12 @@ func validOpenAIPassthroughRetryAfter(raw string, now time.Time) bool {
 func writeSanitizedOpenAIPassthroughError(c *gin.Context, upstreamStatus int, upstreamHeaders http.Header) {
 	downstreamStatus := upstreamStatus
 	message := "Upstream request failed"
+	upstreamAuthFailure := false
 	switch upstreamStatus {
 	case http.StatusUnauthorized:
 		downstreamStatus = http.StatusBadGateway
 		message = "Upstream authentication failed"
+		upstreamAuthFailure = true
 	case http.StatusForbidden:
 		downstreamStatus = http.StatusBadGateway
 		message = "Upstream access denied"
@@ -825,6 +827,10 @@ func writeSanitizedOpenAIPassthroughError(c *gin.Context, upstreamStatus int, up
 		if upstreamStatus >= http.StatusInternalServerError {
 			message = "Upstream service temporarily unavailable"
 		}
+	}
+	if upstreamAuthFailure {
+		writeOpenAIPassthroughErrorEnvelope(c, http.StatusUnauthorized, upstreamHeaders, message)
+		return
 	}
 	writeOpenAIPassthroughErrorEnvelope(c, downstreamStatus, upstreamHeaders, message)
 }
@@ -834,6 +840,10 @@ func writeSanitizedOpenAIPassthroughError(c *gin.Context, upstreamStatus int, up
 func writeOpenAIPassthroughErrorEnvelope(c *gin.Context, downstreamStatus int, upstreamHeaders http.Header, message string) {
 	if c == nil {
 		return
+	}
+	upstreamAuthFailure := downstreamStatus == http.StatusUnauthorized
+	if upstreamAuthFailure {
+		downstreamStatus = http.StatusBadGateway
 	}
 	body, _ := json.Marshal(gin.H{
 		"error": gin.H{
@@ -845,6 +855,11 @@ func writeOpenAIPassthroughErrorEnvelope(c *gin.Context, downstreamStatus int, u
 		return
 	}
 	writeOpenAIPassthroughErrorHeaders(c.Writer.Header(), upstreamHeaders)
+	if upstreamAuthFailure {
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+	}
 	c.Data(downstreamStatus, "application/json; charset=utf-8", body)
 }
 
@@ -969,6 +984,10 @@ func writeOpenAIPassthroughStructuredErrorEnvelope(
 	if c == nil {
 		return
 	}
+	upstreamAuthFailure := downstreamStatus == http.StatusUnauthorized
+	if upstreamAuthFailure {
+		downstreamStatus = http.StatusBadGateway
+	}
 	errType := openAIPassthroughClientErrorField(account, gjson.GetBytes(body, "error.type"))
 	if errType == "" {
 		errType = fallbackType
@@ -1007,6 +1026,11 @@ func writeOpenAIPassthroughStructuredErrorEnvelope(
 		return
 	}
 	writeOpenAIPassthroughErrorHeaders(c.Writer.Header(), upstreamHeaders)
+	if upstreamAuthFailure {
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+	}
 	c.Data(downstreamStatus, "application/json; charset=utf-8", payload)
 }
 
@@ -1098,7 +1122,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	logOpenAIInstructionsRequiredDebug(ctx, c, account, resp.StatusCode, upstreamMsg, requestBody, body)
 	// 错误体虽不会原样透传，运行态账号状态仍需更新，避免粘性路由继续复用
 	// 刚被限流的账号。cyber 例外：不冷却账号。
-	if !cyberHit {
+	if !cyberHit || (resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) {
 		reqModel, _, _ := extractOpenAIRequestMetaFromBody(requestBody)
 		canonicalModel := canonicalOpenAIAccountSchedulingModel(account, reqModel)
 		_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, canonicalModel)

@@ -101,6 +101,24 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		scheduleOllamaCloudUsageActivity(s.deferredService, account)
 		scheduleOpenCodeGoUsageActivity(s.deferredService, account)
 	}
+	stateCtx, cancel := openAIAccountStateContext(ctx)
+	defer cancel()
+	// Managed-relay auth classification runs before capacity-shedding / body
+	// heuristics and 403/temp-unsched handlers:
+	// - Non-authoritative 401/403 inside an authenticated SSE/WS stream belongs
+	//   to a regional member and must never disable or penalize the relay.
+	// - Authoritative HTTP/WS-handshake 401 always enters durable hold fencing.
+	if managedRelay(account) {
+		if isNonAuthoritativeRelayAuthError(stateCtx) && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) {
+			return false
+		}
+		if statusCode == http.StatusUnauthorized {
+			if s != nil && s.rateLimitService != nil {
+				return s.rateLimitService.HandleUpstreamError(stateCtx, account, statusCode, headers, responseBody)
+			}
+			return false
+		}
+	}
 	// Capacity shedding describes this request, not account health. Keep the
 	// account schedulable while the request-local retry budget handles recovery.
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIRequestScopedCapacityShed("", responseBody) {
@@ -111,21 +129,8 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 			ruleBody := openAICapacityShedRuleBody(responseBody)
 			matches := matchTempUnschedulableRules(account, statusCode, ruleBody)
 			if len(matches) > 0 && matches[0].rule.Scope == TempUnschedScopeModel {
-				stateCtx, cancel := openAIAccountStateContext(ctx)
-				defer cancel()
 				return s.rateLimitService.HandleTempUnschedulable(stateCtx, account, statusCode, ruleBody, model)
 			}
-		}
-		return false
-	}
-	stateCtx, cancel := openAIAccountStateContext(ctx)
-	defer cancel()
-	if statusCode == http.StatusUnauthorized && managedRelay(account) {
-		if isNonAuthoritativeRelayAuthError(stateCtx) {
-			return false
-		}
-		if s != nil && s.rateLimitService != nil {
-			return s.rateLimitService.HandleUpstreamError(stateCtx, account, statusCode, headers, responseBody)
 		}
 		return false
 	}

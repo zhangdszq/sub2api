@@ -870,7 +870,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 					shouldFailover = false
 				} else {
 					shouldFailover = s.shouldFailoverGrokUpstreamError(statusCode, upstreamMessage)
-					s.handleGrokAccountUpstreamError(ctx, account, statusCode, resp.Header, upstreamMessage)
+					s.handleGrokAccountUpstreamError(WithNonAuthoritativeRelayAuthError(ctx), account, statusCode, resp.Header, upstreamMessage)
 				}
 			}
 			// A disconnected client needs this attempt drained for usage, not replayed,

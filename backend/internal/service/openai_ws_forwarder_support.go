@@ -367,7 +367,12 @@ func (s *OpenAIGatewayService) handleOpenAIWSDialTransientFailure(ctx context.Co
 	}
 	// An HTTP 401 on the WebSocket handshake rejects the relay credential itself
 	// and must record a durable auth hold even though 401 is not a transient cooldown status.
+	// Guard with ManagedRelayHandled so pooled dial + foreground caller record at most one event.
 	if dialErr.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+		if dialErr.ManagedRelayHandled {
+			return
+		}
+		dialErr.ManagedRelayHandled = true
 		s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalModel)
 		return
 	}

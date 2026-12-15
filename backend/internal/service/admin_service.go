@@ -457,8 +457,9 @@ type UpdateAccountInput struct {
 	ProbeEnabled          *bool
 	GroupSyncEnabled      *bool
 	RateSyncEnabled       *bool
-	SkipMixedChannelCheck bool    // 跳过混合渠道检查（用户已确认风险）
-	ExpectedUpdatedAt     *string // 可选乐观锁版本（RFC3339Nano），不匹配返回 ErrAccountConcurrentUpdate
+	SkipMixedChannelCheck      bool    // 跳过混合渠道检查（用户已确认风险）
+	ExpectedUpdatedAt          *string // 可选乐观锁版本（RFC3339Nano），不匹配返回 ErrAccountConcurrentUpdate
+	ForceOverrideRelayAuthHold bool    // 管理员显式接管并覆盖当前受管中继认证隔离事件
 }
 
 // BulkUpdateAccountsInput describes the payload for bulk updating accounts.

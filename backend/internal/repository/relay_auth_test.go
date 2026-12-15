@@ -473,6 +473,43 @@ func TestRelayPutExpectedUpdatedAtAndPreserveHold(t *testing.T) {
 			require.NotContains(t, setClause, forbidden, "PreserveRelayAuthHold must not touch invalidate_relay_auth_hold trigger column %s", forbidden)
 		}
 	})
+	t.Run("atomic_account_cas_and_group_replacement_rolls_back_on_conflict", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		t.Cleanup(func() { _ = client.Close() })
+		repo := newAccountRepositoryWithSQL(client, db, nil)
+
+		stale := time.Now().UTC().Add(-15 * time.Second).Truncate(time.Microsecond)
+		newGroups := []int64{11, 12}
+		account := &service.Account{
+			ID:        42,
+			Platform:  service.PlatformAnthropic,
+			Type:      service.AccountTypeAPIKey,
+			Status:    service.StatusActive,
+			UpdatedAt: time.Now().UTC(),
+			Extra:     map[string]any{"anytoken_relay_node_code": "us-worker-01"},
+		}
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`(?s)SELECT id FROM groups.*FOR SHARE`).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(11).AddRow(12))
+		mock.ExpectQuery("(?s)SELECT.*FOR NO KEY UPDATE").
+			WillReturnRows(sqlmock.NewRows([]string{"identity", "ollama_group", "ollama_proxy", "enabled", "rate_sync", "probe", "session", "auto", "snapshot", "opencode_group", "opencode_auto", "opencode_snapshot", "grok", "metadata", "groups"}).
+				AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, nil))
+		mock.ExpectExec(`(?s)UPDATE .*accounts.*SET.*WHERE .*"id".*"updated_at"`).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(`(?s)SELECT EXISTS.*FROM "accounts"`).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectRollback()
+
+		err = repo.UpdateWithAccountBillingSettings(context.Background(), account, service.AccountBillingSettingsUpdate{
+			ExpectedUpdatedAt: &stale,
+			GroupIDs:          &newGroups,
+		})
+		require.ErrorIs(t, err, service.ErrAccountConcurrentUpdate)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }
 
 func TestAPIKeyUpdateConditionalCAS(t *testing.T) {
@@ -484,19 +521,21 @@ func TestAPIKeyUpdateConditionalCAS(t *testing.T) {
 
 	expectedGroup := int64(0)
 	expectedUser := int64(1)
+	expectedUpdatedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
 	newGroup := int64(55)
 	key := &service.APIKey{ID: 9, UserID: 1, GroupID: &newGroup, Status: service.StatusActive}
 
-	mock.ExpectExec(`(?s)UPDATE "api_keys" SET .*"group_id" = .*WHERE .*"api_keys"\."id" = .*AND "api_keys"\."deleted_at" IS NULL.*AND "api_keys"\."user_id" = .*AND "api_keys"\."status" = .*AND "api_keys"\."group_id" IS NULL`).
+	mock.ExpectExec(`(?s)UPDATE "api_keys" SET .*"group_id" = .*WHERE .*"api_keys"\."id" = .*AND "api_keys"\."deleted_at" IS NULL.*AND "api_keys"\."user_id" = .*AND "api_keys"\."status" = .*AND "api_keys"\."group_id" IS NULL.*AND "api_keys"\."updated_at" = .*`).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`(?s)SELECT "api_keys"\."id" FROM "api_keys" WHERE .*"api_keys"\."id" = \$1 AND "api_keys"\."deleted_at" IS NULL.*LIMIT 1`).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(9))
 
 	err = repo.Update(context.Background(), key, service.APIKeyUpdateFields{
-		GroupID:         true,
-		ExpectedGroupID: &expectedGroup,
-		ExpectedUserID:  &expectedUser,
-		RequireActive:   true,
+		GroupID:           true,
+		ExpectedGroupID:   &expectedGroup,
+		ExpectedUserID:    &expectedUser,
+		RequireActive:     true,
+		ExpectedUpdatedAt: &expectedUpdatedAt,
 	})
 	require.ErrorIs(t, err, service.ErrAPIKeyConcurrentUpdate)
 	require.NoError(t, mock.ExpectationsWereMet())

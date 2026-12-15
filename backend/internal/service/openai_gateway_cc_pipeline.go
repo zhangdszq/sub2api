@@ -154,6 +154,9 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		Detail:             upstreamDetail,
 	})
 	shouldDisable := tempUnscheduled
+	if account.Platform == PlatformGrok && resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+		shouldDisable = true
+	}
 	if account.Platform != PlatformGrok && !tempUnscheduled {
 		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
 	}

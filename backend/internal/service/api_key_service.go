@@ -69,10 +69,11 @@ type APIKeyUpdateFields struct {
 	// PreviousKey guards an in-place credential rotation against concurrent changes.
 	PreviousKey string
 	// Optional atomic CAS preconditions on admin group binding (0 means NULL group_id).
-	ExpectedGroupID *int64
-	ExpectedUserID  *int64
-	RequireActive   bool
-	Name            bool
+	ExpectedGroupID   *int64
+	ExpectedUserID    *int64
+	RequireActive     bool
+	ExpectedUpdatedAt *time.Time
+	Name              bool
 	Status      bool
 	Quota       bool
 	GroupID     bool
