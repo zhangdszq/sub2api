@@ -52,30 +52,33 @@ UPDATE accounts SET updated_at=clock_timestamp(), relay_auth_hold =
         WHEN relay_auth_hold->'probe'->>'scope'=$5
             AND (relay_auth_hold->'probe'->>'first_at')::timestamptz >= now()-interval '120 seconds'
         THEN jsonb_build_object('probe',jsonb_build_object(
-            'scope',$5::text,'first_at',relay_auth_hold->'probe'->>'first_at','at',now(),
+            'scope',$5::text,'first_at',relay_auth_hold->'probe'->>'first_at',
+            'window_id',coalesce(relay_auth_hold->'probe'->>'window_id',relay_auth_hold->'probe'->>'first_at'),
+            'at',now(),
             'id',CASE WHEN (relay_auth_hold->'probe'->>'first_at')::timestamptz <= now()-interval '30 seconds' THEN $6::text END))
-        ELSE jsonb_build_object('probe',jsonb_build_object('scope',$5::text,'first_at',now()))
+        ELSE jsonb_build_object('probe',jsonb_build_object('scope',$5::text,'first_at',now(),'window_id',$8::text))
     END
 WHERE id=$1 AND (updated_at=$2 OR NOT $4::boolean) AND relay_auth_hold->>'event_id'=$3
     AND coalesce((relay_auth_hold->>'observed_ms')::bigint,0) < $7::bigint
     AND status='error' AND NOT schedulable AND deleted_at IS NULL
     AND relay_auth_hold->>'manual_only'='false'
-RETURNING coalesce(relay_auth_hold->'probe'->>'id','')`
+RETURNING coalesce(relay_auth_hold->'probe'->>'id',''),
+          coalesce(relay_auth_hold->'probe'->>'window_id','')`
 
-func (r *accountRepository) RecordRelayProbe(ctx context.Context, a *service.Account, q service.RelayAuthCheck, passed bool) (string, bool, error) {
-	rows, err := r.sql.QueryContext(ctx, recordRelayProbeSQL, a.ID, a.UpdatedAt, q.EventID, passed, q.Scope(), uuid.NewString(), q.ObservedMS)
+func (r *accountRepository) RecordRelayProbe(ctx context.Context, a *service.Account, q service.RelayAuthCheck, passed bool) (string, string, bool, error) {
+	rows, err := r.sql.QueryContext(ctx, recordRelayProbeSQL, a.ID, a.UpdatedAt, q.EventID, passed, q.Scope(), uuid.NewString(), q.ObservedMS, uuid.NewString())
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	defer rows.Close()
 	if !rows.Next() {
-		return "", false, rows.Err()
+		return "", "", false, rows.Err()
 	}
-	var proof string
-	if err := rows.Scan(&proof); err != nil {
-		return "", false, err
+	var proof, windowID string
+	if err := rows.Scan(&proof, &windowID); err != nil {
+		return "", "", false, err
 	}
-	return proof, true, rows.Err()
+	return proof, windowID, true, rows.Err()
 }
 
 const recoverRelaySQL = `

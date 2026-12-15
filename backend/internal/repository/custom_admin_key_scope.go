@@ -182,43 +182,85 @@ func (r *accountRepository) ScopedAdminCommitted(ctx context.Context, id int64, 
 	r.syncSchedulerAccountSnapshot(ctx, id)
 }
 
-// scopedAdminBindGroups 只增删变化的关联，保留现有关联的优先级和创建时间。
-// 调用者已在受限事务内验权并合并不可操作的分组，不得回退到全量重建。
-func (r *accountRepository) scopedAdminBindGroups(ctx context.Context, accountID int64, groupIDs []int64) error {
-	if dbent.TxFromContext(ctx) == nil {
-		return fmt.Errorf("受限分组写入需要数据库事务")
+type scopedAdminPreLockedGroupsKey struct{}
+
+// ScopedAdminPreLockGroups acquires FOR SHARE locks on requested target groups
+// in deterministic ID order BEFORE scopedAdminTransaction locks the account row
+// and its account_groups rows, preserving global lock order (groups -> accounts).
+func (r *accountRepository) ScopedAdminPreLockGroups(ctx context.Context, groupIDs []int64) (context.Context, error) {
+	tx := dbent.TxFromContext(ctx)
+	if tx == nil {
+		return ctx, fmt.Errorf("受限分组预锁需要数据库事务")
 	}
-	// Follow global lock order (groups -> accounts -> account_groups): lock every
-	// target group FOR SHARE before locking the parent account so a concurrent
-	// removal cannot force a second group lock after acquiring the account lock.
 	liveGroups := make(map[int64]bool, len(groupIDs))
 	if len(groupIDs) > 0 {
-		rows, err := r.client.QueryContext(ctx, `/* account_group_live_group_lock */
+		rows, err := tx.Client().QueryContext(ctx, `/* account_group_live_group_lock */
 			SELECT id, deleted_at IS NULL FROM groups
 			WHERE id = ANY($1)
 			ORDER BY id
 			FOR SHARE`, pq.Array(groupIDs))
 		if err != nil {
-			return err
+			return ctx, err
 		}
 		for rows.Next() {
 			var id int64
 			var live bool
 			if scanErr := rows.Scan(&id, &live); scanErr != nil {
 				_ = rows.Close()
-				return scanErr
+				return ctx, scanErr
 			}
 			liveGroups[id] = live
 		}
 		if closeErr := rows.Close(); closeErr != nil {
-			return closeErr
+			return ctx, closeErr
 		}
 		if err := rows.Err(); err != nil {
-			return err
+			return ctx, err
 		}
 	}
-	if err := lockAccountsForGroupMutation(ctx, r.client, []int64{accountID}); err != nil {
-		return err
+	return context.WithValue(ctx, scopedAdminPreLockedGroupsKey{}, liveGroups), nil
+}
+
+// scopedAdminBindGroups 只增删变化的关联，保留现有关联的优先级和创建时间。
+// 调用者已在受限事务内验权并合并不可操作的分组，不得回退到全量重建。
+func (r *accountRepository) scopedAdminBindGroups(ctx context.Context, accountID int64, groupIDs []int64) error {
+	if dbent.TxFromContext(ctx) == nil {
+		return fmt.Errorf("受限分组写入需要数据库事务")
+	}
+	preLocked, hasPreLocked := ctx.Value(scopedAdminPreLockedGroupsKey{}).(map[int64]bool)
+	liveGroups := preLocked
+	if !hasPreLocked {
+		// Direct repository call outside scopedAdminTransaction: follow global
+		// lock order (groups -> accounts -> account_groups).
+		liveGroups = make(map[int64]bool, len(groupIDs))
+		if len(groupIDs) > 0 {
+			rows, err := r.client.QueryContext(ctx, `/* account_group_live_group_lock */
+				SELECT id, deleted_at IS NULL FROM groups
+				WHERE id = ANY($1)
+				ORDER BY id
+				FOR SHARE`, pq.Array(groupIDs))
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var id int64
+				var live bool
+				if scanErr := rows.Scan(&id, &live); scanErr != nil {
+					_ = rows.Close()
+					return scanErr
+				}
+				liveGroups[id] = live
+			}
+			if closeErr := rows.Close(); closeErr != nil {
+				return closeErr
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		}
+		if err := lockAccountsForGroupMutation(ctx, r.client, []int64{accountID}); err != nil {
+			return err
+		}
 	}
 	existing, err := r.loadAccountGroupIDs(ctx, accountID)
 	if err != nil {

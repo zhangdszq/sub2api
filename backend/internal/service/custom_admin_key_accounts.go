@@ -211,7 +211,13 @@ func (s *adminServiceImpl) ScopedAdminWrite(ctx context.Context, id int64, actio
 		}
 		return s.scopedAdminCreateTransaction(ctx, &CreateAccountInput{ProxyID: input.ProxyID, ProxyMode: proxyMode, Name: input.Name, Notes: input.Notes, Platform: input.Platform, Type: input.Type, Credentials: input.Credentials, Extra: input.Extra, RateMultiplier: input.RateMultiplier, GroupIDs: input.GroupIDs, Concurrency: input.Concurrency, Priority: input.Priority, LoadFactor: input.LoadFactor, ExpiresAt: input.ExpiresAt, AutoPauseOnExpired: input.AutoPause, SkipDefaultGroupBind: true})
 	}
-	result, err := s.scopedAdminTransaction(ctx, id, action == "accounts.delete", func(txctx context.Context) (*Account, error) {
+	var requestedGroupIDs []int64
+	if raw, ok := fields["group_ids"]; ok && len(raw) > 0 && string(raw) != "null" {
+		// Best-effort decode for pre-locking groups before the account lock;
+		// malformed inputs are still validated inside the transaction after scope checks.
+		_ = json.Unmarshal(raw, &requestedGroupIDs)
+	}
+	result, err := s.scopedAdminTransaction(ctx, id, action == "accounts.delete", requestedGroupIDs, func(txctx context.Context) (*Account, error) {
 		a, e := s.accountRepo.GetByID(txctx, id)
 		if e != nil {
 			return nil, infraerrors.NotFound("SCOPED_ACCOUNT_NOT_FOUND", "账户不存在")
@@ -316,8 +322,9 @@ func (s *adminServiceImpl) ScopedAdminWrite(ctx context.Context, id int64, actio
 	return result, err
 }
 
-// scopedAdminTransaction 锁住账户行，分组更改和外部操作均须在重新验权之后执行。
-func (s *adminServiceImpl) scopedAdminTransaction(ctx context.Context, id int64, deleted bool, run func(context.Context) (*Account, error)) (*Account, error) {
+// scopedAdminTransaction 按全局锁序（groups -> advisory -> accounts -> account_groups）加锁，
+// 分组更改和外部操作均须在重新验权之后执行。
+func (s *adminServiceImpl) scopedAdminTransaction(ctx context.Context, id int64, deleted bool, requestedGroupIDs []int64, run func(context.Context) (*Account, error)) (*Account, error) {
 	if s.entClient == nil {
 		return nil, fmt.Errorf("受限写入需要数据库事务")
 	}
@@ -327,6 +334,16 @@ func (s *adminServiceImpl) scopedAdminTransaction(ctx context.Context, id int64,
 	}
 	defer func() { _ = tx.Rollback() }()
 	txctx := dbent.NewTxContext(ctx, tx)
+	if len(requestedGroupIDs) > 0 {
+		if locker, ok := s.accountRepo.(interface {
+			ScopedAdminPreLockGroups(context.Context, []int64) (context.Context, error)
+		}); ok {
+			txctx, err = locker.ScopedAdminPreLockGroups(txctx, requestedGroupIDs)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	if err = lockScopedAdminAccount(txctx, tx, id); err != nil {
 		return nil, err
 	}

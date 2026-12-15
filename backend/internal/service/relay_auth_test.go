@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -34,16 +36,16 @@ func (r *relayIncidentRepo) HoldRelayAuth(context.Context, *Account, string) (bo
 	r.holds++
 	return false, nil
 }
-func (r *relayIncidentRepo) RecordRelayProbe(_ context.Context, _ *Account, _ RelayAuthCheck, pass bool) (string, bool, error) {
+func (r *relayIncidentRepo) RecordRelayProbe(_ context.Context, _ *Account, _ RelayAuthCheck, pass bool) (string, string, bool, error) {
 	r.checked++
 	r.healthy = pass
 	if !r.probeApplied {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	if !pass {
-		return "", true, nil
+		return "", "", true, nil
 	}
-	return r.probeProof, true, nil
+	return r.probeProof, "win-1", true, nil
 }
 func (r *relayIncidentRepo) RecoverRelayAuth(context.Context, *Account, RelayAuthCheck) (bool, error) {
 	r.recovered++
@@ -958,20 +960,49 @@ func TestAuthoritativeRelay401PrecedenceOverBodyHeuristics(t *testing.T) {
 		require.Equal(t, 1, repo.holds)
 		require.NotEqual(t, http.StatusUnauthorized, rec.Code)
 
-		// Ordinary account hitting cyber_policy with HTTP 401 must still not leak HTTP 401 downstream.
+		// Ordinary account hitting cyber_policy with HTTP 401 must not leak HTTP 401 OR any
+		// upstream auth diagnostic/code/extra fields downstream on either native or compat paths.
+		syntheticCyber401 := []byte(`{"error":{"type":"authentication_error","code":"cyber_policy","message":"Credential rejected for internal account 123","internal_detail":"private-provider-diagnostic"}}`)
 		recOrd := httptest.NewRecorder()
 		cOrd, _ := gin.CreateTestContext(recOrd)
 		cOrd.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 		respOrd := &http.Response{
 			StatusCode: http.StatusUnauthorized,
 			Header:     http.Header{"Www-Authenticate": []string{"Bearer"}, "Retry-After": []string{"20"}},
-			Body:       io.NopCloser(strings.NewReader(string(cyberBody))),
+			Body:       io.NopCloser(strings.NewReader(string(syntheticCyber401))),
 		}
 		_, _ = svc.handleErrorResponse(context.Background(), respOrd, cOrd, ordinary, []byte(`{"model":"gpt-5.4"}`), "gpt-5.4")
 		require.Equal(t, http.StatusBadGateway, recOrd.Code)
 		require.Equal(t, "false", recOrd.Header().Get("X-Should-Retry"))
 		require.Empty(t, recOrd.Header().Get("WWW-Authenticate"))
 		require.Empty(t, recOrd.Header().Get("Retry-After"))
+		require.NotContains(t, recOrd.Body.String(), "Credential rejected")
+		require.NotContains(t, recOrd.Body.String(), "cyber_policy")
+		require.NotContains(t, recOrd.Body.String(), "private-provider-diagnostic")
+
+		recCompat := httptest.NewRecorder()
+		cCompat, _ := gin.CreateTestContext(recCompat)
+		cCompat.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		respCompat := &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Www-Authenticate": []string{"Bearer"}, "Retry-After": []string{"20"}},
+			Body:       io.NopCloser(strings.NewReader(string(syntheticCyber401))),
+		}
+		var compatStatus int
+		var compatType, compatMsg string
+		_, _ = svc.handleCompatErrorResponse(respCompat, cCompat, ordinary, func(c *gin.Context, status int, errType, message string) {
+			compatStatus, compatType, compatMsg = status, errType, message
+			c.JSON(status, gin.H{"error": gin.H{"type": errType, "message": message}})
+		}, "gpt-5.4")
+		require.Equal(t, http.StatusBadGateway, compatStatus)
+		require.Equal(t, "upstream_error", compatType)
+		require.Equal(t, "false", recCompat.Header().Get("X-Should-Retry"))
+		require.Empty(t, recCompat.Header().Get("WWW-Authenticate"))
+		require.Empty(t, recCompat.Header().Get("Retry-After"))
+		require.NotContains(t, compatMsg, "Credential rejected")
+		require.NotContains(t, recCompat.Body.String(), "Credential rejected")
+		require.NotContains(t, recCompat.Body.String(), "cyber_policy")
+		require.NotContains(t, recCompat.Body.String(), "private-provider-diagnostic")
 	})
 
 	t.Run("openai_images_401_insufficient_balance_holds_managed_relay", func(t *testing.T) {
@@ -1406,4 +1437,374 @@ func mustJSONModel(t *testing.T, body []byte) string {
 	}
 	require.NoError(t, json.Unmarshal(body, &payload))
 	return payload.Model
+}
+
+type versionedRelaySchedulerCache struct {
+	mu           sync.Mutex
+	epochs       map[string]int64
+	versions     map[string]int64
+	activeVer    map[string]int64
+	snapshots    map[string][]int64
+	locked       map[string]bool
+	watermark    int64
+	leaseHeld    map[int64]bool
+	leaseSeq     int64
+}
+
+func newVersionedRelaySchedulerCache() *versionedRelaySchedulerCache {
+	return &versionedRelaySchedulerCache{
+		epochs:    make(map[string]int64),
+		versions:  make(map[string]int64),
+		activeVer: make(map[string]int64),
+		snapshots: make(map[string][]int64),
+		locked:    make(map[string]bool),
+		leaseHeld: make(map[int64]bool),
+	}
+}
+
+func (c *versionedRelaySchedulerCache) GetSnapshot(context.Context, SchedulerBucket) ([]*Account, bool, error) {
+	return nil, false, nil
+}
+func (c *versionedRelaySchedulerCache) CaptureBucketWriteToken(_ context.Context, bucket SchedulerBucket) (SchedulerBucketWriteToken, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := bucket.String()
+	if c.epochs[k] == 0 {
+		c.epochs[k] = 1
+	}
+	c.versions[k]++
+	return SchedulerBucketWriteToken{Bucket: bucket, Epoch: c.epochs[k], Version: c.versions[k]}, nil
+}
+func (c *versionedRelaySchedulerCache) ReopenBucket(_ context.Context, bucket SchedulerBucket) (SchedulerBucketWriteToken, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := bucket.String()
+	if c.epochs[k] == 0 {
+		c.epochs[k] = 1
+	}
+	return SchedulerBucketWriteToken{Bucket: bucket, Epoch: c.epochs[k]}, nil
+}
+func (c *versionedRelaySchedulerCache) ReserveBucketWriteVersion(_ context.Context, bucket SchedulerBucket, token SchedulerBucketWriteToken) (SchedulerBucketWriteToken, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := bucket.String()
+	if token.Epoch != c.epochs[k] {
+		return SchedulerBucketWriteToken{}, ErrSchedulerBucketWriteFenced
+	}
+	if token.Version <= 0 {
+		c.versions[k]++
+		token.Version = c.versions[k]
+	}
+	return token, nil
+}
+func (c *versionedRelaySchedulerCache) SetSnapshot(_ context.Context, bucket SchedulerBucket, token SchedulerBucketWriteToken, accounts []Account) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := bucket.String()
+	if token.Epoch != c.epochs[k] || token.Version <= 0 || token.Version <= c.activeVer[k] {
+		return ErrSchedulerBucketWriteFenced
+	}
+	c.activeVer[k] = token.Version
+	ids := make([]int64, 0, len(accounts))
+	for _, a := range accounts {
+		ids = append(ids, a.ID)
+	}
+	c.snapshots[k] = ids
+	return nil
+}
+func (c *versionedRelaySchedulerCache) SetSnapshotAndReturnAccountIDs(ctx context.Context, bucket SchedulerBucket, token SchedulerBucketWriteToken, accounts []Account) ([]int64, error) {
+	if err := c.SetSnapshot(ctx, bucket, token, accounts); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]int64(nil), c.snapshots[bucket.String()]...), nil
+}
+func (c *versionedRelaySchedulerCache) SetSnapshotByAccountIDs(_ context.Context, bucket SchedulerBucket, token SchedulerBucketWriteToken, accountIDs []int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := bucket.String()
+	if token.Epoch != c.epochs[k] || token.Version <= 0 || token.Version <= c.activeVer[k] {
+		return ErrSchedulerBucketWriteFenced
+	}
+	c.activeVer[k] = token.Version
+	c.snapshots[k] = append([]int64(nil), accountIDs...)
+	return nil
+}
+func (c *versionedRelaySchedulerCache) RetireBucket(context.Context, SchedulerBucket) error { return nil }
+func (c *versionedRelaySchedulerCache) TryAcquireGroupLifecycleLease(_ context.Context, groupID int64, _ time.Duration) (SchedulerGroupLifecycleLease, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.leaseHeld[groupID] {
+		return SchedulerGroupLifecycleLease{}, false, nil
+	}
+	c.leaseHeld[groupID] = true
+	c.leaseSeq++
+	return SchedulerGroupLifecycleLease{GroupID: groupID, OwnerToken: fmt.Sprintf("owner-%d", c.leaseSeq)}, true, nil
+}
+func (c *versionedRelaySchedulerCache) ReleaseGroupLifecycleLease(_ context.Context, lease SchedulerGroupLifecycleLease) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.leaseHeld, lease.GroupID)
+	return nil
+}
+func (c *versionedRelaySchedulerCache) GetAccount(context.Context, int64) (*Account, error) { return nil, nil }
+func (c *versionedRelaySchedulerCache) SetAccount(context.Context, *Account) error          { return nil }
+func (c *versionedRelaySchedulerCache) DeleteAccount(context.Context, int64) error          { return nil }
+func (c *versionedRelaySchedulerCache) UpdateLastUsed(context.Context, map[int64]time.Time) error {
+	return nil
+}
+func (c *versionedRelaySchedulerCache) TryLockBucket(_ context.Context, bucket SchedulerBucket, _ time.Duration) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := bucket.String()
+	if c.locked[k] {
+		return false, nil
+	}
+	c.locked[k] = true
+	return true, nil
+}
+func (c *versionedRelaySchedulerCache) UnlockBucket(_ context.Context, bucket SchedulerBucket) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.locked, bucket.String())
+	return nil
+}
+func (c *versionedRelaySchedulerCache) ListBuckets(context.Context) ([]SchedulerBucket, error) {
+	return nil, nil
+}
+func (c *versionedRelaySchedulerCache) GetOutboxWatermark(context.Context) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.watermark, nil
+}
+func (c *versionedRelaySchedulerCache) SetOutboxWatermark(_ context.Context, id int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.watermark = id
+	return nil
+}
+
+type relayLifecycleGroupRepoStub struct {
+	GroupRepository
+	group *Group
+}
+
+func (r *relayLifecycleGroupRepoStub) GetByIDLite(_ context.Context, id int64) (*Group, error) {
+	if r.group != nil && r.group.ID == id {
+		cp := *r.group
+		cp.Hydrated = true
+		return &cp, nil
+	}
+	return nil, ErrGroupNotFound
+}
+
+type relayLifecycleAccountRepoStub struct {
+	AccountRepository
+	mu            sync.Mutex
+	accounts      map[int64]*Account
+	byGroupPlat   map[string][]Account
+	onList        func(groupID int64, platform string)
+}
+
+func (r *relayLifecycleAccountRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a := r.accounts[id]
+	if a == nil {
+		return nil, ErrAccountNotFound
+	}
+	cp := *a
+	return &cp, nil
+}
+func (r *relayLifecycleAccountRepoStub) ListSchedulableByGroupIDAndPlatform(_ context.Context, groupID int64, platform string) ([]Account, error) {
+	if r.onList != nil {
+		r.onList(groupID, platform)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]Account(nil), r.byGroupPlat[fmt.Sprintf("%d:%s", groupID, platform)]...), nil
+}
+func (r *relayLifecycleAccountRepoStub) ListSchedulableByGroupIDAndPlatforms(ctx context.Context, groupID int64, platforms []string) ([]Account, error) {
+	if len(platforms) == 0 {
+		return nil, nil
+	}
+	return r.ListSchedulableByGroupIDAndPlatform(ctx, groupID, platforms[0])
+}
+func (r *relayLifecycleAccountRepoStub) ListSchedulableByPlatform(ctx context.Context, platform string) ([]Account, error) {
+	return r.ListSchedulableByGroupIDAndPlatform(ctx, 0, platform)
+}
+func (r *relayLifecycleAccountRepoStub) ListSchedulableByPlatforms(ctx context.Context, platforms []string) ([]Account, error) {
+	if len(platforms) == 0 {
+		return nil, nil
+	}
+	return r.ListSchedulableByGroupIDAndPlatform(ctx, 0, platforms[0])
+}
+func (r *relayLifecycleAccountRepoStub) ListModelAvailabilityCandidates(ctx context.Context, groupID *int64, platforms []string, _ bool) ([]Account, error) {
+	var gid int64
+	if groupID != nil {
+		gid = *groupID
+	}
+	platform := ""
+	if len(platforms) > 0 {
+		platform = platforms[0]
+	}
+	return r.ListSchedulableByGroupIDAndPlatform(ctx, gid, platform)
+}
+
+type relayOutboxRepoStub struct {
+	SchedulerOutboxRepository
+	mu     sync.Mutex
+	events []SchedulerOutboxEvent
+}
+
+func (r *relayOutboxRepoStub) ListAfter(_ context.Context, afterID int64, _ int) ([]SchedulerOutboxEvent, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]SchedulerOutboxEvent, 0, len(r.events))
+	for _, ev := range r.events {
+		if ev.ID > afterID {
+			out = append(out, ev)
+		}
+	}
+	return out, nil
+}
+func (r *relayOutboxRepoStub) ListAfterAndReleaseDedup(ctx context.Context, afterID int64, limit int) ([]SchedulerOutboxEvent, error) {
+	return r.ListAfter(ctx, afterID, limit)
+}
+func (r *relayOutboxRepoStub) FirstCreatedAtAfter(_ context.Context, afterID int64) (time.Time, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, ev := range r.events {
+		if ev.ID > afterID {
+			return ev.CreatedAt, true, nil
+		}
+	}
+	return time.Time{}, false, nil
+}
+func (r *relayOutboxRepoStub) DeleteConsumedUpTo(context.Context, int64, int) (int64, error) {
+	return 0, nil
+}
+func (r *relayOutboxRepoStub) TryAcquireCleanupLock(context.Context) (SchedulerOutboxCleanupLease, bool, error) {
+	return nil, false, nil
+}
+func (r *relayOutboxRepoStub) MaxID(context.Context) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var maxID int64
+	for _, ev := range r.events {
+		if ev.ID > maxID {
+			maxID = ev.ID
+		}
+	}
+	return maxID, nil
+}
+
+func TestGroupLifecycleRebuildPreReservesVersionAndFencesStaleWrite(t *testing.T) {
+	const groupID int64 = 77
+	bucket := SchedulerBucket{GroupID: groupID, Platform: PlatformAnthropic, Mode: SchedulerModeSingle}
+	acctA := Account{ID: 101, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, GroupIDs: []int64{groupID}}
+	acctB := Account{ID: 102, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, GroupIDs: []int64{groupID}}
+
+	cache := newVersionedRelaySchedulerCache()
+	entered := make(chan struct{})
+	proceed := make(chan struct{})
+	var once sync.Once
+	accRepo := &relayLifecycleAccountRepoStub{
+		accounts: map[int64]*Account{acctA.ID: &acctA, acctB.ID: &acctB},
+		byGroupPlat: map[string][]Account{
+			fmt.Sprintf("%d:%s", groupID, PlatformAnthropic): {acctB},
+		},
+		onList: func(gid int64, platform string) {
+			if gid == groupID && platform == PlatformAnthropic {
+				once.Do(func() {
+					close(entered)
+					<-proceed
+				})
+			}
+		},
+	}
+	grpRepo := &relayLifecycleGroupRepoStub{group: &Group{ID: groupID, Status: StatusActive}}
+	svc := NewSchedulerSnapshotService(cache, nil, accRepo, grpRepo, &config.Config{RunMode: config.RunModeStandard})
+
+	gid := groupID
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- svc.handleGroupEvent(context.Background(), &gid, nil)
+	}()
+
+	<-entered
+	// Recovery commits and a concurrent cache-miss fallback publishes [A, B] with a newer version.
+	fallbackToken, err := cache.CaptureBucketWriteToken(context.Background(), bucket)
+	require.NoError(t, err)
+	require.NoError(t, cache.SetSnapshot(context.Background(), bucket, fallbackToken, []Account{acctA, acctB}))
+	close(proceed)
+
+	err = <-errCh
+	require.ErrorIs(t, err, ErrSchedulerBucketWriteFenced, "stale group lifecycle rebuild must be fenced after newer fallback publication")
+
+	cache.mu.Lock()
+	gotIDs := append([]int64(nil), cache.snapshots[bucket.String()]...)
+	cache.mu.Unlock()
+	require.Equal(t, []int64{101, 102}, gotIDs, "group lifecycle rebuild must not overwrite recovered [A, B] with stale [B]")
+
+	// Direct production publication with an unreserved epoch-only token must also be rejected.
+	unreserved, err := cache.ReopenBucket(context.Background(), bucket)
+	require.NoError(t, err)
+	require.Zero(t, unreserved.Version)
+	err = svc.rebuildBucketWithTokenPolicyAndQueryCache(context.Background(), schedulerBucketWriteTask{bucket: bucket, token: unreserved}, "direct", true, nil)
+	require.ErrorIs(t, err, ErrSchedulerBucketWriteFenced)
+}
+
+func TestOutboxAccountRecoveryEventRetriesWhenBucketLockBusy(t *testing.T) {
+	const groupID int64 = 88
+	bucket := SchedulerBucket{GroupID: groupID, Platform: PlatformAnthropic, Mode: SchedulerModeSingle}
+	acctA := Account{ID: 201, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, GroupIDs: []int64{groupID}}
+	acctB := Account{ID: 202, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, GroupIDs: []int64{groupID}}
+
+	cache := newVersionedRelaySchedulerCache()
+	accRepo := &relayLifecycleAccountRepoStub{
+		accounts: map[int64]*Account{acctA.ID: &acctA, acctB.ID: &acctB},
+		byGroupPlat: map[string][]Account{
+			fmt.Sprintf("%d:%s", groupID, PlatformAnthropic): {acctA, acctB},
+		},
+	}
+	aid := acctA.ID
+	outbox := &relayOutboxRepoStub{
+		events: []SchedulerOutboxEvent{{
+			ID:        10,
+			EventType: SchedulerOutboxEventAccountChanged,
+			AccountID: &aid,
+			Payload:   map[string]any{"group_ids": []any{float64(groupID)}},
+		}},
+	}
+	svc := NewSchedulerSnapshotService(cache, outbox, accRepo, nil, &config.Config{RunMode: config.RunModeStandard})
+
+	// 1. Stale periodic rebuild captures an older token and holds the bucket lock with stale [B].
+	staleToken, err := cache.CaptureBucketWriteToken(context.Background(), bucket)
+	require.NoError(t, err)
+	locked, err := cache.TryLockBucket(context.Background(), bucket, 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, locked)
+
+	// 2. Outbox poll runs while the stale rebuild holds the lock: must NOT advance watermark!
+	svc.pollOutbox()
+	wm, err := cache.GetOutboxWatermark(context.Background())
+	require.NoError(t, err)
+	require.Zero(t, wm, "outbox watermark must not advance when account recovery rebuild hits a busy bucket lock")
+
+	// 3. Stale rebuild finishes writing [B] and releases the lock.
+	require.NoError(t, cache.SetSnapshot(context.Background(), bucket, staleToken, []Account{acctB}))
+	require.NoError(t, cache.UnlockBucket(context.Background(), bucket))
+
+	// 4. Next outbox poll retries event #10, publishes [A, B], and advances watermark to 10.
+	svc.pollOutbox()
+	wm, err = cache.GetOutboxWatermark(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int64(10), wm)
+
+	cache.mu.Lock()
+	gotIDs := append([]int64(nil), cache.snapshots[bucket.String()]...)
+	cache.mu.Unlock()
+	require.Equal(t, []int64{201, 202}, gotIDs, "retried recovery outbox event must restore recovered relay A into bucket membership")
 }

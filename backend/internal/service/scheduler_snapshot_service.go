@@ -722,7 +722,7 @@ func (s *SchedulerSnapshotService) handleBulkAccountEvent(ctx context.Context, p
 		sort.Slice(platformGroupIDs, func(i, j int) bool { return platformGroupIDs[i] < platformGroupIDs[j] })
 		buckets = append(buckets, s.bucketsForPlatform(platform, platformGroupIDs, seen)...)
 	}
-	return s.rebuildBuckets(ctx, buckets, "account_bulk_change")
+	return s.rebuildBucketsForOutbox(ctx, buckets, "account_bulk_change")
 }
 
 func (s *SchedulerSnapshotService) handleAccountEvent(ctx context.Context, accountID *int64, payload map[string]any, seen map[batchSeenKey]struct{}) error {
@@ -780,10 +780,12 @@ func (s *SchedulerSnapshotService) reconcileGroupLifecycle(ctx context.Context, 
 	}
 	if plan.active {
 		queries := newSchedulerAccountQueryCache(plan.tasks)
-		for _, task := range plan.tasks {
-			if err := s.rebuildBucketWithTokenPolicyAndQueryCache(ctx, task, "group_change", true, queries); err != nil {
-				return err
-			}
+		if err := s.rebuildPreparedBucketTasksWithPolicy(ctx, plan.tasks, "group_change", schedulerRebuildPolicy{
+			failOnBusy:  true,
+			failOnFence: true,
+			failFast:    true,
+		}, queries); err != nil {
+			return err
 		}
 	}
 	markGroupLifecycleSeen(seen, groupID)
@@ -897,7 +899,7 @@ func (s *SchedulerSnapshotService) rebuildByAccount(ctx context.Context, account
 		buckets = append(buckets, s.bucketsForPlatform(PlatformAnthropic, groupIDs, seen)...)
 		buckets = append(buckets, s.bucketsForPlatform(PlatformGemini, groupIDs, seen)...)
 	}
-	return s.rebuildBuckets(ctx, buckets, reason)
+	return s.rebuildBucketsForOutbox(ctx, buckets, reason)
 }
 
 // schedulerSnapshotPlatforms 返回需要维护调度快照的全部具体平台（平台清单）。
@@ -948,7 +950,7 @@ func (s *SchedulerSnapshotService) rebuildByGroupIDs(ctx context.Context, groupI
 	for _, platform := range schedulerSnapshotPlatforms() {
 		buckets = append(buckets, s.bucketsForPlatform(platform, groupIDs, seen)...)
 	}
-	return s.rebuildBuckets(ctx, buckets, reason)
+	return s.rebuildBucketsForOutbox(ctx, buckets, reason)
 }
 
 func (s *SchedulerSnapshotService) bucketsForPlatform(platform string, groupIDs []int64, seen map[batchSeenKey]struct{}) []SchedulerBucket {
@@ -977,10 +979,27 @@ func (s *SchedulerSnapshotService) bucketsForPlatform(platform string, groupIDs 
 	return buckets
 }
 
+type schedulerRebuildPolicy struct {
+	failOnBusy  bool
+	failOnFence bool
+	failFast    bool
+}
+
 func (s *SchedulerSnapshotService) rebuildBuckets(ctx context.Context, buckets []SchedulerBucket, reason string) error {
+	return s.rebuildBucketsWithPolicy(ctx, buckets, reason, schedulerRebuildPolicy{})
+}
+
+// rebuildBucketsForOutbox treats bucket lock contention as retryable so durable
+// outbox events (e.g. relay auth recovery) are never acknowledged and dropped
+// while a stale rebuild still holds the bucket lock.
+func (s *SchedulerSnapshotService) rebuildBucketsForOutbox(ctx context.Context, buckets []SchedulerBucket, reason string) error {
+	return s.rebuildBucketsWithPolicy(ctx, buckets, reason, schedulerRebuildPolicy{failOnBusy: true})
+}
+
+func (s *SchedulerSnapshotService) rebuildBucketsWithPolicy(ctx context.Context, buckets []SchedulerBucket, reason string, policy schedulerRebuildPolicy) error {
 	tasks, firstErr := s.prepareBucketWriteTasks(ctx, buckets)
 	queries := newSchedulerAccountQueryCache(tasks)
-	if err := s.rebuildPreparedBucketTasks(ctx, tasks, reason, false, queries); err != nil && firstErr == nil {
+	if err := s.rebuildPreparedBucketTasksWithPolicy(ctx, tasks, reason, policy, queries); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr
@@ -1015,6 +1034,19 @@ func (s *SchedulerSnapshotService) rebuildPreparedBucketTasks(
 	strict bool,
 	queries *schedulerAccountQueryCache,
 ) error {
+	return s.rebuildPreparedBucketTasksWithPolicy(ctx, tasks, reason, schedulerRebuildPolicy{
+		failOnBusy:  strict,
+		failOnFence: strict,
+	}, queries)
+}
+
+func (s *SchedulerSnapshotService) rebuildPreparedBucketTasksWithPolicy(
+	ctx context.Context,
+	tasks []schedulerBucketWriteTask,
+	reason string,
+	policy schedulerRebuildPolicy,
+	queries *schedulerAccountQueryCache,
+) error {
 	var firstErr error
 	if reserver, ok := s.cache.(schedulerBucketVersionReserver); ok && len(tasks) > 0 {
 		reserved := make([]schedulerBucketWriteTask, 0, len(tasks))
@@ -1027,10 +1059,18 @@ func (s *SchedulerSnapshotService) rebuildPreparedBucketTasks(
 					}
 					if errors.Is(err, ErrSchedulerBucketRetired) || errors.Is(err, ErrSchedulerBucketWriteFenced) {
 						slog.Debug("[Scheduler] rebuild version reserve fenced", "bucket", task.bucket.String(), "reason", reason)
-						if strict && firstErr == nil {
-							firstErr = err
+						if policy.failOnFence {
+							if policy.failFast {
+								return err
+							}
+							if firstErr == nil {
+								firstErr = err
+							}
 						}
 						continue
+					}
+					if policy.failFast {
+						return err
 					}
 					if firstErr == nil {
 						firstErr = err
@@ -1044,8 +1084,13 @@ func (s *SchedulerSnapshotService) rebuildPreparedBucketTasks(
 		tasks = reserved
 	}
 	for _, task := range tasks {
-		if err := s.rebuildBucketWithTokenPolicyAndQueryCache(ctx, task, reason, strict, queries); err != nil && firstErr == nil {
-			firstErr = err
+		if err := s.rebuildBucketWithPolicyAndQueryCache(ctx, task, reason, policy, queries); err != nil {
+			if policy.failFast {
+				return err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	return firstErr
@@ -1058,6 +1103,19 @@ func (s *SchedulerSnapshotService) rebuildBucketWithTokenPolicyAndQueryCache(
 	strict bool,
 	queries *schedulerAccountQueryCache,
 ) error {
+	return s.rebuildBucketWithPolicyAndQueryCache(ctx, task, reason, schedulerRebuildPolicy{
+		failOnBusy:  strict,
+		failOnFence: strict,
+	}, queries)
+}
+
+func (s *SchedulerSnapshotService) rebuildBucketWithPolicyAndQueryCache(
+	ctx context.Context,
+	task schedulerBucketWriteTask,
+	reason string,
+	policy schedulerRebuildPolicy,
+	queries *schedulerAccountQueryCache,
+) error {
 	if queries != nil {
 		defer queries.release(task.bucket)
 	}
@@ -1065,12 +1123,15 @@ func (s *SchedulerSnapshotService) rebuildBucketWithTokenPolicyAndQueryCache(
 		return ErrSchedulerCacheNotReady
 	}
 	bucket := task.bucket
+	if _, supportsReserve := s.cache.(schedulerBucketVersionReserver); supportsReserve && task.token.Version <= 0 {
+		return fmt.Errorf("%w: unreserved bucket token for %s", ErrSchedulerBucketWriteFenced, bucket.String())
+	}
 	ok, err := s.cache.TryLockBucket(ctx, bucket, 30*time.Second)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		if strict {
+		if policy.failOnBusy {
 			return fmt.Errorf("%w: bucket=%s", ErrSchedulerBucketRebuildBusy, bucket.String())
 		}
 		return nil
@@ -1090,7 +1151,7 @@ func (s *SchedulerSnapshotService) rebuildBucketWithTokenPolicyAndQueryCache(
 	if err := s.setRebuildSnapshot(rebuildCtx, task, accounts, queries); err != nil {
 		if errors.Is(err, ErrSchedulerBucketRetired) || errors.Is(err, ErrSchedulerBucketWriteFenced) {
 			slog.Debug("[Scheduler] rebuild fenced", "bucket", bucket.String(), "reason", reason)
-			if strict {
+			if policy.failOnFence {
 				return err
 			}
 			return nil

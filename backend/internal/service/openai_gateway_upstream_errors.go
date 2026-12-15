@@ -621,13 +621,16 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 				contentType = "application/json"
 			}
 			downstreamStatus := resp.StatusCode
+			downstreamBody := body
 			if downstreamStatus == http.StatusUnauthorized {
 				downstreamStatus = http.StatusBadGateway
 				c.Writer.Header().Del("WWW-Authenticate")
 				c.Writer.Header().Del("Retry-After")
 				c.Header("X-Should-Retry", "false")
+				contentType = "application/json"
+				downstreamBody = []byte(`{"error":{"type":"upstream_error","message":"Upstream authentication failed"}}`)
 			}
-			c.Data(downstreamStatus, contentType, body)
+			c.Data(downstreamStatus, contentType, downstreamBody)
 			if cyberMsg == "" {
 				return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
 			}
@@ -889,13 +892,16 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 				clientMsg = "Request blocked by upstream cyber-security policy"
 			}
 			downstreamStatus := resp.StatusCode
+			downstreamType := "invalid_request_error"
 			if downstreamStatus == http.StatusUnauthorized {
 				downstreamStatus = http.StatusBadGateway
+				downstreamType = "upstream_error"
+				clientMsg = "Upstream authentication failed"
 				c.Writer.Header().Del("WWW-Authenticate")
 				c.Writer.Header().Del("Retry-After")
 				c.Header("X-Should-Retry", "false")
 			}
-			writeError(c, downstreamStatus, "invalid_request_error", clientMsg)
+			writeError(c, downstreamStatus, downstreamType, clientMsg)
 			if cyberMsg == "" {
 				return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
 			}

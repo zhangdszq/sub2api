@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/migrations"
 	"github.com/alicebob/miniredis/v2"
@@ -115,13 +117,18 @@ func TestRelayAuthPostgres(t *testing.T) {
 		require.Equal(t, want, ok)
 		reload()
 	}
-	probe := func(pass bool, wantApplied bool) string {
+	probeWithWindow := func(pass bool, wantApplied bool) (string, string) {
 		t.Helper()
 		q.ObservedMS++
-		token, applied, err := repo.RecordRelayProbe(ctx, a, q, pass)
+		token, windowID, applied, err := repo.RecordRelayProbe(ctx, a, q, pass)
 		require.NoError(t, err)
 		require.Equal(t, wantApplied, applied)
 		reload()
+		return token, windowID
+	}
+	probe := func(pass bool, wantApplied bool) string {
+		t.Helper()
+		token, _ := probeWithWindow(pass, wantApplied)
 		return token
 	}
 	recoverEvent := func(want bool) {
@@ -146,18 +153,29 @@ func TestRelayAuthPostgres(t *testing.T) {
 	keyProof := sha256.Sum256([]byte(q.EventID + ":saved"))
 	require.Equal(t, hex.EncodeToString(wantFP[:]), keyFP)
 	require.NotEqual(t, hex.EncodeToString(keyProof[:]), keyFP)
-	require.Empty(t, probe(true, true))
-	require.Empty(t, probe(true, true))
+	p1, w1 := probeWithWindow(true, true)
+	require.Empty(t, p1)
+	require.NotEmpty(t, w1)
+	p2, w2 := probeWithWindow(true, true)
+	require.Empty(t, p2)
+	require.Equal(t, w1, w2, "rapid repeat within the same observation window must keep the same window_id")
 	age()
-	require.Empty(t, probe(false, true))
-	require.Empty(t, probe(true, true))
+	pFail, wFail := probeWithWindow(false, true)
+	require.Empty(t, pFail)
+	require.Empty(t, wFail)
+	p3, w3 := probeWithWindow(true, true)
+	require.Empty(t, p3)
+	require.NotEmpty(t, w3)
+	require.NotEqual(t, w1, w3, "new observation window after failure must allocate a fresh window_id")
 	age()
-	q.ProbeID = probe(true, true)
+	p4, w4 := probeWithWindow(true, true)
+	q.ProbeID = p4
 	require.NotEmpty(t, q.ProbeID)
+	require.Equal(t, w3, w4, "verified second check must report the same window_id as its first observation")
 	// An older failed sample must not erase a newer proof and must report applied=false.
 	late := q
 	late.ObservedMS--
-	_, applied, err := repo.RecordRelayProbe(ctx, a, late, false)
+	_, _, applied, err := repo.RecordRelayProbe(ctx, a, late, false)
 	require.NoError(t, err)
 	require.False(t, applied)
 	var proof string
@@ -646,6 +664,30 @@ func TestSchedulerCacheMonotonicVersionFence(t *testing.T) {
 	require.Equal(t, int64(2), gotRecovered.RelayAuthEpoch())
 	require.Equal(t, int64(3), gotRecovered.RelayCacheVersion())
 
+	// Restore full V3 state, then evict ONLY sched:acc:ver:42 (the version key itself).
+	require.NoError(t, cache.SetAccount(ctx, &recoveredNew))
+	mr.Del(schedulerAccountVerKey("42"))
+	require.NoError(t, cache.SetAccount(ctx, &heldMid))
+	gotAfterVerEvict, err := cache.GetAccount(ctx, 42)
+	require.NoError(t, err)
+	require.NotNil(t, gotAfterVerEvict)
+	require.True(t, gotAfterVerEvict.IsSchedulable(), "evicting sched:acc:ver alone must not let stale V2 overwrite surviving V3 payloads")
+	require.Equal(t, int64(3), gotAfterVerEvict.RelayCacheVersion())
+	require.True(t, mr.Exists(schedulerAccountVerKey("42")), "surviving payload version must self-heal evicted sched:acc:ver key")
+
+	// Evict BOTH sched:acc:ver:42 and sched:meta:42 -> surviving full V3 payload still blocks V2 rollback.
+	mr.Del(schedulerAccountVerKey("42"))
+	mr.Del(schedulerAccountMetaKey("42"))
+	require.NoError(t, cache.SetAccount(ctx, &heldMid))
+	require.False(t, mr.Exists(schedulerAccountMetaKey("42")), "stale V2 must still be rejected when only V3 full payload survives")
+
+	// Restore V3, then evict BOTH sched:acc:ver:42 and sched:acc:42 -> surviving meta V3 payload still blocks V2 rollback.
+	require.NoError(t, cache.SetAccount(ctx, &recoveredNew))
+	mr.Del(schedulerAccountVerKey("42"))
+	mr.Del(schedulerAccountKey("42"))
+	require.NoError(t, cache.SetAccount(ctx, &heldMid))
+	require.False(t, mr.Exists(schedulerAccountKey("42")), "stale V2 must still be rejected when only V3 meta payload survives")
+
 	// 3. DeleteAccount clears the version key cleanly.
 	require.NoError(t, cache.DeleteAccount(ctx, 42))
 	require.False(t, mr.Exists(schedulerAccountVerKey("42")))
@@ -742,13 +784,83 @@ func TestSchedulerCacheStaleBucketSnapshotCannotEraseRecovery(t *testing.T) {
 		err = cache.SetSnapshot(ctx, bucket, staleReserved, []service.Account{acctB})
 		require.ErrorIs(t, err, service.ErrSchedulerBucketWriteFenced)
 
-		// Even if sched:ver is evicted while sched:active=10 survives, the next capture clamps above 10.
-		require.NoError(t, cache.rdb.Set(ctx, schedulerBucketKey(schedulerActivePrefix, bucket), "10", 0).Err())
-		mr.Del(schedulerBucketKey(schedulerVersionPrefix, bucket))
-		clamped, err := cache.CaptureBucketWriteToken(ctx, bucket)
+		// Counter eviction with multiple outstanding reservations (V10 active -> V11 & V12 reserved ->
+		// sched:ver evicted -> recovery captures new epoch and publishes [A, B] -> both V11 and V12
+		// are fenced on validate and activate, with completely disjoint snapshot keys).
+		evictBucket := service.SchedulerBucket{GroupID: 23, Platform: service.PlatformAnthropic, Mode: service.SchedulerModeSingle}
+		baseTok, err := cache.CaptureBucketWriteToken(ctx, evictBucket)
 		require.NoError(t, err)
-		require.Greater(t, clamped.Version, int64(10))
-		require.NoError(t, cache.SetSnapshot(ctx, bucket, clamped, []service.Account{acctA, acctB}))
+		require.NoError(t, cache.SetSnapshot(ctx, evictBucket, baseTok, []service.Account{acctB}))
+
+		// Reserve two outstanding writers in epoch 1 (simulating V11 & V12).
+		writer1Tok, err := cache.CaptureBucketWriteToken(ctx, evictBucket)
+		require.NoError(t, err)
+		writer2Tok, err := cache.CaptureBucketWriteToken(ctx, evictBucket)
+		require.NoError(t, err)
+		require.Equal(t, baseTok.Epoch, writer1Tok.Epoch)
+		require.Greater(t, writer2Tok.Version, writer1Tok.Version)
+
+		// Writer 1 even passes allocateSnapshotVersion and writes its ZSET BEFORE eviction.
+		writer1VerStr, err := cache.allocateSnapshotVersion(ctx, evictBucket, writer1Tok)
+		require.NoError(t, err)
+		_, err = cache.writeSnapshotVersionAndReturnAccountIDs(ctx, evictBucket, writer1VerStr, []service.Account{acctB})
+		require.NoError(t, err)
+
+		// Redis evicts sched:ver:<bucket>.
+		mr.Del(schedulerBucketKey(schedulerVersionPrefix, evictBucket))
+
+		// Recovery captures a new token: epoch MUST advance, giving a disjoint snapshot key and fencing epoch 1.
+		recTok, err := cache.CaptureBucketWriteToken(ctx, evictBucket)
+		require.NoError(t, err)
+		require.Greater(t, recTok.Epoch, writer2Tok.Epoch, "evicting sched:ver must advance bucket epoch to fence outstanding reservations")
+		require.NoError(t, cache.SetSnapshot(ctx, evictBucket, recTok, []service.Account{acctA, acctB}))
+
+		// Writer 2 (higher numeric version from evicted epoch 1) MUST be fenced.
+		require.ErrorIs(t, cache.SetSnapshot(ctx, evictBucket, writer2Tok, []service.Account{acctB}), service.ErrSchedulerBucketWriteFenced)
+		// Writer 1 (already passed validation before eviction) MUST be fenced on activation without touching recovery's snapshot.
+		require.ErrorIs(t, cache.activateSnapshotVersion(ctx, evictBucket, writer1Tok, writer1VerStr), service.ErrSchedulerBucketWriteFenced)
+
+		gotEvict, hit, err := cache.GetSnapshot(ctx, evictBucket)
+		require.NoError(t, err)
+		require.True(t, hit)
+		require.Len(t, gotEvict, 2, "stale epoch-1 reservations must never roll back recovery after sched:ver eviction")
+		require.Equal(t, []int64{101, 102}, []int64{gotEvict[0].ID, gotEvict[1].ID})
+
+		// Evicting sched:ver BEFORE any snapshot activates (active == nil):
+		// ReserveBucketWriteVersion MUST reject stale reopened token, and a fresh ReopenBucket bumps epoch & recovers cleanly.
+		noActiveBucket := service.SchedulerBucket{GroupID: 24, Platform: service.PlatformAnthropic, Mode: service.SchedulerModeSingle}
+		reopen1, err := cache.ReopenBucket(ctx, noActiveBucket)
+		require.NoError(t, err)
+		staleCap, err := cache.CaptureBucketWriteToken(ctx, noActiveBucket)
+		require.NoError(t, err)
+		mr.Del(schedulerBucketKey(schedulerVersionPrefix, noActiveBucket))
+		_, err = cache.ReserveBucketWriteVersion(ctx, noActiveBucket, reopen1)
+		require.ErrorIs(t, err, service.ErrSchedulerBucketWriteFenced, "missing sched:ver must fence ReserveBucketWriteVersion even before first active snapshot")
+		reopen2, err := cache.ReopenBucket(ctx, noActiveBucket)
+		require.NoError(t, err)
+		require.Greater(t, reopen2.Epoch, reopen1.Epoch)
+		reopen2Res, err := cache.ReserveBucketWriteVersion(ctx, noActiveBucket, reopen2)
+		require.NoError(t, err)
+		require.NoError(t, cache.SetSnapshot(ctx, noActiveBucket, reopen2Res, []service.Account{acctA, acctB}))
+		require.ErrorIs(t, cache.SetSnapshot(ctx, noActiveBucket, staleCap, []service.Account{acctB}), service.ErrSchedulerBucketWriteFenced)
+
+		// Evicting sched:epoch while sched:ver survives and active == nil:
+		// CaptureBucketWriteToken keeps sched:ver strictly monotonic so prior in-flight tokens from any epoch are fenced.
+		epochEvictBucket := service.SchedulerBucket{GroupID: 25, Platform: service.PlatformAnthropic, Mode: service.SchedulerModeSingle}
+		_, err = cache.ReopenBucket(ctx, epochEvictBucket)
+		require.NoError(t, err)
+		require.NoError(t, cache.RetireBucket(ctx, epochEvictBucket))
+		_, err = cache.ReopenBucket(ctx, epochEvictBucket)
+		require.NoError(t, err)
+		priorTok, err := cache.CaptureBucketWriteToken(ctx, epochEvictBucket)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), priorTok.Epoch)
+		mr.Del(schedulerBucketKey(schedulerEpochPrefix, epochEvictBucket))
+		afterEpochEvict, err := cache.CaptureBucketWriteToken(ctx, epochEvictBucket)
+		require.NoError(t, err)
+		require.Greater(t, afterEpochEvict.Version, priorTok.Version)
+		require.NoError(t, cache.SetSnapshot(ctx, epochEvictBucket, afterEpochEvict, []service.Account{acctA, acctB}))
+		require.ErrorIs(t, cache.SetSnapshot(ctx, epochEvictBucket, priorTok, []service.Account{acctB}), service.ErrSchedulerBucketWriteFenced)
 	})
 }
 
@@ -1060,4 +1172,148 @@ func TestRelayBulkGroupClearThreeSessionLockOrderPostgres(t *testing.T) {
 	for err := range errCh {
 		require.NoError(t, err, "concurrent bulk clear, AddToGroup, BindAccountsToGroup, and CreateFromSource must never deadlock (40P01)")
 	}
+}
+
+// Verifies the real restricted-admin ScopedAdminWrite transaction path racing
+// group updates (including retaining an existing group) against concurrent bulk
+// DeleteAccountGroupsByGroupID and BindAccountsToGroup without 40P01 deadlocks.
+func TestRelayScopedAdminWriteGroupLockOrderConcurrencyPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_RELAY_AUTH_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_RELAY_AUTH_POSTGRES_DSN for the PostgreSQL restricted-admin lock-order regression")
+	}
+	ctx := context.Background()
+	schemaName := "relay_scoped_lock_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	adminDB, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	defer adminDB.Close()
+	_, err = adminDB.ExecContext(ctx, "CREATE SCHEMA "+pq.QuoteIdentifier(schemaName))
+	require.NoError(t, err)
+	defer func() {
+		_, _ = adminDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+pq.QuoteIdentifier(schemaName)+" CASCADE")
+	}()
+
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	schemaDB, err := sql.Open("postgres", dsn+sep+"search_path="+schemaName)
+	require.NoError(t, err)
+	defer schemaDB.Close()
+	schemaDB.SetMaxOpenConns(12)
+
+	entClient := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, schemaDB)))
+	require.NoError(t, entClient.Schema.Create(ctx))
+	_, err = schemaDB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS scheduler_outbox(
+			id bigserial PRIMARY KEY,
+			event_type text NOT NULL,
+			account_id bigint,
+			group_id bigint,
+			payload jsonb,
+			dedup_key text,
+			created_at timestamptz NOT NULL DEFAULT now()
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_scheduler_outbox_pending_dedup_key
+			ON scheduler_outbox (dedup_key)
+			WHERE dedup_key IS NOT NULL;
+	`)
+	require.NoError(t, err)
+
+	m258, err := migrations.FS.ReadFile("258_relay_auth_hold.sql")
+	require.NoError(t, err)
+	m259, err := migrations.FS.ReadFile("259_relay_auth_hold_epoch_and_key_fp.sql")
+	require.NoError(t, err)
+	_, err = schemaDB.ExecContext(ctx, string(m258))
+	require.NoError(t, err)
+	_, err = schemaDB.ExecContext(ctx, string(m259))
+	require.NoError(t, err)
+
+	accRepo := NewAdminAccountRepository(entClient, schemaDB, nil)
+	grpRepo := NewAdminGroupRepository(entClient, schemaDB)
+	adminSvc := service.NewAdminService(nil, nil, grpRepo, accRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, entClient, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	scoped := adminSvc.(service.ScopedAdminAccounts)
+
+	gAuth := &service.Group{Name: "auth-1", Platform: service.PlatformAnthropic, RateMultiplier: 1, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+	gOther := &service.Group{Name: "auth-2", Platform: service.PlatformAnthropic, RateMultiplier: 1, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+	gHidden := &service.Group{Name: "hidden", Platform: service.PlatformAnthropic, RateMultiplier: 1, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+	require.NoError(t, grpRepo.Create(ctx, gAuth))
+	require.NoError(t, grpRepo.Create(ctx, gOther))
+	require.NoError(t, grpRepo.Create(ctx, gHidden))
+
+	acc := &service.Account{
+		Name: "relay-scoped", Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: 1,
+		Credentials: map[string]any{"base_url": "https://region", "api_key": "k-scoped"},
+		Extra:       map[string]any{"anytoken_relay_node_code": "N1", "anytoken_cluster_code": "P1"},
+	}
+	require.NoError(t, accRepo.Create(ctx, acc))
+	require.NoError(t, accRepo.BindGroups(ctx, acc.ID, []int64{gAuth.ID, gOther.ID, gHidden.ID}))
+
+	principal := &adminaccess.Principal{Policy: adminaccess.Policy{Rules: []adminaccess.Rule{{
+		Permissions:  []string{"accounts.groups", "accounts.update"},
+		GroupIDs:     []int64{gAuth.ID, gOther.ID},
+		AccountTypes: []string{service.AccountTypeAPIKey},
+	}}}}
+	scopedCtx := adminaccess.WithPrincipal(ctx, principal)
+
+	const iterations = 40
+	errCh := make(chan error, 3)
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	// Session 1: restricted-admin ScopedAdminWrite retaining gAuth and toggling gOther (plus keeping gHidden).
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			target := []int64{gAuth.ID, gOther.ID}
+			if i%2 == 1 {
+				target = []int64{gAuth.ID}
+			}
+			raw, _ := json.Marshal(target)
+			_, err := scoped.ScopedAdminWrite(scopedCtx, acc.ID, "", map[string]json.RawMessage{"group_ids": raw}, nil)
+			if err != nil {
+				// If Session 2 temporarily cleared gAuth leaving only gHidden, restricted admin
+				// may observe out-of-scope 404 until gAuth/gOther is rebound; never a 40P01 deadlock.
+				if strings.Contains(err.Error(), "SCOPED_ACCOUNT_NOT_FOUND") || strings.Contains(err.Error(), "账户不存在") {
+					continue
+				}
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	// Session 2: concurrent bulk clear of gAuth (FOR UPDATE on gAuth -> FOR NO KEY UPDATE on accounts).
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if _, err := grpRepo.DeleteAccountGroupsByGroupID(ctx, gAuth.ID); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	// Session 3: concurrent bulk bind on gAuth + gOther so gAuth repeatedly becomes populated again.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if err := grpRepo.BindAccountsToGroup(ctx, gAuth.ID, []int64{acc.ID}); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err, "concurrent ScopedAdminWrite and bulk DeleteAccountGroupsByGroupID must never deadlock (40P01)")
+	}
+
+	// Verify unauthorized hidden group remained bound untouched throughout all concurrent operations.
+	stored, err := accRepo.GetByID(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Contains(t, stored.GroupIDs, gHidden.ID)
 }

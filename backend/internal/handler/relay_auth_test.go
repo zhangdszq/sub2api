@@ -137,8 +137,8 @@ func (r *geminiModelsRelayAccountRepoStub) HoldRelayAuth(context.Context, *servi
 	return true, nil
 }
 
-func (r *geminiModelsRelayAccountRepoStub) RecordRelayProbe(context.Context, *service.Account, service.RelayAuthCheck, bool) (string, bool, error) {
-	return "", false, nil
+func (r *geminiModelsRelayAccountRepoStub) RecordRelayProbe(context.Context, *service.Account, service.RelayAuthCheck, bool) (string, string, bool, error) {
+	return "", "", false, nil
 }
 
 func (r *geminiModelsRelayAccountRepoStub) RecoverRelayAuth(context.Context, *service.Account, service.RelayAuthCheck) (bool, error) {

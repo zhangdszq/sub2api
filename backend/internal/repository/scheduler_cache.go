@@ -96,22 +96,44 @@ return updated
 
 // setSchedulerAccountIfNewerScript atomically publishes full + metadata account
 // records only when the candidate publication token ("%020d:%020d" of
-// relay_cache_ver and updated_at_nano) is >= the current token stored for the
-// account. Stale candidates are rejected unconditionally whenever a newer
-// version token survives (even after partial payload eviction) so an older
-// snapshot can never roll back a hold or recovery; missing payloads are
-// repopulated from authoritative PostgreSQL or a newer write.
+// relay_cache_ver and updated_at_nano) is >= the highest surviving version token
+// across the dedicated version key AND both JSON payloads (anchored at byte 1 as
+// {"_sched_ver":"..."}). Evicting any subset of keys (including sched:acc:ver:<id>
+// alone) can never allow an older snapshot to roll back surviving newer payloads.
 // Returns:
 //   - 0 if skipped because a strictly newer version is already cached
 //   - 1 if written and no previous metadata existed
 //   - previous metadata string if written and replaced an existing metadata key
 var setSchedulerAccountIfNewerScript = redis.NewScript(`
+local function extract_ver(raw)
+    if raw == false or raw == nil then
+        return nil
+    end
+    return string.match(raw, '^{"_sched_ver":"([0-9]+:[0-9]+)"')
+end
+
 local candidate = ARGV[3]
 local current = redis.call('GET', KEYS[3])
-if current ~= false and candidate < current then
+local prevFull = redis.call('GET', KEYS[1])
+local prevMeta = redis.call('GET', KEYS[2])
+
+local best = current
+local fullVer = extract_ver(prevFull)
+if fullVer ~= nil and (best == false or fullVer > best) then
+    best = fullVer
+end
+local metaVer = extract_ver(prevMeta)
+if metaVer ~= nil and (best == false or metaVer > best) then
+    best = metaVer
+end
+
+if best ~= false and candidate < best then
+    if current == false or best > current then
+        redis.call('SET', KEYS[3], best)
+    end
     return 0
 end
-local prevMeta = redis.call('GET', KEYS[2])
+
 redis.call('SET', KEYS[1], ARGV[1])
 redis.call('SET', KEYS[2], ARGV[2])
 redis.call('SET', KEYS[3], candidate)
@@ -123,32 +145,79 @@ return prevMeta
 
 var (
 	// epoch 标识 bucket writer 的代际，retired key 是持久退休标记。
-	// Capture 在读库前就预分配单调快照版本号（KEYS[3]），防止延迟的旧读库覆盖更新的快照（如中继恢复后重新入桶）；
-	// validate 与 activate 双重校验退休标记、epoch 与激活版本。
-	// Retire 仅在首次退休时推进 epoch，Reopen 在真正从 retired 恢复时推进版本、已打开时幂等返回当前 (epoch, version)。
+	// Capture 在读库前就预分配 (epoch, version) 单调序号，且快照键按 "epoch:ver" 命名以彻底隔离不同代际。
+	// 若 sched:ver 或 sched:epoch 被 Redis 驱逐，Capture 自动推进 epoch 以隔离所有未激活的旧预留写入方，
+	// 防止计数器重建后产生同键覆盖或乱序回滚。
 	captureBucketWriteTokenScript = redis.NewScript(`
 if redis.call('EXISTS', KEYS[2]) == 1 then
     return {-1, 0}
 end
 
-local currentEpoch = redis.call('GET', KEYS[1])
+local function parse_active(raw)
+    if raw == false or raw == nil then
+        return nil, nil
+    end
+    local e, v = string.match(raw, '^(%d+):(%d+)$')
+    if e ~= nil and v ~= nil then
+        return tonumber(e), tonumber(v)
+    end
+    local legacy = tonumber(raw)
+    if legacy ~= nil then
+        return 0, legacy
+    end
+    return nil, nil
+end
+
+local currentEpochRaw = redis.call('GET', KEYS[1])
+local activeEpoch, activeVer = parse_active(redis.call('GET', KEYS[4]))
+local verExists = redis.call('EXISTS', KEYS[3]) == 1
 local parsedEpoch
-if currentEpoch == false then
-    redis.call('SET', KEYS[1], '1')
-    parsedEpoch = 1
+local version
+
+if currentEpochRaw == false then
+    if activeEpoch ~= nil then
+        parsedEpoch = activeEpoch + 1
+        if parsedEpoch < 1 then
+            parsedEpoch = 1
+        end
+    elseif verExists then
+        parsedEpoch = 2
+    else
+        parsedEpoch = 1
+    end
+    redis.call('SET', KEYS[1], tostring(parsedEpoch))
+    if verExists then
+        version = redis.call('INCR', KEYS[3])
+        if activeVer ~= nil and version <= activeVer then
+            version = activeVer + 1
+            redis.call('SET', KEYS[3], tostring(version))
+        end
+    else
+        redis.call('SET', KEYS[3], '1')
+        version = 1
+    end
 else
-    parsedEpoch = tonumber(currentEpoch)
+    parsedEpoch = tonumber(currentEpochRaw)
     if parsedEpoch == nil or parsedEpoch < 1 then
         return {-2, 0}
     end
+    if not verExists then
+        if activeEpoch ~= nil and activeEpoch > parsedEpoch then
+            parsedEpoch = activeEpoch
+        end
+        parsedEpoch = parsedEpoch + 1
+        redis.call('SET', KEYS[1], tostring(parsedEpoch))
+        redis.call('SET', KEYS[3], '1')
+        version = 1
+    else
+        version = redis.call('INCR', KEYS[3])
+        if activeEpoch ~= nil and parsedEpoch == activeEpoch and version <= activeVer then
+            version = activeVer + 1
+            redis.call('SET', KEYS[3], tostring(version))
+        end
+    end
 end
 
-local version = redis.call('INCR', KEYS[3])
-local currentActive = tonumber(redis.call('GET', KEYS[4]))
-if currentActive ~= nil and version <= currentActive then
-    version = currentActive + 1
-    redis.call('SET', KEYS[3], tostring(version))
-end
 return {parsedEpoch, version}
 `)
 
@@ -170,9 +239,18 @@ end
 
 local currentActive = redis.call('GET', KEYS[3])
 if currentActive ~= false then
-    local curVersion = tonumber(currentActive)
-    if curVersion and candidateVersion <= curVersion then
-        return -2
+    local ae, av = string.match(currentActive, '^(%d+):(%d+)$')
+    if ae ~= nil and av ~= nil then
+        local activeEpoch = tonumber(ae)
+        local activeVer = tonumber(av)
+        if expectedEpoch < activeEpoch or (expectedEpoch == activeEpoch and candidateVersion <= activeVer) then
+            return -2
+        end
+    else
+        local curVersion = tonumber(currentActive)
+        if curVersion and expectedEpoch == 0 and candidateVersion <= curVersion then
+            return -2
+        end
     end
 end
 
@@ -190,10 +268,29 @@ if currentEpoch == nil or expectedEpoch == nil or currentEpoch ~= expectedEpoch 
     return -2
 end
 
+local currentActive = redis.call('GET', KEYS[4])
+local activeEpoch, activeVer
+if currentActive ~= false then
+    local ae, av = string.match(currentActive, '^(%d+):(%d+)$')
+    if ae ~= nil and av ~= nil then
+        activeEpoch = tonumber(ae)
+        activeVer = tonumber(av)
+    else
+        local legacy = tonumber(currentActive)
+        if legacy ~= nil then
+            activeEpoch = 0
+            activeVer = legacy
+        end
+    end
+end
+
+if redis.call('EXISTS', KEYS[3]) == 0 then
+    return -2
+end
+
 local version = redis.call('INCR', KEYS[3])
-local currentActive = tonumber(redis.call('GET', KEYS[4]))
-if currentActive ~= nil and version <= currentActive then
-    version = currentActive + 1
+if activeEpoch ~= nil and activeEpoch == expectedEpoch and version <= activeVer then
+    version = activeVer + 1
     redis.call('SET', KEYS[3], tostring(version))
 end
 return version
@@ -202,6 +299,16 @@ return version
 	retireBucketScript = redis.NewScript(`
 local retired = redis.call('GET', KEYS[2])
 local currentEpoch = tonumber(redis.call('GET', KEYS[1])) or 0
+local currentActive = redis.call('GET', KEYS[5])
+if currentActive ~= false then
+    local ae = string.match(currentActive, '^(%d+):%d+$')
+    if ae ~= nil then
+        local activeEpoch = tonumber(ae)
+        if activeEpoch ~= nil and currentEpoch < activeEpoch then
+            currentEpoch = activeEpoch
+        end
+    end
+end
 
 if retired == false then
     currentEpoch = currentEpoch + 1
@@ -216,7 +323,6 @@ elseif currentEpoch < 1 then
 end
 
 redis.call('SREM', KEYS[3], ARGV[1])
-local currentActive = redis.call('GET', KEYS[5])
 if currentActive ~= false then
     redis.call('EXPIRE', ARGV[2] .. currentActive, tonumber(ARGV[3]))
 end
@@ -228,14 +334,46 @@ return currentEpoch
 local currentEpochRaw = redis.call('GET', KEYS[1])
 local currentEpoch = tonumber(currentEpochRaw)
 local retiredEpochRaw = redis.call('GET', KEYS[2])
+local currentActive = redis.call('GET', KEYS[5])
+local activeEpoch
+if currentActive ~= false then
+    local ae = string.match(currentActive, '^(%d+):%d+$')
+    if ae ~= nil then
+        activeEpoch = tonumber(ae)
+    elseif tonumber(currentActive) ~= nil then
+        activeEpoch = 0
+    end
+end
+local verExists = redis.call('EXISTS', KEYS[6]) == 1
 
 if retiredEpochRaw == false then
     if currentEpochRaw == false then
-        redis.call('SET', KEYS[1], '1')
-        return 1
+        if activeEpoch ~= nil then
+            currentEpoch = activeEpoch + 1
+            if currentEpoch < 1 then
+                currentEpoch = 1
+            end
+        elseif verExists then
+            currentEpoch = 2
+        else
+            currentEpoch = 1
+        end
+        redis.call('SET', KEYS[1], tostring(currentEpoch))
+        if not verExists then
+            redis.call('SET', KEYS[6], '0')
+        end
+        return currentEpoch
     end
     if currentEpoch == nil or currentEpoch < 1 then
         return -2
+    end
+    if not verExists then
+        if activeEpoch ~= nil and activeEpoch > currentEpoch then
+            currentEpoch = activeEpoch
+        end
+        currentEpoch = currentEpoch + 1
+        redis.call('SET', KEYS[1], tostring(currentEpoch))
+        redis.call('SET', KEYS[6], '0')
     end
     return currentEpoch
 end
@@ -247,11 +385,16 @@ end
 if currentEpoch == nil or currentEpoch < retiredEpoch then
     currentEpoch = retiredEpoch
 end
+if activeEpoch ~= nil and currentEpoch <= activeEpoch then
+    currentEpoch = activeEpoch + 1
+end
 
 redis.call('SET', KEYS[1], tostring(currentEpoch))
+if not verExists then
+    redis.call('SET', KEYS[6], '0')
+end
 redis.call('DEL', KEYS[2])
 redis.call('SREM', KEYS[3], ARGV[1])
-local currentActive = redis.call('GET', KEYS[5])
 if currentActive ~= false then
     redis.call('EXPIRE', ARGV[2] .. currentActive, tonumber(ARGV[3]))
 end
@@ -268,7 +411,7 @@ return 0
 `)
 
 	// activateSnapshotScript 原子 CAS 切换快照版本。
-	// 仅当新版本号 >= 当前激活版本时才切换，防止并发写入导致版本回滚。
+	// 按 (epoch, version) 严格递增比较，防止乱序发布或计数器驱逐导致版本回滚。
 	// 旧快照使用 EXPIRE 设置宽限期而非立即 DEL，避免与 reader 竞态。
 	//
 	// KEYS[1] = activeKey     (sched:active:{bucket})
@@ -277,13 +420,12 @@ return 0
 	// KEYS[4] = snapshotKey   (新写入的快照 key)
 	// KEYS[5] = epochKey
 	// KEYS[6] = retiredKey
-	// ARGV[1] = 新版本号字符串
+	// ARGV[1] = 新激活标识 ("epoch:version")
 	// ARGV[2] = bucket 字符串 (用于 SADD)
 	// ARGV[3] = 快照 key 前缀 (用于构造旧快照 key)
 	// ARGV[4] = 宽限期 TTL 秒数
 	// ARGV[5] = writer epoch
-	//
-	// 返回 1 = 已激活, 0 = 版本过旧未激活
+	// ARGV[6] = writer numeric version
 	activateSnapshotScript = redis.NewScript(`
 if redis.call('EXISTS', KEYS[6]) == 1 then
     redis.call('DEL', KEYS[4])
@@ -297,16 +439,32 @@ if currentEpoch == nil or expectedEpoch == nil or currentEpoch ~= expectedEpoch 
     return -2
 end
 
-local currentActive = redis.call('GET', KEYS[1])
-local newVersion = tonumber(ARGV[1])
+local newVersion = tonumber(ARGV[6])
+if newVersion == nil or newVersion < 1 then
+    redis.call('DEL', KEYS[4])
+    return -2
+end
 
+local currentActive = redis.call('GET', KEYS[1])
 if currentActive ~= false then
-	local curVersion = tonumber(currentActive)
-	if curVersion and newVersion <= curVersion then
-		if currentActive ~= ARGV[1] then
-			redis.call('DEL', KEYS[4])
+	local ae, av = string.match(currentActive, '^(%d+):(%d+)$')
+	if ae ~= nil and av ~= nil then
+		local activeEpoch = tonumber(ae)
+		local activeVer = tonumber(av)
+		if expectedEpoch < activeEpoch or (expectedEpoch == activeEpoch and newVersion <= activeVer) then
+			if currentActive ~= ARGV[1] then
+				redis.call('DEL', KEYS[4])
+			end
+			return -2
 		end
-		return -2
+	else
+		local curVersion = tonumber(currentActive)
+		if curVersion and expectedEpoch == 0 and newVersion <= curVersion then
+			if currentActive ~= ARGV[1] then
+				redis.call('DEL', KEYS[4])
+			end
+			return -2
+		end
 	end
 end
 
@@ -809,6 +967,7 @@ func (c *schedulerCache) ReopenBucket(ctx context.Context, bucket service.Schedu
 		schedulerBucketSetKey,
 		schedulerBucketKey(schedulerReadyPrefix, bucket),
 		schedulerBucketKey(schedulerActivePrefix, bucket),
+		schedulerBucketKey(schedulerVersionPrefix, bucket),
 	}, bucket.String(), snapshotKeyPrefix, snapshotGraceTTLSeconds).Int64()
 	if err != nil {
 		return service.SchedulerBucketWriteToken{}, err
@@ -963,7 +1122,7 @@ func (c *schedulerCache) allocateSnapshotVersion(ctx context.Context, bucket ser
 		if err := schedulerBucketWriteResultError(result, bucket); err != nil {
 			return "", err
 		}
-		return strconv.FormatInt(result, 10), nil
+		return formatSchedulerSnapshotVersion(token.Epoch, result), nil
 	}
 	result, err := allocateSnapshotVersionScript.Run(ctx, c.rdb, []string{
 		schedulerBucketKey(schedulerEpochPrefix, bucket),
@@ -977,7 +1136,22 @@ func (c *schedulerCache) allocateSnapshotVersion(ctx context.Context, bucket ser
 	if err := schedulerBucketWriteResultError(result, bucket); err != nil {
 		return "", err
 	}
-	return strconv.FormatInt(result, 10), nil
+	return formatSchedulerSnapshotVersion(token.Epoch, result), nil
+}
+
+func formatSchedulerSnapshotVersion(epoch, version int64) string {
+	return strconv.FormatInt(epoch, 10) + ":" + strconv.FormatInt(version, 10)
+}
+
+func parseSchedulerSnapshotVersionNum(version string) int64 {
+	if _, rawVer, ok := strings.Cut(version, ":"); ok {
+		version = rawVer
+	}
+	parsed, err := strconv.ParseInt(version, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return parsed
 }
 
 func (c *schedulerCache) writeSnapshotVersionAndReturnAccountIDs(ctx context.Context, bucket service.SchedulerBucket, version string, accounts []service.Account) ([]int64, error) {
@@ -1047,7 +1221,7 @@ func (c *schedulerCache) activateSnapshotVersion(ctx context.Context, bucket ser
 		schedulerBucketKey(schedulerEpochPrefix, bucket),
 		schedulerBucketKey(schedulerRetiredPrefix, bucket),
 	}
-	args := []any{version, bucket.String(), snapshotKeyPrefix, snapshotGraceTTLSeconds, token.Epoch}
+	args := []any{version, bucket.String(), snapshotKeyPrefix, snapshotGraceTTLSeconds, token.Epoch, parseSchedulerSnapshotVersionNum(version)}
 
 	result, err := activateSnapshotScript.Run(ctx, c.rdb, keys, args...).Int64()
 	if err != nil {
@@ -1389,14 +1563,16 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 
 		id := strconv.FormatInt(account.ID, 10)
 		if token, ok := schedulerAccountVersionToken(account); ok {
+			versionedFull := injectSchedulerAccountVersion(fullPayload, token)
+			versionedMeta := injectSchedulerAccountVersion(metaPayload, token)
 			writes = append(writes, metaWrite{
 				platform: account.Platform,
 				cas: setSchedulerAccountIfNewerScript.Eval(
 					ctx,
 					pipe,
 					[]string{schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerAccountVerKey(id)},
-					fullPayload,
-					metaPayload,
+					versionedFull,
+					versionedMeta,
 					token,
 				),
 			})
@@ -1478,6 +1654,25 @@ func schedulerAccountVersionToken(account service.Account) (string, bool) {
 
 func schedulerAccountVerKey(id string) string {
 	return schedulerAccountVerPrefix + id
+}
+
+// injectSchedulerAccountVersion prepends "_sched_ver" as the first field of a
+// serialized account JSON object so the Lua CAS script can recover the version
+// fence from either surviving payload key even if sched:acc:ver:<id> is evicted.
+func injectSchedulerAccountVersion(payload []byte, token string) []byte {
+	if len(payload) < 2 || payload[0] != '{' || token == "" {
+		return payload
+	}
+	prefix := `{"_sched_ver":"` + token + `"`
+	out := make([]byte, 0, len(prefix)+len(payload))
+	out = append(out, prefix...)
+	if len(payload) == 2 && payload[1] == '}' {
+		out = append(out, '}')
+		return out
+	}
+	out = append(out, ',')
+	out = append(out, payload[1:]...)
+	return out
 }
 
 // scheduleGlobalAccountMetaRevision 在后台写入全局修订号，不阻塞调用方。

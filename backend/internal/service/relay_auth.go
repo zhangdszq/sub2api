@@ -105,7 +105,7 @@ func normalizeRelayBaseURL(raw string) string {
 // relay control. A failed compare-and-set must never fall back to SetError.
 type relayAuthStore interface {
 	HoldRelayAuth(context.Context, *Account, string) (bool, error)
-	RecordRelayProbe(context.Context, *Account, RelayAuthCheck, bool) (string, bool, error)
+	RecordRelayProbe(context.Context, *Account, RelayAuthCheck, bool) (string, string, bool, error)
 	RecoverRelayAuth(context.Context, *Account, RelayAuthCheck) (bool, error)
 }
 
@@ -163,8 +163,9 @@ type RelayAuthCheck struct {
 }
 
 type RelayAuthResult struct {
-	State   string `json:"state"`
-	ProbeID string `json:"probe_id,omitempty"`
+	State             string `json:"state"`
+	ProbeID           string `json:"probe_id,omitempty"`
+	ObservationWindow string `json:"observation_window,omitempty"`
 }
 
 func (q RelayAuthCheck) Scope() string {
@@ -242,12 +243,12 @@ func (s *AccountTestService) CheckRelayAuth(ctx context.Context, id int64, q Rel
 	// A timeout must invalidate earlier samples, even if the HTTP caller left.
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	proof, applied, err := store.RecordRelayProbe(saveCtx, a, q, healthy && ctx.Err() == nil)
+	proof, windowID, applied, err := store.RecordRelayProbe(saveCtx, a, q, healthy && ctx.Err() == nil)
 	if err != nil || !applied || !healthy || ctx.Err() != nil {
 		return blocked, err
 	}
 	if proof == "" {
-		return RelayAuthResult{State: "observing"}, nil
+		return RelayAuthResult{State: "observing", ObservationWindow: windowID}, nil
 	}
-	return RelayAuthResult{State: "verified", ProbeID: proof}, nil
+	return RelayAuthResult{State: "verified", ProbeID: proof, ObservationWindow: windowID}, nil
 }
