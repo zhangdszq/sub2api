@@ -402,7 +402,8 @@ func newOpenAIUpstreamFailoverError(
 		RequestScopedTransient: requestScopedCapacity,
 	}
 	if statusCode == http.StatusUnauthorized {
-		failoverErr.RetryableOnSameAccount = false
+		// Preserve the caller's pool retry policy. A misleading response body
+		// cannot grant an extra retry. Managed relays are fenced by the caller.
 		return failoverErr
 	}
 	if requestScopedCapacity {
@@ -609,8 +610,9 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// cyber_policy 硬阻断：透传上游原始错误体给客户端（不重包成通用 502），不冷却账号。
 	// 当前请求恒透传（需求1）；标记供 handler 事后写风控/邮件。400 cyber 不可 failover
 	// （shouldFailoverUpstreamError(400)=false），故走到此处即可安全早返回。
-	// Upstream 401 always takes precedence over body heuristics.
-	if resp.StatusCode != http.StatusUnauthorized {
+	// Ordinary policy rejections have a dedicated sanitized 401 writer.
+	// A managed relay must instead enter the authoritative hold path.
+	if !(resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) {
 		if hit, code, cyberMsg := detectOpenAICyberPolicy(body); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
 				Code:           code,
@@ -640,7 +642,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 			}
 			return nil, fmt.Errorf("openai cyber_policy: %s", cyberMsg)
 		}
-		if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
+		if resp.StatusCode != http.StatusUnauthorized && account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
 			clientMsg := grokContentPolicyClientMessage(body)
 			setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
 			writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -889,8 +891,9 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	// 不原样透传 responses 格式的 cyber body（否则对下游格式不合法）。cyber 是上游网络
 	// 安全策略拦截，不冷却账号，故标记后直接以兼容格式回写错误并返回，跳过下方
 	// handleOpenAIAccountUpstreamError（避免自定义 temp-unschedulable 规则误冷却）。
-	// Upstream 401 always takes precedence over body heuristics.
-	if resp.StatusCode != http.StatusUnauthorized {
+	// Ordinary policy rejections have a dedicated sanitized 401 writer.
+	// A managed relay must instead enter the authoritative hold path.
+	if !(resp.StatusCode == http.StatusUnauthorized && managedRelay(account)) {
 		if hit, code, cyberMsg := detectOpenAICyberPolicy(body); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
 				Code:           code,
@@ -919,7 +922,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 			}
 			return nil, fmt.Errorf("openai cyber_policy: %s", cyberMsg)
 		}
-		if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
+		if resp.StatusCode != http.StatusUnauthorized && account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
 			clientMsg := grokContentPolicyClientMessage(body)
 			setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
 			MarkResponseCommitted(c)

@@ -1840,7 +1840,8 @@ func TestOpenAI401OverridesClientBodyHeuristics(t *testing.T) {
 	acct := &Account{ID: 81, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
 	for _, msg := range []string{"Your input exceeds the context window of this model.", "server is overloaded"} {
 		body := []byte(`{"error":{"message":"` + msg + ` internal-sentinel"}}`)
-		fail := newOpenAIUpstreamFailoverError(401, nil, body, msg, true)
+		fail := newOpenAIUpstreamFailoverError(401, nil, body, msg, false)
+		require.True(t, newOpenAIUpstreamFailoverError(401, nil, body, msg, true).RetryableOnSameAccount)
 		require.Empty(t, fail.ClientMessage)
 		require.False(t, fail.RequestScopedTransient)
 		require.False(t, fail.RetryableOnSameAccount)
