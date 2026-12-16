@@ -151,7 +151,8 @@ func (h *ProxyHandler) Create(c *gin.Context) {
 		return
 	}
 
-	executeAdminIdempotentJSON(c, "admin.proxies.create", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+	// Persist the proxy receipt even if the client disconnects after the INSERT.
+	executeAdminIdempotentJSONWithTimeout(c, "admin.proxies.create", req, service.DefaultWriteIdempotencyTTL(), 20*time.Second, func(ctx context.Context) (any, error) {
 		var expiresAt *time.Time
 		if req.ExpiresAt != nil && *req.ExpiresAt > 0 {
 			t := time.Unix(*req.ExpiresAt, 0).UTC()
