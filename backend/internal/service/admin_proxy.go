@@ -55,7 +55,19 @@ func (s *adminServiceImpl) GetProxiesByIDs(ctx context.Context, ids []int64) ([]
 	return s.proxyRepo.ListByIDs(ctx, ids)
 }
 
+const maxProxyCredentialBytes = 512
+
+func checkProxyCredentialLengths(user, password string) error {
+	if len(user) > maxProxyCredentialBytes || len(password) > maxProxyCredentialBytes {
+		return infraerrors.BadRequest("PROXY_CREDENTIAL_TOO_LONG", "proxy username and password must each be at most 512 bytes")
+	}
+	return nil
+}
+
 func (s *adminServiceImpl) CreateProxy(ctx context.Context, input *CreateProxyInput) (*Proxy, error) {
+	if err := checkProxyCredentialLengths(input.Username, input.Password); err != nil {
+		return nil, err
+	}
 	if !isJSONTimeInRange(input.ExpiresAt) {
 		return nil, infraerrors.BadRequest("PROXY_EXPIRY_INVALID", "proxy expiry year must be between 0 and 9999")
 	}
@@ -94,6 +106,16 @@ func (s *adminServiceImpl) CreateProxy(ctx context.Context, input *CreateProxyIn
 }
 
 func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *UpdateProxyInput) (*Proxy, error) {
+	var user, password string
+	if input.Username != nil {
+		user = *input.Username
+	}
+	if input.Password != nil {
+		password = *input.Password
+	}
+	if err := checkProxyCredentialLengths(user, password); err != nil {
+		return nil, err
+	}
 	if !isJSONTimeInRange(input.ExpiresAt) {
 		return nil, infraerrors.BadRequest("PROXY_EXPIRY_INVALID", "proxy expiry year must be between 0 and 9999")
 	}

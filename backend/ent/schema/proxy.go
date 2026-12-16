@@ -42,11 +42,11 @@ func (Proxy) Fields() []ent.Field {
 			NotEmpty(),
 		field.Int("port"),
 		field.String("username").
-			MaxLen(100).
+			MaxLen(512).
 			Optional().
 			Nillable(),
 		field.String("password").
-			MaxLen(100).
+			MaxLen(512).
 			Optional().
 			Nillable(),
 		field.String("status").
