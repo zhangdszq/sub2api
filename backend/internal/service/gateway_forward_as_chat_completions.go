@@ -32,6 +32,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	body []byte,
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
+	ctx = s.withClaudeInjectionModeSnapshot(ctx, c)
 	startTime := time.Now()
 
 	// 1. Parse Chat Completions request

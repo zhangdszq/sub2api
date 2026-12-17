@@ -13,6 +13,7 @@ import (
 const (
 	ClaudeInjectionModeMicro = "MICRO"
 	ClaudeInjectionModeFull  = "FULL"
+	ClaudeInjectionModeZero  = "ZERO"
 	claudeUserModeCacheTTL   = 60 * time.Second
 	claudeUserModeErrorTTL   = 5 * time.Second
 	claudeUserModeCacheLimit = 4096
@@ -46,7 +47,7 @@ func (s *SettingService) GetClaudeOAuthInjectionModeForUser(ctx context.Context,
 	if value == "" {
 		return ClaudeInjectionModeMicro, nil
 	}
-	if value != ClaudeInjectionModeMicro && value != ClaudeInjectionModeFull {
+	if value != ClaudeInjectionModeMicro && value != ClaudeInjectionModeFull && value != ClaudeInjectionModeZero {
 		return "", fmt.Errorf("invalid stored Claude injection mode for user %d", userID)
 	}
 	return value, nil
@@ -58,8 +59,8 @@ func (s *SettingService) SetClaudeOAuthInjectionModeForUser(ctx context.Context,
 	if userID <= 0 {
 		return infraerrors.BadRequest("INVALID_USER_ID", "user id must be positive")
 	}
-	if mode != ClaudeInjectionModeMicro && mode != ClaudeInjectionModeFull {
-		return infraerrors.BadRequest("INVALID_CLAUDE_INJECTION_MODE", "mode must be MICRO or FULL")
+	if mode != ClaudeInjectionModeMicro && mode != ClaudeInjectionModeFull && mode != ClaudeInjectionModeZero {
+		return infraerrors.BadRequest("INVALID_CLAUDE_INJECTION_MODE", "mode must be MICRO, FULL or ZERO")
 	}
 	if s == nil || s.settingRepo == nil {
 		return fmt.Errorf("settings repository unavailable")
@@ -95,17 +96,21 @@ func (s *SettingService) cacheClaudeUserModeLocked(userID int64, mode string, tt
 	s.claudeUserModeCache[userID] = cachedClaudeUserMode{mode: mode, expiresAt: now.Add(ttl)}
 }
 
-// ClaudeOAuthMinimalSystemForUser is the gateway hot-path resolver. Failures use
-// MICRO with a short cache; admin reads still return the underlying error.
+// ClaudeOAuthMinimalSystemForUser is the gateway hot-path compatibility resolver.
 func (s *SettingService) ClaudeOAuthMinimalSystemForUser(ctx context.Context, userID int64) bool {
+	return s.ClaudeOAuthInjectionModeForUser(ctx, userID) != ClaudeInjectionModeFull
+}
+
+// ClaudeOAuthInjectionModeForUser resolves the cached mode for an authenticated user.
+func (s *SettingService) ClaudeOAuthInjectionModeForUser(ctx context.Context, userID int64) string {
 	if s == nil || s.settingRepo == nil || userID <= 0 {
-		return true
+		return ClaudeInjectionModeMicro
 	}
 	s.claudeUserModeMu.Lock()
 	entry, ok := s.claudeUserModeCache[userID]
 	s.claudeUserModeMu.Unlock()
 	if ok && time.Now().Before(entry.expiresAt) {
-		return entry.mode != ClaudeInjectionModeFull
+		return entry.mode
 	}
 	value, _, _ := s.claudeUserModeSF.Do(strconv.FormatInt(userID, 10), func() (any, error) {
 		s.claudeUserModeMu.Lock()
@@ -121,6 +126,11 @@ func (s *SettingService) ClaudeOAuthMinimalSystemForUser(ctx context.Context, us
 		ttl := claudeUserModeCacheTTL
 		if err != nil {
 			mode = ClaudeInjectionModeMicro
+			// Do not silently inject an identity into a tenant whose last known
+			// mode was ZERO when the settings store is temporarily unavailable.
+			if ok && entry.mode == ClaudeInjectionModeZero {
+				mode = ClaudeInjectionModeZero
+			}
 			ttl = claudeUserModeErrorTTL
 		}
 		s.claudeUserModeMu.Lock()
@@ -132,5 +142,5 @@ func (s *SettingService) ClaudeOAuthMinimalSystemForUser(ctx context.Context, us
 		}
 		return mode, nil
 	})
-	return value != ClaudeInjectionModeFull
+	return value.(string)
 }

@@ -11,7 +11,7 @@ type claudeInjectionModeResponse struct {
 	Mode string `json:"mode"`
 }
 type updateClaudeInjectionModeRequest struct {
-	Mode string `json:"mode" binding:"required,oneof=MICRO FULL"`
+	Mode string `json:"mode" binding:"required,oneof=MICRO FULL ZERO"`
 }
 
 func (h *UserHandler) claudeInjectionModeUserID(c *gin.Context) (int64, bool) {
@@ -53,7 +53,7 @@ func (h *UserHandler) UpdateClaudeInjectionMode(c *gin.Context) {
 	}
 	var req updateClaudeInjectionModeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "mode must be MICRO or FULL")
+		response.BadRequest(c, "mode must be MICRO, FULL or ZERO")
 		return
 	}
 	if err := h.settingService.SetClaudeOAuthInjectionModeForUser(c.Request.Context(), userID, req.Mode); err != nil {

@@ -63,6 +63,8 @@ func TestUserClaudeInjectionModeAPI(t *testing.T) {
 		}
 	}
 	call("GET", "/users/1/claude-injection-mode", "", 200, "MICRO")
+	call("PUT", "/users/1/claude-injection-mode", `{"mode":"ZERO"}`, 200, "ZERO")
+	call("GET", "/users/1/claude-injection-mode", "", 200, "ZERO")
 	call("PUT", "/users/1/claude-injection-mode", `{"mode":"FULL"}`, 200, "FULL")
 	call("GET", "/users/1/claude-injection-mode", "", 200, "FULL")
 	call("GET", "/users/2/claude-injection-mode", "", 200, "MICRO")

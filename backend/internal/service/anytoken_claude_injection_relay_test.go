@@ -28,7 +28,7 @@ func TestClaudeInjectionRelayVerification(t *testing.T) {
 	const path = "/v1/messages"
 	t.Setenv(anyTokenBridgeTokenEnv, secret)
 	now := time.Unix(1800000000, 0)
-	for _, mode := range []string{"FULL", "MICRO"} {
+	for _, mode := range []string{"FULL", "MICRO", "ZERO"} {
 		ctx := withVerifiedClaudeInjectionModeFromRelay(context.Background(), injectionRelayTestHeaders(secret, mode, path, now), path, now)
 		got, ok := TrustedClaudeInjectionModeFromContext(ctx)
 		require.True(t, ok)
@@ -129,7 +129,7 @@ func TestClaudeInjectionRelayRequestBuilders(t *testing.T) {
 		},
 	}
 	for name, build := range builders {
-		for _, mode := range []string{"FULL", "MICRO"} {
+		for _, mode := range []string{"FULL", "MICRO", "ZERO"} {
 			t.Run(name+" "+mode, func(t *testing.T) {
 				c, _ := gin.CreateTestContext(httptest.NewRecorder())
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)

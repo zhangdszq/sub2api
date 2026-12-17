@@ -1209,14 +1209,14 @@ func rewriteMinimalClaudeOAuthSystemWithPromptID(body []byte, system any, model,
 }
 
 func rewriteMinimalClaudeOAuthSystemWithOptions(body []byte, system any, model, promptID, prevReqID string) []byte {
-	return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, promptID, prevReqID, true)
+	return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, promptID, prevReqID, true, true)
 }
 
 func rewriteMinimalClaudeOAuthSystemForCountTokens(body []byte, system any, model string) []byte {
 	// The count endpoint includes the proxy's billing-attribution text even though
 	// generation usage excludes it. Omit our own billing block at construction time;
 	// never scan or remove caller-provided system blocks with similar text.
-	return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, "", "", false)
+	return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, "", "", false, true)
 }
 
 // rewriteMinimalClaudeOAuthSystemInternal 按真实 Claude CLI 2.1.333+ 规范构造 MICRO system 数组：
@@ -1226,7 +1226,7 @@ func rewriteMinimalClaudeOAuthSystemForCountTokens(body []byte, system any, mode
 //     若前 3 块内已含 CLI/Agent SDK 身份前缀则不重复注入 identity；
 //   - 空白防御：纯空白字符串 system（如 " "）不包装成空 text block，避免上游 400；
 //   - message-threads 续写（thread.type == "continue"）：不注入 identity 块，且 billing 块省略 turn indices。
-func rewriteMinimalClaudeOAuthSystemInternal(body []byte, system any, model, promptID, prevReqID string, includeBilling bool) []byte {
+func rewriteMinimalClaudeOAuthSystemInternal(body []byte, system any, model, promptID, prevReqID string, includeBilling, includeIdentity bool) []byte {
 	_ = model
 	original := gjson.GetBytes(body, "system")
 	bodyHasSystem := original.Exists()
@@ -1257,7 +1257,7 @@ func rewriteMinimalClaudeOAuthSystemInternal(body []byte, system any, model, pro
 	isContinuation := isClaudeThreadContinuation(body)
 
 	needBilling := includeBilling && !clientHasBilling
-	needIdentity := !clientHasIdentity && !isContinuation
+	needIdentity := includeIdentity && !clientHasIdentity && !isContinuation
 
 	if !needBilling && !needIdentity {
 		// 客户端自带完整块（例如经中转丢失 UA 的真 Claude Code / Agent SDK 流量）：
@@ -1725,19 +1725,51 @@ func (s *GatewayService) normalizeClientDatelineIfEnabled(ctx context.Context, a
 	return next, true
 }
 
+// resolvedClaudeInjectionModeKey snapshots an authenticated setting for one request.
+type resolvedClaudeInjectionModeKey struct{}
+
+func (s *GatewayService) withClaudeInjectionModeSnapshot(ctx context.Context, c *gin.Context) context.Context {
+	if _, ok := ctx.Value(resolvedClaudeInjectionModeKey{}).(string); ok {
+		return ctx
+	}
+	mode := ""
+	// A handler may retry with an earlier context. Reuse only our private
+	// authenticated snapshot while retaining the caller's cancellation and values.
+	if c != nil && c.Request != nil {
+		mode, _ = c.Request.Context().Value(resolvedClaudeInjectionModeKey{}).(string)
+	}
+	if mode == "" {
+		mode = s.claudeOAuthInjectionMode(ctx)
+	}
+	ctx = context.WithValue(ctx, resolvedClaudeInjectionModeKey{}, mode)
+	if c != nil && c.Request != nil {
+		c.Request = c.Request.WithContext(ctx)
+	}
+	return ctx
+}
+
 func (s *GatewayService) claudeOAuthMinimalSystemEnabled(ctx context.Context) bool {
+	return s.claudeOAuthInjectionMode(ctx) != ClaudeInjectionModeFull
+}
+
+func (s *GatewayService) claudeOAuthInjectionMode(ctx context.Context) string {
 	if mode, ok := TrustedClaudeInjectionModeFromContext(ctx); ok {
-		return mode == ClaudeInjectionModeMicro
+		return mode
+	}
+	if ctx != nil {
+		if mode, ok := ctx.Value(resolvedClaudeInjectionModeKey{}).(string); ok {
+			return mode
+		}
 	}
 	// Resolve only from authenticated API-key ownership, never client-supplied headers.
-	if s == nil || s.settingService == nil {
-		return true
+	if s == nil || s.settingService == nil || ctx == nil {
+		return ClaudeInjectionModeMicro
 	}
 	userID, ok := ctx.Value(ctxkey.UserID).(int64)
 	if !ok || userID <= 0 {
-		return true
+		return ClaudeInjectionModeMicro
 	}
-	return s.settingService.ClaudeOAuthMinimalSystemForUser(ctx, userID)
+	return s.settingService.ClaudeOAuthInjectionModeForUser(ctx, userID)
 }
 
 const (
@@ -1812,6 +1844,9 @@ func (s *GatewayService) rewriteClaudeOAuthSystemForModeWithOptions(ctx context.
 	if !enabled {
 		return body
 	}
+	if minimal && s.claudeOAuthInjectionMode(ctx) == ClaudeInjectionModeZero {
+		return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, promptID, prevReqID, true, false)
+	}
 	if minimal {
 		return rewriteMinimalClaudeOAuthSystemWithOptions(body, system, model, promptID, prevReqID)
 	}
@@ -1833,6 +1868,9 @@ func (s *GatewayService) rewriteClaudeOAuthSystemForCountModeWithOptions(ctx con
 	enabled, _, _ := s.claudeOAuthSystemPromptInjectionSettings(ctx)
 	if !enabled {
 		return body
+	}
+	if s.claudeOAuthInjectionMode(ctx) == ClaudeInjectionModeZero {
+		return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, "", "", false, false)
 	}
 	return rewriteMinimalClaudeOAuthSystemForCountTokens(body, system, model)
 }

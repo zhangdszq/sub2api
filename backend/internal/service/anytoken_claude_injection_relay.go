@@ -30,7 +30,7 @@ func TrustedClaudeInjectionModeFromContext(ctx context.Context) (string, bool) {
 		return "", false
 	}
 	mode, ok := ctx.Value(trustedClaudeInjectionModeContextKey{}).(string)
-	return mode, ok && (mode == "MICRO" || mode == "FULL")
+	return mode, ok && (mode == ClaudeInjectionModeMicro || mode == ClaudeInjectionModeFull || mode == ClaudeInjectionModeZero)
 }
 
 func claudeInjectionRelaySignature(secret, mode, timestamp, path string) []byte {
@@ -65,7 +65,7 @@ func withVerifiedClaudeInjectionModeFromRelay(ctx context.Context, headers http.
 	mode, modeOK := singleClaudeInjectionRelayHeader(headers, AnyTokenClaudeInjectionModeHeader)
 	timestamp, timestampOK := singleClaudeInjectionRelayHeader(headers, AnyTokenClaudeInjectionTimestampHeader)
 	signature, signatureOK := singleClaudeInjectionRelayHeader(headers, AnyTokenClaudeInjectionSignatureHeader)
-	if !modeOK || !timestampOK || !signatureOK || (mode != "MICRO" && mode != "FULL") || path == "" {
+	if !modeOK || !timestampOK || !signatureOK || (mode != ClaudeInjectionModeMicro && mode != ClaudeInjectionModeFull && mode != ClaudeInjectionModeZero) || path == "" {
 		return ctx
 	}
 	seconds, err := strconv.ParseInt(timestamp, 10, 64)
@@ -162,10 +162,7 @@ func (s *GatewayService) applyClaudeInjectionModeRelayHeaders(ctx context.Contex
 	if host == "anthropic.com" || strings.HasSuffix(host, ".anthropic.com") {
 		return fmt.Errorf("Claude injection policy relay cannot target the public Anthropic upstream")
 	}
-	mode := "FULL"
-	if s.claudeOAuthMinimalSystemEnabled(ctx) {
-		mode = "MICRO"
-	}
+	mode := s.claudeOAuthInjectionMode(ctx)
 	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
 	signature := claudeInjectionRelaySignature(secret, mode, timestamp, req.URL.Path)
 	if req.Header == nil {

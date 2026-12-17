@@ -144,6 +144,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if parsed == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}
+	ctx = s.withClaudeInjectionModeSnapshot(ctx, c)
 	ctx = s.nativeAnthropicProtocolContext(ctx, c, account)
 	preserveProtocol := preserveAnthropicClientSemantics(ctx)
 	if preserveProtocol {
