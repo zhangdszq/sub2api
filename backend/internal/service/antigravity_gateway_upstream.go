@@ -41,6 +41,9 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 		return nil, fmt.Errorf("missing model")
 	}
 	originalModel := claudeReq.Model
+	if err := (&GatewayService{accountRepo: s.accountRepo}).verifyFinalTierPolicy(ctx, account, originalModel); err != nil {
+		return nil, s.writeClaudeError(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
+	}
 
 	// 构建上游请求 URL
 	upstreamURL := baseURL + "/v1/messages"

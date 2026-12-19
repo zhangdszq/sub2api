@@ -223,6 +223,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	// 解析渠道级模型映射
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+	c.Request = c.Request.WithContext(service.WithTierRoutingMappedModel(c.Request.Context(), channelMapping.MappedModel))
 
 	// 设置 max_tokens=1 + haiku 探测请求标识到 context 中
 	// 必须在 SetClaudeCodeClientContext 之前设置，因为 ClaudeCodeValidator 需要读取此标识进行绕过判断
@@ -550,7 +551,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 			// 转发请求 - 根据账号平台分流
 			var result *service.ForwardResult
-			requestCtx := c.Request.Context()
+			requestCtx := service.WithTierSelectedGroup(c.Request.Context(), selection.StickyGroupID)
 			if fs.SwitchCount > 0 {
 				requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 			}
@@ -958,7 +959,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 转发请求 - 根据账号平台分流
 			c.Set("parsed_request", attemptParsedReq)
 			var result *service.ForwardResult
-			requestCtx := c.Request.Context()
+			requestCtx := service.WithTierSelectedGroup(c.Request.Context(), selection.StickyGroupID)
 			if fs.SwitchCount > 0 {
 				requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 			}
@@ -2421,7 +2422,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	}
 
 	// 选择支持该模型的账号
-	account, err := h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model)
+	account, tierGroupID, err := h.gatewayService.SelectAccountForModelWithTierGroup(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model)
 	if err != nil {
 		reqLog.Warn("gateway.count_tokens_select_account_failed", zap.Error(err))
 		cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, parsedReq.Model, parsedReq.Model, service.PlatformAnthropic)
@@ -2440,7 +2441,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	service.WriteAnyTokenRelaySourceHeaders(c.Request.Context(), c, account)
 
 	// 转发请求（不记录使用量）
-	if err := h.gatewayService.ForwardCountTokens(c.Request.Context(), c, account, parsedReq); err != nil {
+	if err := h.gatewayService.ForwardCountTokens(service.WithTierSelectedGroup(c.Request.Context(), tierGroupID), c, account, parsedReq); err != nil {
 		if service.IsGatewayRequestValidationError(err) {
 			service.EmitAnyTokenLocalValidationError(c, apiKey, parsedReq.Model, service.AnyTokenRequestCountTokens)
 		}

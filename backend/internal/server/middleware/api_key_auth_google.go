@@ -117,8 +117,10 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			return
 		}
 		// 请求头覆写变量（{{user_id}} 等）的取值来源，与 APIKeyAuth 保持一致。
-		c.Request = c.Request.WithContext(service.WithAPIKeyOverflowScope(service.WithHeaderOverrideRequestScope(
-			c.Request.Context(), apiKey.User.ID, apiKey.ID, apiKey.GroupID), apiKey))
+		authCtx := service.WithAPIKeyOverflowScope(service.WithHeaderOverrideRequestScope(
+			c.Request.Context(), apiKey.User.ID, apiKey.ID, apiKey.GroupID), apiKey)
+		authCtx = apiKeyService.WithAuthoritativeTierPolicyLookup(authCtx, apiKey)
+		c.Request = c.Request.WithContext(authCtx)
 		if code, message, ok := validateAPIKeyGroupAvailable(apiKey); !ok {
 			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable)
 			if code == "GROUP_DELETED" {

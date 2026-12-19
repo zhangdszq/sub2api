@@ -920,6 +920,18 @@ func (_u *GroupUpdate) ClearModelRouting() *GroupUpdate {
 	return _u
 }
 
+// SetModelTierRestrictions sets the "model_tier_restrictions" field.
+func (_u *GroupUpdate) SetModelTierRestrictions(v map[string]string) *GroupUpdate {
+	_u.mutation.SetModelTierRestrictions(v)
+	return _u
+}
+
+// ClearModelTierRestrictions clears the value of the "model_tier_restrictions" field.
+func (_u *GroupUpdate) ClearModelTierRestrictions() *GroupUpdate {
+	_u.mutation.ClearModelTierRestrictions()
+	return _u
+}
+
 // SetModelRoutingEnabled sets the "model_routing_enabled" field.
 func (_u *GroupUpdate) SetModelRoutingEnabled(v bool) *GroupUpdate {
 	_u.mutation.SetModelRoutingEnabled(v)
@@ -1871,6 +1883,12 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.ModelRoutingCleared() {
 		_spec.ClearField(group.FieldModelRouting, field.TypeJSON)
+	}
+	if value, ok := _u.mutation.ModelTierRestrictions(); ok {
+		_spec.SetField(group.FieldModelTierRestrictions, field.TypeJSON, value)
+	}
+	if _u.mutation.ModelTierRestrictionsCleared() {
+		_spec.ClearField(group.FieldModelTierRestrictions, field.TypeJSON)
 	}
 	if value, ok := _u.mutation.ModelRoutingEnabled(); ok {
 		_spec.SetField(group.FieldModelRoutingEnabled, field.TypeBool, value)
@@ -3157,6 +3175,18 @@ func (_u *GroupUpdateOne) ClearModelRouting() *GroupUpdateOne {
 	return _u
 }
 
+// SetModelTierRestrictions sets the "model_tier_restrictions" field.
+func (_u *GroupUpdateOne) SetModelTierRestrictions(v map[string]string) *GroupUpdateOne {
+	_u.mutation.SetModelTierRestrictions(v)
+	return _u
+}
+
+// ClearModelTierRestrictions clears the value of the "model_tier_restrictions" field.
+func (_u *GroupUpdateOne) ClearModelTierRestrictions() *GroupUpdateOne {
+	_u.mutation.ClearModelTierRestrictions()
+	return _u
+}
+
 // SetModelRoutingEnabled sets the "model_routing_enabled" field.
 func (_u *GroupUpdateOne) SetModelRoutingEnabled(v bool) *GroupUpdateOne {
 	_u.mutation.SetModelRoutingEnabled(v)
@@ -4138,6 +4168,12 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if _u.mutation.ModelRoutingCleared() {
 		_spec.ClearField(group.FieldModelRouting, field.TypeJSON)
+	}
+	if value, ok := _u.mutation.ModelTierRestrictions(); ok {
+		_spec.SetField(group.FieldModelTierRestrictions, field.TypeJSON, value)
+	}
+	if _u.mutation.ModelTierRestrictionsCleared() {
+		_spec.ClearField(group.FieldModelTierRestrictions, field.TypeJSON)
 	}
 	if value, ok := _u.mutation.ModelRoutingEnabled(); ok {
 		_spec.SetField(group.FieldModelRoutingEnabled, field.TypeBool, value)

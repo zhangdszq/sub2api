@@ -648,6 +648,12 @@ func (_c *GroupCreate) SetModelRouting(v map[string][]int64) *GroupCreate {
 	return _c
 }
 
+// SetModelTierRestrictions sets the "model_tier_restrictions" field.
+func (_c *GroupCreate) SetModelTierRestrictions(v map[string]string) *GroupCreate {
+	_c.mutation.SetModelTierRestrictions(v)
+	return _c
+}
+
 // SetModelRoutingEnabled sets the "model_routing_enabled" field.
 func (_c *GroupCreate) SetModelRoutingEnabled(v bool) *GroupCreate {
 	_c.mutation.SetModelRoutingEnabled(v)
@@ -1687,6 +1693,10 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ModelRouting(); ok {
 		_spec.SetField(group.FieldModelRouting, field.TypeJSON, value)
 		_node.ModelRouting = value
+	}
+	if value, ok := _c.mutation.ModelTierRestrictions(); ok {
+		_spec.SetField(group.FieldModelTierRestrictions, field.TypeJSON, value)
+		_node.ModelTierRestrictions = value
 	}
 	if value, ok := _c.mutation.ModelRoutingEnabled(); ok {
 		_spec.SetField(group.FieldModelRoutingEnabled, field.TypeBool, value)
@@ -2733,6 +2743,24 @@ func (u *GroupUpsert) UpdateModelRouting() *GroupUpsert {
 // ClearModelRouting clears the value of the "model_routing" field.
 func (u *GroupUpsert) ClearModelRouting() *GroupUpsert {
 	u.SetNull(group.FieldModelRouting)
+	return u
+}
+
+// SetModelTierRestrictions sets the "model_tier_restrictions" field.
+func (u *GroupUpsert) SetModelTierRestrictions(v map[string]string) *GroupUpsert {
+	u.Set(group.FieldModelTierRestrictions, v)
+	return u
+}
+
+// UpdateModelTierRestrictions sets the "model_tier_restrictions" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateModelTierRestrictions() *GroupUpsert {
+	u.SetExcluded(group.FieldModelTierRestrictions)
+	return u
+}
+
+// ClearModelTierRestrictions clears the value of the "model_tier_restrictions" field.
+func (u *GroupUpsert) ClearModelTierRestrictions() *GroupUpsert {
+	u.SetNull(group.FieldModelTierRestrictions)
 	return u
 }
 
@@ -4007,6 +4035,27 @@ func (u *GroupUpsertOne) UpdateModelRouting() *GroupUpsertOne {
 func (u *GroupUpsertOne) ClearModelRouting() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.ClearModelRouting()
+	})
+}
+
+// SetModelTierRestrictions sets the "model_tier_restrictions" field.
+func (u *GroupUpsertOne) SetModelTierRestrictions(v map[string]string) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetModelTierRestrictions(v)
+	})
+}
+
+// UpdateModelTierRestrictions sets the "model_tier_restrictions" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateModelTierRestrictions() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateModelTierRestrictions()
+	})
+}
+
+// ClearModelTierRestrictions clears the value of the "model_tier_restrictions" field.
+func (u *GroupUpsertOne) ClearModelTierRestrictions() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearModelTierRestrictions()
 	})
 }
 
@@ -5495,6 +5544,27 @@ func (u *GroupUpsertBulk) UpdateModelRouting() *GroupUpsertBulk {
 func (u *GroupUpsertBulk) ClearModelRouting() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.ClearModelRouting()
+	})
+}
+
+// SetModelTierRestrictions sets the "model_tier_restrictions" field.
+func (u *GroupUpsertBulk) SetModelTierRestrictions(v map[string]string) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetModelTierRestrictions(v)
+	})
+}
+
+// UpdateModelTierRestrictions sets the "model_tier_restrictions" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateModelTierRestrictions() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateModelTierRestrictions()
+	})
+}
+
+// ClearModelTierRestrictions clears the value of the "model_tier_restrictions" field.
+func (u *GroupUpsertBulk) ClearModelTierRestrictions() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearModelTierRestrictions()
 	})
 }
 

@@ -186,7 +186,17 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			}
 		} else if account.Type == AccountTypeAPIKey {
 			validationModel = account.GetMappedModel(validationModel)
+		} else if account.Type == AccountTypeServiceAccount {
+			if mapped, ok := account.ResolveMappedModel(validationModel); ok {
+				validationModel = mapped
+			}
 		}
+	}
+	if err := s.verifyFinalTierPolicy(ctx, account, validationModel); err != nil {
+		if c != nil && c.Writer != nil && !c.Writer.Written() {
+			writeGatewayErrorResponse(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
+		}
+		return nil, err
 	}
 	if account != nil && account.Platform == PlatformAnthropic {
 		if err := validateClaude55Request(parsed.Body.Bytes(), validationModel); err != nil {

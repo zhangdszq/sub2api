@@ -457,6 +457,33 @@ func TestGeminiCachedContentsCreate_ChargesInputAndStorage(t *testing.T) {
 	}
 }
 
+func TestGeminiCachedContentsCreateRejectsNewTierRuleBeforeUpstream(t *testing.T) {
+	env := newCachedBillingEnv(t, 500, 900)
+	env.accounts[900].Credentials["model_mapping"] = map[string]any{"gemini-2.5-pro": "claude-fable-5-2"}
+	env.accounts[900].Extra = map[string]any{"anytoken_pool_tier": "PRO"}
+	env.group.ModelTierRestrictions = map[string]string{}
+	keyrepo := &tierE2EKeyRepo{key: env.apiKey, group: env.group}
+	keyrepo.onLookup = func(n int) {
+		if n == 2 {
+			env.group.ModelTierRestrictions = map[string]string{"claude-fable-5-2": "MAX_ONLY"}
+		}
+	}
+	keysvc := service.NewAPIKeyService(keyrepo, nil, nil, nil, nil, nil, &config.Config{})
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	r := httptest.NewRequest(http.MethodPost, "/v1beta/cachedContents", strings.NewReader(`{"model":"models/gemini-2.5-pro","ttl":"86400s","contents":[{"role":"user","parts":[{"text":"doc"}]}]}`))
+	ctx := context.WithValue(r.Context(), ctxkey.Group, env.group)
+	ctx = keysvc.WithAuthoritativeTierPolicyLookup(ctx, env.apiKey)
+	c.Request = r.WithContext(ctx)
+	c.Set(string(middleware.ContextKeyAPIKey), env.apiKey)
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: env.apiKey.UserID, Concurrency: 10})
+	env.h.GeminiCachedContentsCreate(c)
+	require.GreaterOrEqual(t, keyrepo.lookups, 2, "must reach final authority check")
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	require.Equal(t, 0, env.upstream.methodCalls(http.MethodPost), "no cached content is created upstream")
+}
+
 func TestGeminiCachedContentsCreate_UnaffordableStorageDeletesUpstreamAndBillsInputOnly(t *testing.T) {
 	env := newCachedBillingEnv(t, 1, 900)
 	env.upstream.createBody = cachedBillingCreateBody(time.Now().Add(24 * time.Hour))

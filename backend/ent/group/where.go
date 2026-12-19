@@ -2225,6 +2225,16 @@ func ModelRoutingNotNil() predicate.Group {
 	return predicate.Group(sql.FieldNotNull(FieldModelRouting))
 }
 
+// ModelTierRestrictionsIsNil applies the IsNil predicate on the "model_tier_restrictions" field.
+func ModelTierRestrictionsIsNil() predicate.Group {
+	return predicate.Group(sql.FieldIsNull(FieldModelTierRestrictions))
+}
+
+// ModelTierRestrictionsNotNil applies the NotNil predicate on the "model_tier_restrictions" field.
+func ModelTierRestrictionsNotNil() predicate.Group {
+	return predicate.Group(sql.FieldNotNull(FieldModelTierRestrictions))
+}
+
 // ModelRoutingEnabledEQ applies the EQ predicate on the "model_routing_enabled" field.
 func ModelRoutingEnabledEQ(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldModelRoutingEnabled, v))

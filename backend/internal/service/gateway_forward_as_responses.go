@@ -90,6 +90,10 @@ func (s *GatewayService) ForwardAsResponses(
 			mappedModel = normalized
 		}
 	}
+	if err := s.verifyFinalTierPolicy(ctx, account, mappedModel); err != nil {
+		writeResponsesError(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
+		return nil, err
+	}
 	if err := validateClaude55Request(body, mappedModel); err != nil {
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err

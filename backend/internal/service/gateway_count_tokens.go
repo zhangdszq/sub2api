@@ -69,6 +69,10 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 			validationModel = account.GetMappedModel(validationModel)
 		}
 	}
+	if err := s.verifyFinalTierPolicy(ctx, account, validationModel); err != nil {
+		s.countTokensError(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
+		return err
+	}
 	if preserveProtocol && c != nil && c.Request != nil {
 		policy := s.evaluateBetaPolicy(ctx, anthropicClientBetaHeader(c.Request.Header), account, validationModel)
 		if policy.blockErr != nil {

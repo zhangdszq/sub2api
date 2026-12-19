@@ -393,6 +393,10 @@ func normalizeUpdateGroupInputForSimpleMode(input *UpdateGroupInput) {
 }
 
 func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error) {
+	if err := validateModelTierRestrictions(input.ModelTierRestrictions); err != nil {
+		return nil, infraerrors.BadRequest("INVALID_MODEL_TIER_RESTRICTIONS", err.Error())
+	}
+
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && NormalizeGroupPlatform(input.Platform) == PlatformComposite {
 		return nil, infraerrors.BadRequest("SIMPLE_MODE_GROUP_NOT_BINDABLE", "composite groups are not supported in simple mode")
 	}
@@ -621,6 +625,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		ClaudeCodeOnly:                  input.ClaudeCodeOnly,
 		FallbackGroupID:                 input.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: fallbackOnInvalidRequest,
+		ModelTierRestrictions:           input.ModelTierRestrictions,
 		ModelRouting:                    input.ModelRouting,
 		ModelRoutingEnabled:             input.ModelRoutingEnabled,
 		MCPXMLInject:                    mcpXMLInject,
@@ -771,6 +776,10 @@ func (s *adminServiceImpl) validateFallbackGroupOnInvalidRequest(ctx context.Con
 }
 
 func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error) {
+	if err := validateModelTierRestrictions(input.ModelTierRestrictions); err != nil {
+		return nil, infraerrors.BadRequest("INVALID_MODEL_TIER_RESTRICTIONS", err.Error())
+	}
+
 	group, err := s.groupRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -997,6 +1006,10 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	group.FallbackGroupIDOnInvalidRequest = fallbackOnInvalidRequest
 
 	// 模型路由配置
+	group.UpdateModelTierRestrictions = input.ModelTierRestrictions != nil
+	if input.ModelTierRestrictions != nil {
+		group.ModelTierRestrictions = input.ModelTierRestrictions
+	}
 	if input.ModelRouting != nil {
 		group.ModelRouting = input.ModelRouting
 	}

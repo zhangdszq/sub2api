@@ -285,9 +285,10 @@ type CreateGroupInput struct {
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64
 	// 模型路由配置（仅 anthropic 平台使用）
-	ModelRouting        map[string][]int64
-	ModelRoutingEnabled bool // 是否启用模型路由
-	MCPXMLInject        *bool
+	ModelTierRestrictions map[string]string
+	ModelRouting          map[string][]int64
+	ModelRoutingEnabled   bool // 是否启用模型路由
+	MCPXMLInject          *bool
 	// 支持的模型系列（仅 antigravity 平台使用）
 	SupportedModelScopes []string
 	// OpenAI Messages 调度配置（仅 openai 平台使用）
@@ -369,9 +370,10 @@ type UpdateGroupInput struct {
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64
 	// 模型路由配置（仅 anthropic 平台使用）
-	ModelRouting        map[string][]int64
-	ModelRoutingEnabled *bool // 是否启用模型路由
-	MCPXMLInject        *bool
+	ModelTierRestrictions map[string]string
+	ModelRouting          map[string][]int64
+	ModelRoutingEnabled   *bool // 是否启用模型路由
+	MCPXMLInject          *bool
 	// 支持的模型系列（仅 antigravity 平台使用）
 	SupportedModelScopes *[]string
 	// OpenAI Messages 调度配置（仅 openai 平台使用）
@@ -439,24 +441,24 @@ type ShadowOptions struct {
 }
 
 type UpdateAccountInput struct {
-	ProxyMode             string // 受限写入在验权后选择代理。
-	Name                  string
-	Notes                 *string
-	Type                  string // Account type: oauth, setup-token, apikey
-	Credentials           map[string]any
-	Extra                 map[string]any
-	ProxyID               *int64
-	Concurrency           *int     // 使用指针区分"未提供"和"设置为0"
-	Priority              *int     // 使用指针区分"未提供"和"设置为0"
-	RateMultiplier        *float64 // 账号计费倍率（>=0，允许 0）
-	LoadFactor            *int
-	Status                string
-	GroupIDs              *[]int64
-	ExpiresAt             *int64
-	AutoPauseOnExpired    *bool
-	ProbeEnabled          *bool
-	GroupSyncEnabled      *bool
-	RateSyncEnabled       *bool
+	ProxyMode                  string // 受限写入在验权后选择代理。
+	Name                       string
+	Notes                      *string
+	Type                       string // Account type: oauth, setup-token, apikey
+	Credentials                map[string]any
+	Extra                      map[string]any
+	ProxyID                    *int64
+	Concurrency                *int     // 使用指针区分"未提供"和"设置为0"
+	Priority                   *int     // 使用指针区分"未提供"和"设置为0"
+	RateMultiplier             *float64 // 账号计费倍率（>=0，允许 0）
+	LoadFactor                 *int
+	Status                     string
+	GroupIDs                   *[]int64
+	ExpiresAt                  *int64
+	AutoPauseOnExpired         *bool
+	ProbeEnabled               *bool
+	GroupSyncEnabled           *bool
+	RateSyncEnabled            *bool
 	SkipMixedChannelCheck      bool    // 跳过混合渠道检查（用户已确认风险）
 	ExpectedUpdatedAt          *string // 可选乐观锁版本（RFC3339Nano），不匹配返回 ErrAccountConcurrentUpdate
 	ForceOverrideRelayAuthHold bool    // 管理员显式接管并覆盖当前受管中继认证隔离事件

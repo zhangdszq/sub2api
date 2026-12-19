@@ -175,6 +175,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		// 请求头覆写变量（{{user_id}} 等）的取值来源：只在此处由已认证的 Key 建立。
 		ctx = service.WithHeaderOverrideRequestScope(ctx, apiKey.User.ID, apiKey.ID, apiKey.GroupID)
 		ctx = service.WithAPIKeyOverflowScope(ctx, apiKey)
+		ctx = apiKeyService.WithAuthoritativeTierPolicyLookup(ctx, apiKey)
 		hasInjectionRelayEnvelope := service.HasClaudeInjectionRelayHeaders(c.Request.Header)
 		ctx = service.WithVerifiedClaudeInjectionModeFromRelayRequest(ctx, c.Request.Header, c.Request.Method, c.Request.URL.Path)
 		service.StripClaudeInjectionRelayHeaders(c.Request.Header)

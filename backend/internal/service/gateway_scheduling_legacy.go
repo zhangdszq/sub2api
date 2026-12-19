@@ -16,8 +16,20 @@ type legacyAccountAdmission func(context.Context, *Account, string) (*AccountSel
 // is admitted at most once, including a sticky account encountered in either tier.
 func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int64, sessionHash, model string, excluded map[int64]struct{}, platform string, mixed bool, admit legacyAccountAdmission) (*legacyAccountChoice, error) {
 	var group *Group
-	if groupID != nil && s.groupRepo != nil {
-		group, _ = s.groupRepo.GetByIDLite(ctx, *groupID)
+	if groupID != nil {
+		group = s.groupFromContext(ctx, *groupID)
+		if group == nil && s.groupRepo != nil {
+			var err error
+			group, err = s.groupRepo.GetByIDLite(ctx, *groupID)
+			if err != nil {
+				return nil, fmt.Errorf("query group failed: %w", err)
+			}
+		}
+	}
+	var tierErr error
+	group, tierErr = s.refreshTierRules(ctx, group)
+	if tierErr != nil {
+		return nil, tierErr
 	}
 
 	var routeIDs []int64
@@ -38,10 +50,33 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 			}
 		}
 	}
+	if hasTierRules(ctx, group) {
+		ctx = withStrictTierAdmission(ctx)
+	}
+	// Resolve dynamic preferences from this group's current schedulable snapshot
+	// before sticky lookup, so an old non-preferred binding does not shadow it.
+	var preferenceAccounts []Account
+	var preferenceListed bool
+	if requiredTierForRequest(ctx, group, model) != "" || (ctx != nil && requiredTierFromAuthenticatedContext(ctx, model)) {
+		forcePlatform, _ := ctx.Value(ctxkey.ForcePlatform).(string)
+		var err error
+		preferenceAccounts, _, err = s.listSchedulableAccounts(ctx, groupID, platform, !mixed && forcePlatform != "")
+		if err != nil {
+			return nil, fmt.Errorf("query accounts failed: %w", err)
+		}
+		preferenceListed = true
+		routeIDs, strictRoute = requiredTierRoute(ctx, group, model, preferenceAccounts, routeIDs, strictRoute)
+		if len(routeIDs) == 0 {
+			return nil, ErrNoAvailableAccounts
+		}
+	}
 	routed := accountIDSet(routeIDs)
 
 	restrictUpstream := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
 	isRestricted := func(a *Account) bool {
+		if tierRejectsCandidate(ctx, group, model, a) {
+			return true
+		}
 		return restrictUpstream && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, a, model)
 	}
 
@@ -56,6 +91,10 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 		account, err := s.hydrateSelectedAccount(ctx, a)
 		if err != nil {
 			return nil, err
+		}
+		// A stale snapshot must never authorize a hydrated non-MAX account.
+		if tierRejectsCandidate(ctx, group, model, account) {
+			return nil, nil
 		}
 		// A fresh account can have a different upstream mapping from the snapshot.
 		if account != a && isRestricted(account) {
@@ -166,9 +205,13 @@ func (s *GatewayService) selectLegacyFromPool(ctx context.Context, groupID *int6
 		}
 	}
 
-	accounts, _, err := s.listSchedulableAccounts(ctx, groupID, platform, !mixed && forcePlatform != "")
-	if err != nil {
-		return nil, fmt.Errorf("query accounts failed: %w", err)
+	accounts := preferenceAccounts
+	if !preferenceListed {
+		var err error
+		accounts, _, err = s.listSchedulableAccounts(ctx, groupID, platform, !mixed && forcePlatform != "")
+		if err != nil {
+			return nil, fmt.Errorf("query accounts failed: %w", err)
+		}
 	}
 	s.observeProAccounts(accounts)
 	ctx = s.withWindowCostPrefetch(ctx, accounts)

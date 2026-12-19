@@ -92,6 +92,45 @@ func (r *apiKeyRepository) GetByID(ctx context.Context, id int64) (*service.APIK
 	return apiKeyEntityToService(m), nil
 }
 
+// GetAuthoritativeTierGroup validates the cached credential's live ownership,
+// status and group binding and loads the group's current tier policy in one
+// database round trip. Values used to authenticate are bound parameters.
+func (r *apiKeyRepository) GetAuthoritativeTierGroup(ctx context.Context, id, ownerID int64, credential string, groupID *int64) (*service.Group, error) {
+	rows, err := r.sql.QueryContext(ctx, `SELECT k.group_id, g.id, g.model_tier_restrictions
+FROM api_keys k LEFT JOIN groups g ON g.id = k.group_id AND g.deleted_at IS NULL
+WHERE k.id = $1 AND k.user_id = $2 AND k.key = $3 AND k.status = 'active'
+  AND k.deleted_at IS NULL AND k.group_id IS NOT DISTINCT FROM $4`, id, ownerID, credential, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, service.ErrAPIKeyNotFound
+	}
+	var keyGroup, actualGroup sql.NullInt64
+	var raw []byte
+	if err := rows.Scan(&keyGroup, &actualGroup, &raw); err != nil {
+		return nil, err
+	}
+	if !keyGroup.Valid {
+		return &service.Group{}, rows.Err()
+	}
+	if !actualGroup.Valid || actualGroup.Int64 != keyGroup.Int64 {
+		return nil, service.ErrAPIKeyNotFound
+	}
+	var rules map[string]string
+	if err := json.Unmarshal(raw, &rules); err != nil {
+		return nil, fmt.Errorf("invalid group tier policy: %w", err)
+	}
+	if rules == nil {
+		return nil, fmt.Errorf("invalid group tier policy: expected JSON object")
+	}
+	return &service.Group{ID: actualGroup.Int64, ModelTierRestrictions: rules}, rows.Err()
+}
+
 // GetKeyAndOwnerID 根据 API Key ID 获取其 key 与所有者（用户）ID。
 // 相比 GetByID，此方法性能更优，因为：
 //   - 使用 Select() 只查询必要字段，减少数据传输量
@@ -213,6 +252,7 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 				group.FieldFallbackGroupIDOnInvalidRequest,
 				group.FieldModelRoutingEnabled,
 				group.FieldModelRouting,
+				group.FieldModelTierRestrictions,
 				group.FieldMcpXMLInject,
 				group.FieldSupportedModelScopes,
 				group.FieldAllowMessagesDispatch,
@@ -1073,6 +1113,7 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		ClaudeCodeOnly:                  g.ClaudeCodeOnly,
 		FallbackGroupID:                 g.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: g.FallbackGroupIDOnInvalidRequest,
+		ModelTierRestrictions:           g.ModelTierRestrictions,
 		ModelRouting:                    g.ModelRouting,
 		ModelRoutingEnabled:             g.ModelRoutingEnabled,
 		MCPXMLInject:                    g.McpXMLInject,

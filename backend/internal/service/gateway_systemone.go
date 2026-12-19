@@ -45,6 +45,12 @@ func (s *GatewayService) ForwardSystemOne(ctx context.Context, c *gin.Context, a
 		return nil, err
 	}
 	mappedModel := firstNonEmpty(account.GetMappedModel(typesafe.JevLatestModel), typesafe.JevLatestModel)
+	if err := s.verifyFinalTierPolicy(ctx, account, mappedModel); err != nil {
+		if c != nil && c.Writer != nil && !c.Writer.Written() {
+			writeGatewayErrorResponse(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
+		}
+		return nil, err
+	}
 	var upstreamModel string
 	if mappedModel != typesafe.JevLatestModel {
 		body, err = sjson.SetBytes(body, "model", mappedModel)

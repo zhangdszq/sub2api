@@ -39,6 +39,16 @@ type legacyAccountChoice struct {
 	capacityFallback bool
 	model            string
 	selection        *AccountSelectionResult
+	tierGroupID      *int64
+}
+
+// SelectAccountForModelWithTierGroup retains the effective group after fallback.
+func (s *GatewayService) SelectAccountForModelWithTierGroup(ctx context.Context, groupID *int64, sessionHash string, requestedModel string) (*Account, *int64, error) {
+	choice, err := s.selectLegacyAccount(ctx, groupID, sessionHash, requestedModel, nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return choice.Account, choice.tierGroupID, nil
 }
 
 // SelectAccountForModelWithExclusions selects an account supporting the requested model while excluding specified accounts.
@@ -51,6 +61,11 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 }
 
 func (s *GatewayService) selectLegacyAccount(ctx context.Context, groupID *int64, sessionHash, requestedModel string, excludedIDs map[int64]struct{}, admit legacyAccountAdmission) (*legacyAccountChoice, error) {
+	var policyErr error
+	ctx, policyErr = resolveAuthenticatedTierPolicy(ctx)
+	if policyErr != nil {
+		return nil, policyErr
+	}
 	// 优先检查 context 中的强制平台（/antigravity 路由）
 	var platform string
 	forcePlatform, hasForcePlatform := ctx.Value(ctxkey.ForcePlatform).(string)
@@ -102,6 +117,7 @@ func (s *GatewayService) selectLegacyAccount(ctx context.Context, groupID *int64
 		return nil, err
 	}
 	choice.model = requestedModel
+	choice.tierGroupID = groupID
 	if admit != nil && !choice.sticky && choice.IsDualPoolEnabled() && choice.GetPoolTier() == "MAX" && !choice.IsModelDedicatedLane(requestedModel) {
 		restricted := func(a *Account) bool { return s.isStickyAccountUpstreamRestricted(ctx, groupID, a, requestedModel) }
 		choice.capacityFallback = s.hasTemporarilyUnavailablePrimaryPool(ctx, groupID, platform, useMixed, requestedModel, choice.routedIDs, excludedIDs, restricted, choice.Account)
@@ -198,6 +214,10 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 
 	// 检查 Claude Code 客户端限制（可能会替换 groupID 为降级分组）
 	group, groupID, err := s.checkClaudeCodeRestriction(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	group, err = s.refreshTierRules(ctx, group)
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +334,9 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 		logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] load-aware enabled: group_id=%v model=%s session=%s platform=%s", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), platform)
 	}
 
+	if hasTierRules(ctx, group) {
+		ctx = withStrictTierAdmission(ctx)
+	}
 	accounts, thresholdBlocked, useMixed, err := s.listSchedulableAccountsWithThresholdBlocked(ctx, groupID, platform, hasForcePlatform)
 	if err != nil {
 		return nil, err
@@ -348,6 +371,11 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 	// 负载感知各层的候选过滤与粘性 gate 共用这一判定。
 	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
 	isChannelRestricted := func(account *Account) bool {
+		// Re-check tier after hydration: stale scheduler snapshots must not
+		// turn a strict MAX_ONLY route into a non-MAX selection.
+		if tierRejectsCandidate(ctx, group, requestedModel, account) {
+			return true
+		}
 		return needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel)
 	}
 	var hydratedRestricted map[int64]struct{}
@@ -375,8 +403,8 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 	if group != nil && requestedModel != "" &&
 		modelRoutingAppliesToPlatform(platform, group.Platform) {
 		routingAccountIDs, strictRoute = group.schedulingModelRoute(requestedModel)
-		// 溢出选号不得借路由回退把受限模型漏到溢出分组的非路由账号。
 		strictRoute = strictRoute || (isCrossPoolOverflowPass(ctx) && len(routingAccountIDs) > 0)
+		routingAccountIDs, strictRoute = requiredTierRoute(ctx, group, requestedModel, accounts, routingAccountIDs, strictRoute)
 		if strictRoute && len(routingAccountIDs) == 0 {
 			return nil, ErrNoAvailableAccounts
 		}
@@ -397,6 +425,12 @@ func (s *GatewayService) selectAccountWithLoadAwarenessInGroup(ctx context.Conte
 				logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] context group routing miss: group_id=%d model=%s patterns(sample)=%v", group.ID, requestedModel, keys)
 			}
 		}
+	} else if requiredTierForRequest(ctx, group, requestedModel) != "" || requiredTierFromAuthenticatedContext(ctx, requestedModel) {
+		routingAccountIDs, strictRoute = requiredTierRoute(ctx, group, requestedModel, accounts, routingAccountIDs, strictRoute)
+		if len(routingAccountIDs) == 0 {
+			return nil, ErrNoAvailableAccounts
+		}
+		selectedRouteIDs = routingAccountIDs
 	}
 	// Record Pro accounts filtered in-memory by account_scheduling_threshold before Layer 1/2
 	// so soft-sleep overflow is attributed immediately without a DB lookup.
@@ -2385,6 +2419,19 @@ func (s *GatewayService) isAccountBlockedBySchedulingThreshold(ctx context.Conte
 }
 
 func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Account) (*Account, error) {
+	if account != nil && strictTierAdmission(ctx) {
+		if s.accountRepo == nil {
+			return nil, fmt.Errorf("strict tier account source unavailable")
+		}
+		fresh, err := s.accountRepo.GetByID(ctx, account.ID)
+		if err != nil {
+			return nil, err
+		}
+		if fresh == nil {
+			return nil, fmt.Errorf("strict tier account missing")
+		}
+		return fresh, nil
+	}
 	if account == nil || s.schedulerSnapshot == nil {
 		return account, nil
 	}

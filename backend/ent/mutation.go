@@ -22433,6 +22433,7 @@ type GroupMutation struct {
 	fallback_group_id_on_invalid_request    *int64
 	addfallback_group_id_on_invalid_request *int64
 	model_routing                           *map[string][]int64
+	model_tier_restrictions                 *map[string]string
 	model_routing_enabled                   *bool
 	mcp_xml_inject                          *bool
 	supported_model_scopes                  *[]string
@@ -25053,6 +25054,55 @@ func (m *GroupMutation) ResetModelRouting() {
 	delete(m.clearedFields, group.FieldModelRouting)
 }
 
+// SetModelTierRestrictions sets the "model_tier_restrictions" field.
+func (m *GroupMutation) SetModelTierRestrictions(value map[string]string) {
+	m.model_tier_restrictions = &value
+}
+
+// ModelTierRestrictions returns the value of the "model_tier_restrictions" field in the mutation.
+func (m *GroupMutation) ModelTierRestrictions() (r map[string]string, exists bool) {
+	v := m.model_tier_restrictions
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldModelTierRestrictions returns the old "model_tier_restrictions" field's value of the Group entity.
+// If the Group object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *GroupMutation) OldModelTierRestrictions(ctx context.Context) (v map[string]string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldModelTierRestrictions is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldModelTierRestrictions requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldModelTierRestrictions: %w", err)
+	}
+	return oldValue.ModelTierRestrictions, nil
+}
+
+// ClearModelTierRestrictions clears the value of the "model_tier_restrictions" field.
+func (m *GroupMutation) ClearModelTierRestrictions() {
+	m.model_tier_restrictions = nil
+	m.clearedFields[group.FieldModelTierRestrictions] = struct{}{}
+}
+
+// ModelTierRestrictionsCleared returns if the "model_tier_restrictions" field was cleared in this mutation.
+func (m *GroupMutation) ModelTierRestrictionsCleared() bool {
+	_, ok := m.clearedFields[group.FieldModelTierRestrictions]
+	return ok
+}
+
+// ResetModelTierRestrictions resets all changes to the "model_tier_restrictions" field.
+func (m *GroupMutation) ResetModelTierRestrictions() {
+	m.model_tier_restrictions = nil
+	delete(m.clearedFields, group.FieldModelTierRestrictions)
+}
+
 // SetModelRoutingEnabled sets the "model_routing_enabled" field.
 func (m *GroupMutation) SetModelRoutingEnabled(b bool) {
 	m.model_routing_enabled = &b
@@ -26313,7 +26363,7 @@ func (m *GroupMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *GroupMutation) Fields() []string {
-	fields := make([]string, 0, 69)
+	fields := make([]string, 0, 70)
 	if m.created_at != nil {
 		fields = append(fields, group.FieldCreatedAt)
 	}
@@ -26454,6 +26504,9 @@ func (m *GroupMutation) Fields() []string {
 	}
 	if m.model_routing != nil {
 		fields = append(fields, group.FieldModelRouting)
+	}
+	if m.model_tier_restrictions != nil {
+		fields = append(fields, group.FieldModelTierRestrictions)
 	}
 	if m.model_routing_enabled != nil {
 		fields = append(fields, group.FieldModelRoutingEnabled)
@@ -26623,6 +26676,8 @@ func (m *GroupMutation) Field(name string) (ent.Value, bool) {
 		return m.FallbackGroupIDOnInvalidRequest()
 	case group.FieldModelRouting:
 		return m.ModelRouting()
+	case group.FieldModelTierRestrictions:
+		return m.ModelTierRestrictions()
 	case group.FieldModelRoutingEnabled:
 		return m.ModelRoutingEnabled()
 	case group.FieldMcpXMLInject:
@@ -26770,6 +26825,8 @@ func (m *GroupMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldFallbackGroupIDOnInvalidRequest(ctx)
 	case group.FieldModelRouting:
 		return m.OldModelRouting(ctx)
+	case group.FieldModelTierRestrictions:
+		return m.OldModelTierRestrictions(ctx)
 	case group.FieldModelRoutingEnabled:
 		return m.OldModelRoutingEnabled(ctx)
 	case group.FieldMcpXMLInject:
@@ -27151,6 +27208,13 @@ func (m *GroupMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetModelRouting(v)
+		return nil
+	case group.FieldModelTierRestrictions:
+		v, ok := value.(map[string]string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetModelTierRestrictions(v)
 		return nil
 	case group.FieldModelRoutingEnabled:
 		v, ok := value.(bool)
@@ -27729,6 +27793,9 @@ func (m *GroupMutation) ClearedFields() []string {
 	if m.FieldCleared(group.FieldModelRouting) {
 		fields = append(fields, group.FieldModelRouting)
 	}
+	if m.FieldCleared(group.FieldModelTierRestrictions) {
+		fields = append(fields, group.FieldModelTierRestrictions)
+	}
 	return fields
 }
 
@@ -27808,6 +27875,9 @@ func (m *GroupMutation) ClearField(name string) error {
 		return nil
 	case group.FieldModelRouting:
 		m.ClearModelRouting()
+		return nil
+	case group.FieldModelTierRestrictions:
+		m.ClearModelTierRestrictions()
 		return nil
 	}
 	return fmt.Errorf("unknown Group nullable field %s", name)
@@ -27957,6 +28027,9 @@ func (m *GroupMutation) ResetField(name string) error {
 		return nil
 	case group.FieldModelRouting:
 		m.ResetModelRouting()
+		return nil
+	case group.FieldModelTierRestrictions:
+		m.ResetModelTierRestrictions()
 		return nil
 	case group.FieldModelRoutingEnabled:
 		m.ResetModelRoutingEnabled()

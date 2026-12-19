@@ -551,6 +551,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 		mappedModel = account.GetMappedModel(req.Model)
 	}
+	if err := (&GatewayService{accountRepo: s.accountRepo}).verifyFinalTierPolicy(ctx, account, mappedModel); err != nil {
+		return nil, s.writeClaudeError(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
+	}
 
 	geminiReq, err := convertClaudeMessagesToGeminiGenerateContent(body, mappedModel)
 	if err != nil {
@@ -1127,6 +1130,9 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	mappedModel := originalModel
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 		mappedModel = account.GetMappedModel(originalModel)
+	}
+	if err := (&GatewayService{accountRepo: s.accountRepo}).verifyFinalTierPolicy(ctx, account, mappedModel); err != nil {
+		return nil, s.writeGoogleError(c, http.StatusServiceUnavailable, "Account is unavailable for this model")
 	}
 	if action != "countTokens" && geminiImageGenerationDenied(c, body, originalModel, mappedModel) {
 		return nil, s.writeGoogleError(c, http.StatusBadRequest, ImageGenerationPermissionMessage())

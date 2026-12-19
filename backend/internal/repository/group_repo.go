@@ -233,6 +233,9 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 	}
 
 	// 设置模型路由配置
+	if groupIn.ModelTierRestrictions != nil {
+		builder = builder.SetModelTierRestrictions(groupIn.ModelTierRestrictions)
+	}
 	if groupIn.ModelRouting != nil {
 		builder = builder.SetModelRouting(groupIn.ModelRouting)
 	}
@@ -525,6 +528,9 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		builder = builder.ClearFallbackGroupIDOnInvalidRequest()
 	}
 
+	if groupIn.UpdateModelTierRestrictions {
+		builder = builder.SetModelTierRestrictions(groupIn.ModelTierRestrictions)
+	}
 	// 处理 ModelRouting：nil 时清除，否则设置
 	if groupIn.ModelRouting != nil {
 		builder = builder.SetModelRouting(groupIn.ModelRouting)
@@ -546,6 +552,10 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		return translatePersistenceError(err, service.ErrGroupNotFound, service.ErrGroupExists)
 	}
 	groupIn.UpdatedAt = updated.UpdatedAt
+	// Return the database value, not a potentially stale read-before-write
+	// snapshot, when an unrelated update raced with a policy update.
+	groupIn.ModelTierRestrictions = updated.ModelTierRestrictions
+	groupIn.UpdateModelTierRestrictions = false
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
 		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group update failed: group=%d err=%v", groupIn.ID, err)
 	}

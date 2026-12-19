@@ -96,6 +96,9 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 		mappedModel = account.GetMappedModel(req.Model)
 	}
+	if err := (&GatewayService{accountRepo: s.accountRepo}).verifyFinalTierPolicy(ctx, account, mappedModel); err != nil {
+		return nil, s.writeChatCompletionsError(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
+	}
 
 	geminiReq, err := convertClaudeMessagesToGeminiGenerateContent(claudeBody, mappedModel)
 	if err != nil {

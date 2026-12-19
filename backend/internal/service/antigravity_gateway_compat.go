@@ -269,6 +269,9 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 	thinkingEnabled := claudeRequest.Thinking != nil &&
 		(claudeRequest.Thinking.Type == "enabled" || claudeRequest.Thinking.Type == "adaptive")
 	mappedModel = applyThinkingModelSuffix(mappedModel, thinkingEnabled)
+	if err := (&GatewayService{accountRepo: s.accountRepo}).verifyFinalTierPolicy(ctx, account, mappedModel); err != nil {
+		return nil, s.writeAntigravityCompatError(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
+	}
 	if geminiImageGenerationDenied(c, nil, request.originalModel, mappedModel) {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
 	}

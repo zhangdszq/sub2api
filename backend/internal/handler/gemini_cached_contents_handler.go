@@ -217,6 +217,12 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		mappedModel := account.GetMappedModel(modelName)
+		forwardCtx := service.WithTierSelectedGroup(c.Request.Context(), selection.StickyGroupID)
+		if err := h.gatewayService.VerifyFinalTierPolicy(forwardCtx, account, mappedModel); err != nil {
+			accountReleaseFunc()
+			googleError(c, http.StatusServiceUnavailable, "Account is unavailable for this model")
+			return
+		}
 		usageFields := clientRequestedUsageFields(c, channelMapping, reqModel, mappedModel)
 		if !h.gatewayService.CacheStoragePriced(c.Request.Context(), &service.RecordUsageInput{
 			Result:             &service.ForwardResult{Model: modelName, UpstreamModel: mappedModel, CacheStorageTokenHours: 1},
@@ -241,7 +247,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 			return
 		}
 
-		upstream, err := svc.CreateUpstream(c.Request.Context(), account, req, mappedModel, publicID, ttl)
+		upstream, err := svc.CreateUpstream(forwardCtx, account, req, mappedModel, publicID, ttl)
 		accountReleaseFunc()
 		if err != nil {
 			var upErr *service.GeminiCachedContentUpstreamError

@@ -34,7 +34,11 @@ type apiKeyOverflowScope struct {
 
 // WithAPIKeyOverflowScope 为配置了溢出分组的 Key 安装请求级溢出作用域；未配置时原样返回。
 func WithAPIKeyOverflowScope(ctx context.Context, apiKey *APIKey) context.Context {
-	if ctx == nil || apiKey == nil || apiKey.GroupID == nil || apiKey.OverflowGroupID == nil {
+	if ctx == nil || apiKey == nil {
+		return ctx
+	}
+	ctx = withAuthenticatedTierRestrictions(ctx, apiKey.Group)
+	if apiKey.GroupID == nil || apiKey.OverflowGroupID == nil {
 		return ctx
 	}
 	keyGroupID, overflowGroupID := *apiKey.GroupID, *apiKey.OverflowGroupID
@@ -192,6 +196,10 @@ func noteCrossPoolOverflowOutcome(scope *apiKeyOverflowScope, selection *Account
 //
 // Key 配置了 overflow_group_id 且自身分组选不到可用账号时，在溢出分组里再选一次（见文件头说明）。
 func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
+	ctx, policyErr := resolveAuthenticatedTierPolicy(ctx)
+	if policyErr != nil {
+		return nil, policyErr
+	}
 	selection, err := s.selectAccountWithLoadAwarenessInGroup(ctx, groupID, sessionHash, requestedModel, excludedIDs, metadataUserID, sub2apiUserID)
 	scope := apiKeyOverflowScopeFromContext(ctx)
 	if scope == nil {
