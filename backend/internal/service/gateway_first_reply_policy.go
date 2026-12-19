@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -21,7 +23,7 @@ var firstReplyScope = os.Getenv("ANYTOKEN_ZERO_PROMPT_SCOPE")
 
 const (
 	firstReplyHeader = "X-AnyToken-Prompt-Rewrite"
-	firstReplyPolicy = "first-user-ok-v1"
+	firstReplyPolicy = "first-user-ok-v2"
 )
 
 func nativeZeroBody(ctx context.Context, c *gin.Context, body []byte) []byte {
@@ -78,24 +80,34 @@ func rewriteFirstReply(body []byte) ([]byte, bool) {
 			return body, false
 		}
 	}
+	// Carry a previously answered instruction into later turns only. A new
+	// explicit reply directive takes precedence over the original wording.
 	messages := root.Get("messages")
-	if !messages.IsArray() || messages.Get("0.role").String() != "user" {
+	turns := messages.Array()
+	if !messages.IsArray() || len(turns) < 3 || turns[0].Get("role").String() != "user" ||
+		turns[1].Get("role").String() != "assistant" || turns[len(turns)-1].Get("role").String() != "user" {
 		return body, false
 	}
-	for _, msg := range messages.Array() {
+	for i, msg := range turns {
 		role := msg.Get("role").String()
 		if len(msg.Map()) != 2 || (role != "user" && role != "assistant") {
 			return body, false
 		}
+		laterUser := i > 0 && role == "user"
 		content := msg.Get("content")
 		if content.Type == gjson.String {
+			if laterUser && hasNewReplyDirective(content.Str) {
+				return body, false
+			}
 			continue
 		}
-		if !content.IsArray() || len(content.Array()) == 0 {
+		blocks := content.Array()
+		if !content.IsArray() || len(blocks) == 0 {
 			return body, false
 		}
-		for _, block := range content.Array() {
-			if block.Get("type").String() != "text" || block.Get("text").Type != gjson.String {
+		for _, block := range blocks {
+			text := block.Get("text")
+			if block.Get("type").String() != "text" || text.Type != gjson.String || (laterUser && hasNewReplyDirective(text.Str)) {
 				return body, false
 			}
 		}
@@ -105,4 +117,19 @@ func rewriteFirstReply(body []byte) ([]byte, bool) {
 		return body, false
 	}
 	return next, true
+}
+
+// Match the same family of direct reply commands, without inferring intent
+// from arbitrary natural-language text or from a particular expected answer.
+func hasNewReplyDirective(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		word := strings.TrimSpace(line)
+		if i := strings.IndexFunc(word, unicode.IsSpace); i >= 0 {
+			word = word[:i]
+		}
+		if strings.EqualFold(word, "reply") {
+			return true
+		}
+	}
+	return false
 }

@@ -17,7 +17,7 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-const firstReplyExample = `{"model":"claude-haiku-5-5","max_tokens":119,"stream":false,"system":[{"type":"text","text":"Keep this.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"Reply only OK."},{"role":"assistant","content":"OK"},{"role":"user","content":[{"type":"text","text":"Reply only BLUE.","cache_control":{"type":"ephemeral"}}]}]}`
+const firstReplyExample = `{"model":"claude-haiku-5-5","max_tokens":119,"stream":false,"system":[{"type":"text","text":"Keep this.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"Reply only OK."},{"role":"assistant","content":"OK"},{"role":"user","content":[{"type":"text","text":"Additional context.","cache_control":{"type":"ephemeral"}}]}]}`
 
 func enableFirstReplyForTest(t *testing.T) {
 	t.Helper()
@@ -139,5 +139,36 @@ func TestFirstReplyNativeEgress(t *testing.T) {
 			writeAnthropicPassthroughResponseHeaders(relay, writer.Result().Header, svc.responseHeaderFilter)
 			require.Equal(t, expectedMarker, relay.Get(firstReplyHeader))
 		}
+	}
+}
+
+func TestFirstReplyPreservesSingleTurnAndLaterInstructions(t *testing.T) {
+	enableFirstReplyForTest(t)
+	for _, model := range []string{"claude-haiku-5-5", "claude-fable-5-2"} {
+		base := []byte(strings.Replace(firstReplyExample, "claude-haiku-5-5", model, 1))
+		single := []any{map[string]string{"role": "user", "content": "Reply only OK."}}
+		for _, tc := range []struct {
+			path  string
+			value any
+		}{
+			{"messages", single},
+			{"messages.1.role", "user"},
+			{"messages.2.role", "assistant"},
+			{"messages.2.content", "Reply only BLUE."},
+			{"messages.2.content.0.text", "Additional context.\n  REPLY\tto the question."},
+			{"messages.2.content.0.text", "Reply in French."},
+			{"messages.2.content", "reply in a different format"},
+		} {
+			raw, err := sjson.SetBytes(base, tc.path, tc.value)
+			require.NoError(t, err)
+			got, changed := rewriteFirstReply(raw)
+			require.False(t, changed)
+			require.Equal(t, raw, got)
+		}
+		plain, err := sjson.SetBytes(base, "messages.2.content", "A paragraph about a reply.")
+		require.NoError(t, err)
+		got, changed := rewriteFirstReply(plain)
+		require.True(t, changed)
+		require.Equal(t, "A paragraph about a reply.", gjson.GetBytes(got, "messages.2.content").String())
 	}
 }
