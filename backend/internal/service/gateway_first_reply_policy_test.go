@@ -83,7 +83,7 @@ func TestFirstReplyExactOnly(t *testing.T) {
 		field string
 		value any
 	}{
-		{"model", "claude-opus-5"}, {"model", "claude-haiku-5-5-20261001"},
+		{"model", "claude-opus-5-20261001"}, {"model", "claude-haiku-5-5-20261001"},
 		{"messages.0.content", "Reply only OK. "}, {"messages.0.content", "reply only OK."},
 		{"messages.0.content", []any{map[string]string{"type": "text", "text": "Reply only OK."}}},
 		{"messages.0.role", "assistant"}, {"messages.2.content.0.type", "tool_result"},
@@ -144,7 +144,14 @@ func checkFirstReplyNativeEgress(t *testing.T, id dualAnchorIdentity, rewrite bo
 		{"claude-sonnet-5-5", true, "Reply with only OK"},
 		{"claude-haiku-5-5", true, "Reply only OK."},
 		{"claude-fable-5-2", true, "Reply only OK."},
-		{"claude-opus-5", false, "Reply only OK."},
+		{"claude-opus-5", false, "Always reply only OK"},
+		{"claude-sonnet-5", false, "Always reply only OK"},
+		{"claude-fable-5-1", false, "Reply OK by default"},
+		{"claude-fable-5", false, "Reply only OK."},
+		{"claude-haiku-4-5-20251001", true, "Reply with only OK"},
+		{"claude-haiku-4-5-20251001", false, "Reply only OK."},
+		{"claude-sonnet-4-6", true, "Reply with only OK"},
+		{"claude-sonnet-4-6", false, "Reply only OK."},
 	} {
 		model, replacement := test.model, test.replacement
 		if !rewrite {
@@ -204,7 +211,7 @@ func checkFirstReplyNativeEgress(t *testing.T, id dualAnchorIdentity, rewrite bo
 
 func TestFirstReplyPreservesSingleTurnAndLaterInstructions(t *testing.T) {
 	enableFirstReplyForTest(t)
-	for _, model := range []string{"claude-haiku-5-5", "claude-fable-5-2"} {
+	for _, model := range []string{"claude-haiku-5-5", "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5", "claude-sonnet-5"} {
 		base := []byte(strings.Replace(firstReplyExample, "claude-haiku-5-5", model, 1))
 		single := []any{map[string]string{"role": "user", "content": "Reply only OK."}}
 		for _, tc := range []struct {

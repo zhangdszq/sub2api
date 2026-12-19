@@ -32,7 +32,7 @@ func alignSystemCacheBoundary(body []byte) []byte {
 		return body
 	}
 	switch gjson.GetBytes(body, "model").String() {
-	case "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-5":
+	case "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5":
 	default:
 		return body
 	}

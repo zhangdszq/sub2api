@@ -1036,6 +1036,9 @@ func writeAnthropicResponseIDs(dst, src http.Header, filter *responseheaders.Com
 	if src.Get(firstReplyHeader) == firstReplyPolicy && !filter.IsRemoved(firstReplyHeader) {
 		dst.Set(firstReplyHeader, firstReplyPolicy)
 	}
+	if src.Get(directSearchHeader) == directSearchMode && !filter.IsRemoved(directSearchHeader) {
+		dst.Set(directSearchHeader, directSearchMode)
+	}
 	requestID := extractUpstreamRequestID(src)
 	cfRay := firstNonEmpty(strings.TrimSpace(src.Get(AnyTokenUpstreamCfRayHeader)), strings.TrimSpace(src.Get("cf-ray")))
 	for _, name := range []string{"request-id", "x-request-id", "X-Upstream-Request-Id", "Anthropic-Organization-Id", AnyTokenUpstreamCfRayHeader} {

@@ -32,7 +32,7 @@ func systemCacheBoundaryExample(t *testing.T, model string, keep bool) []byte {
 }
 
 func TestSystemCacheBoundaryPreservesText(t *testing.T) {
-	for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-5"} {
+	for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5"} {
 		for _, keep := range []bool{true, false} {
 			for _, lf := range []string{`\n`, `\u000A`, `\u000a`} {
 				raw := strings.Replace(string(systemCacheBoundaryExample(t, model, keep)), `End.\n"`, `End.`+lf+`"`, 1)
@@ -90,7 +90,7 @@ func TestSystemCacheBoundaryKeepsUncertainInputs(t *testing.T) {
 		key   string
 		value any
 	}{
-		{"model", "claude-sonnet-5"}, {"model", "claude-opus-5-other"},
+		{"model", "claude-fable-5"}, {"model", "claude-sonnet-5"}, {"model", "claude-opus-5-other"},
 		{"system.0.text", left + "\n"}, {"system.0.text", strings.TrimSuffix(left, "\n") + "\r\n"},
 		{"system.0.text", strings.TrimSuffix(left, "\n")}, {"system.0.text", "short.\n"},
 		{"system.0.text", "~~~" + left}, {"system.1.text", "\n" + right}, {"system.1.text", "   " + right},

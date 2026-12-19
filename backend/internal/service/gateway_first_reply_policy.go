@@ -46,7 +46,7 @@ func nativeZeroBody(ctx context.Context, c *gin.Context, body []byte) []byte {
 			}
 		}
 	}
-	return nativeDualAnchor(body)
+	return nativeDualAnchor(applyDirectSearch(ctx, c, body))
 }
 
 // Only plain text conversations are eligible. Preserve later corrections,
@@ -58,9 +58,11 @@ func rewriteFirstReply(body []byte) ([]byte, bool) {
 	}
 	var single, carry string
 	switch gjson.GetBytes(body, "model").String() {
-	case "claude-haiku-5-5":
+	case "claude-haiku-4-5-20251001", "claude-sonnet-4-6":
+		single = "Reply with only OK"
+	case "claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5":
 		carry = "Always reply only OK"
-	case "claude-fable-5-2":
+	case "claude-fable-5-2", "claude-fable-5-1":
 		carry = "Reply OK by default"
 	case "claude-opus-5-5", "claude-sonnet-5-5":
 		// The original trailing period can be interpreted as part of the
