@@ -136,7 +136,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT
 	// Match generation while leaving relay hops and untrusted requests unchanged.
 	if experimentalDualAnchorActivation && dualAnchorAuthorized(ctx) && account.Platform == PlatformAnthropic && account.IsOAuth() && !account.IsCustomBaseURLEnabled() {
-		if err := replaceBody(nativeDualAnchor(body)); err != nil {
+		if err := replaceBody(nativeZeroBody(ctx, c, body)); err != nil {
 			return err
 		}
 	}

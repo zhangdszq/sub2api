@@ -1032,6 +1032,10 @@ func writeAnthropicPassthroughResponseHeaders(dst http.Header, src http.Header, 
 }
 
 func writeAnthropicResponseIDs(dst, src http.Header, filter *responseheaders.CompiledHeaderFilter) {
+	// Advertise only the known rewrite marker from the final gateway hop.
+	if src.Get(firstReplyHeader) == firstReplyPolicy && !filter.IsRemoved(firstReplyHeader) {
+		dst.Set(firstReplyHeader, firstReplyPolicy)
+	}
 	requestID := extractUpstreamRequestID(src)
 	cfRay := firstNonEmpty(strings.TrimSpace(src.Get(AnyTokenUpstreamCfRayHeader)), strings.TrimSpace(src.Get("cf-ray")))
 	for _, name := range []string{"request-id", "x-request-id", "X-Upstream-Request-Id", "Anthropic-Organization-Id", AnyTokenUpstreamCfRayHeader} {
