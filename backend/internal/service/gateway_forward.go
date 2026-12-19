@@ -327,7 +327,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// Apply only on the final direct Anthropic OAuth hop, before the retry loop.
 	// A relay must forward the original body so it cannot be split twice.
 	if experimentalDualAnchorActivation && dualAnchorAuthorized(ctx) && account.Platform == PlatformAnthropic && account.IsOAuth() && !account.IsCustomBaseURLEnabled() {
-		if err := replaceBody(experimentalDualAnchor(body)); err != nil {
+		if err := replaceBody(nativeDualAnchor(body)); err != nil {
 			return nil, err
 		}
 	}
