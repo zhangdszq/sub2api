@@ -150,6 +150,12 @@ func (d *messagesDiagnostic) logResponseShape(c *gin.Context) {
 			zap.Strings("server_tool_continuation_outcomes", o.continued),
 			zap.Int("server_tool_rate_limited", o.limited), zap.Int("server_tool_pending", len(o.calls)-len(o.outcomes)),
 			zap.Int("server_tool_unmatched", o.unmatched), zap.Bool("server_tool_truncated", o.truncated))
+		if o.limited > 0 {
+			fields = append(fields,
+				zap.String("server_tool_search_declaration", o.declarations.search),
+				zap.String("server_tool_fetch_declaration", o.declarations.fetch),
+				zap.String("server_tool_execution_declaration", o.declarations.execution))
+		}
 	}
 	logger.FromContext(ctx).Info("gateway.messages_response_shape", fields...)
 }

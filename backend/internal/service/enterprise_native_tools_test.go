@@ -88,7 +88,7 @@ func TestEnterpriseNativeToolForward(t *testing.T) {
 	}
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream_%v", stream), func(t *testing.T) {
-			body := fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":256,"stream":%t,"messages":[{"role":"user","content":"PRIVATE"}]}`, stream)
+			body := fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":256,"stream":%t,"messages":[{"role":"user","content":"PRIVATE"}],"tools":[{"type":"web_search_20260209","name":"web_search"}]}`, stream)
 			typ := "application/json"
 			raw := `{"type":"message","model":"claude-opus-5-5","content":[` + strings.Join(blocks, ",") + `],"stop_reason":"end_turn","usage":{"input_tokens":23,"output_tokens":61}}`
 			if stream {
@@ -124,6 +124,9 @@ func TestEnterpriseNativeToolForward(t *testing.T) {
 			require.Len(t, events, 1)
 			fields := events[0].ContextMap()
 			require.EqualValues(t, 1, fields["server_tool_rate_limited"])
+			require.Equal(t, "web_search_20260209", fields["server_tool_search_declaration"])
+			require.Equal(t, "absent", fields["server_tool_fetch_declaration"])
+			require.Equal(t, "absent", fields["server_tool_execution_declaration"])
 			require.EqualValues(t, 0, fields["server_tool_pending"])
 			require.EqualValues(t, 0, fields["server_tool_unmatched"])
 			encoded, err := json.Marshal(fields)
@@ -174,6 +177,54 @@ func TestEnterpriseNativeToolContinuation(t *testing.T) {
 				require.Equal(t, 1, o.unmatched)
 			}
 			require.NotContains(t, fmt.Sprintf("%+v", o), "PRIVATE")
+		})
+	}
+}
+
+func TestEnterpriseNativeToolDeclarations(t *testing.T) {
+	const search = `{"type":"web_search_20260318","name":"web_search","allowed_callers":["direct"]}`
+	const code = `{"name":"code_execution","type":"code_execution_20260521"}`
+	const fetch = `{"type":"web_fetch_20260309","name":"web_fetch","allowed_callers":["code_execution_20260120"]}`
+	tools := func(decls ...string) string { return `{"tools":[` + strings.Join(decls, ",") + `]}` }
+	none := nativeToolDeclarations{"absent", "absent", "absent"}
+	invalid := nativeToolDeclarations{"unknown", "unknown", "unknown"}
+	for _, tc := range []struct {
+		name, raw string
+		want      nativeToolDeclarations
+	}{
+		{"absent", `{"messages":[{"content":"PRIVATE"}]}`, none},
+		{"empty", tools(), none},
+		{"custom", tools(`{"name":"web_search","input_schema":{"type":"object"}}`, `{"name":"code_execution","type":"custom"}`), none},
+		{"other", tools(`{"name":"PRIVATE","type":"PRIVATE"}`, `{"name":"advisor","type":"advisor_20260301"}`), none},
+		{"legacy", tools(`{"type":"web_search_20250305","name":"web_search"}`), nativeToolDeclarations{"web_search_20250305", "absent", "absent"}},
+		{"mixed", tools(fetch, code, search), nativeToolDeclarations{"web_search_20260318.direct", "web_fetch_20260309.programmatic", "code_execution_20260521"}},
+		{"bad_json", `{"tools":[}`, invalid},
+		{"null", `{"tools":null}`, invalid},
+		{"bad_root", `[]`, invalid},
+		{"bad_tool", tools(`false`), invalid},
+		{"bad_type", tools(`{"name":"web_search","type":99}`), invalid},
+		{"repeated_tools", `{"tools":[],"\u0074ools":[` + code + `]}`, invalid},
+		{"repeated_name", tools(`{"type":"code_execution_20260521","name":"code_execution","na\u006de":"PRIVATE"}`), invalid},
+		{"repeated_type", tools(`{"type":null,"name":"code_execution","type":"code_execution_20260521"}`), invalid},
+		{"repeated_callers", tools(strings.Replace(search, `"allowed_callers":`, `"allowed_callers":null,"allowed_callers":`, 1)), invalid},
+		{"ambiguous", tools(search, search), invalid},
+		{"mismatch", tools(strings.Replace(code, `"code_execution"`, `"PRIVATE"`, 1)), invalid},
+		{"unsupported", tools(strings.Replace(search, "20260318", "PRIVATE", 1)), invalid},
+		{"invalid_caller", tools(strings.Replace(search, `"direct"`, `"PRIVATE"`, 1)), invalid},
+		{"multiple", tools(strings.Replace(search, `"direct"`, `"direct","PRIVATE"`, 1)), invalid},
+		{"unpaired_surrogate", tools(`{"name":"\udfff"}`), invalid},
+		{"bad_encoding", tools("{\"name\":\"\xff\"}"), invalid},
+		{"over_count", tools(strings.Repeat("{},", maxObservedNativeTools) + search), invalid},
+		{"at_limit", tools(strings.Repeat("{},", maxObservedNativeTools-1) + code), nativeToolDeclarations{"absent", "absent", "code_execution_20260521"}},
+		{"large", strings.Repeat(" ", 2<<20) + tools(code), nativeToolDeclarations{"oversize", "oversize", "oversize"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.raw)
+			got := inspectNativeToolDeclarations(raw)
+			require.Equal(t, tc.raw, string(raw))
+			clear(raw)
+			require.Equal(t, tc.want, got)
+			require.NotContains(t, fmt.Sprint(got), "PRIVATE")
 		})
 	}
 }

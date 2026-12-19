@@ -22,6 +22,7 @@ type nativeToolObservations struct {
 	continued          []string
 	limited, unmatched int
 	truncated          bool
+	declarations       nativeToolDeclarations
 }
 
 type nativeToolReturn struct {

@@ -27,7 +27,8 @@ type messagesDiagnostic struct {
 
 // ObserveEnterpriseMessages is installed by the authenticated Messages middleware.
 // The caller defers the returned function until the request completes. Only
-// zero-output diagnostics additionally inspect the original and forwarded request.
+// zero-output diagnostics inspect the original request. Matched server tool
+// limits also inspect the final forwarded tool declarations.
 func ObserveEnterpriseMessages(c *gin.Context, keyID int64, original []byte) func() {
 	d := &messagesDiagnostic{keyID: keyID}
 	c.Set(messagesDiagnosticKey, d)
@@ -109,7 +110,12 @@ func finishMessagesDiagnostics(c *gin.Context, wire []byte, usage *ClaudeUsage, 
 	}
 	d.shape.complete = true
 	d.shape.outputTokens = usage.OutputTokens
-	d.shape.nativeTools.correlateContinuation(wire)
+	if o := d.shape.nativeTools; o != nil {
+		o.correlateContinuation(wire)
+		if o.limited > 0 {
+			o.declarations = inspectNativeToolDeclarations(wire)
+		}
+	}
 	if !d.shape.stream && usage.OutputTokens == 0 && d.response != nil {
 		d.wire = messagesRequestShape(wire)
 	}
