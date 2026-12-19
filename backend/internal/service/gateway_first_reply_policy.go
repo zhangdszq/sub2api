@@ -16,9 +16,9 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// An explicit, per-tenant change to the meaning of the first instruction.
-// Disabled unless the authenticated gateway user AND group match at the last
-// OAuth hop. There is no client-supplied switch and no dependency on the key ID.
+// This changes the meaning of the first instruction. Empty disables it.
+// "all" follows the verified enterprise ZERO policy at the last OAuth hop.
+// An exact user:group pair is still supported for a limited rollout.
 var firstReplyScope = os.Getenv("ANYTOKEN_ZERO_PROMPT_SCOPE")
 
 const (
@@ -26,15 +26,23 @@ const (
 	firstReplyPolicy = "first-user-ok-v3"
 )
 
+func firstReplyAuthorized(ctx context.Context) bool {
+	if firstReplyScope == "" || !dualAnchorAuthorized(ctx) {
+		return false
+	}
+	if firstReplyScope == "all" {
+		return DualAnchorAllEnterprisesEnabled()
+	}
+	id := ctx.Value(authorizedDualAnchorKey{}).(dualAnchorIdentity)
+	return id.group > 0 && firstReplyScope == strconv.FormatInt(id.user, 10)+":"+strconv.FormatInt(id.group, 10)
+}
+
 func nativeZeroBody(ctx context.Context, c *gin.Context, body []byte) []byte {
-	if firstReplyScope != "" && dualAnchorAuthorized(ctx) {
-		id := ctx.Value(authorizedDualAnchorKey{}).(dualAnchorIdentity)
-		if id.group > 0 && firstReplyScope == strconv.FormatInt(id.user, 10)+":"+strconv.FormatInt(id.group, 10) {
-			if next, changed := rewriteFirstReply(body); changed {
-				body = next
-				if c != nil && c.Writer != nil {
-					c.Header(firstReplyHeader, firstReplyPolicy)
-				}
+	if firstReplyAuthorized(ctx) {
+		if next, changed := rewriteFirstReply(body); changed {
+			body = next
+			if c != nil && c.Writer != nil {
+				c.Header(firstReplyHeader, firstReplyPolicy)
 			}
 		}
 	}

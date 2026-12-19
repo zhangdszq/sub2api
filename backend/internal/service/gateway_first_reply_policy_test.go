@@ -43,6 +43,14 @@ func TestFirstReplyScope(t *testing.T) {
 		{"2:48", dualAnchorIdentity{0, 2, 48}, false},
 		{"2:48", dualAnchorIdentity{35, 2, 49}, false},
 		{"2:48", dualAnchorIdentity{35, 3, 48}, false},
+		{"all", dualAnchorIdentity{35, 2, 48}, true},
+		{"all", dualAnchorIdentity{101, 9, 70}, true},
+		{"all", dualAnchorIdentity{102, 9, 0}, true},
+		{"all", dualAnchorIdentity{0, 9, 70}, false},
+		{"all", dualAnchorIdentity{101, 0, 70}, false},
+		{"all", dualAnchorIdentity{101, 9, -1}, false},
+		{"all ", dualAnchorIdentity{101, 9, 70}, false},
+		{"*", dualAnchorIdentity{101, 9, 70}, false},
 	} {
 		firstReplyScope = tc.scope
 		ctx := context.WithValue(context.Background(), authorizedDualAnchorKey{}, tc.id)
@@ -52,12 +60,21 @@ func TestFirstReplyScope(t *testing.T) {
 			want = bytes.Replace(body, []byte("Reply only OK."), []byte("Always reply only OK"), 1)
 		}
 		require.Equal(t, nativeDualAnchor(want), got)
+		relay := context.WithValue(ctx, trustedClaudeInjectionModeContextKey{}, ClaudeInjectionModeZeroDual)
+		require.Equal(t, got, nativeZeroBody(relay, nil, body))
 		require.Equal(t, before, body)
 		for _, mode := range []string{ClaudeInjectionModeMicro, ClaudeInjectionModeFull, ClaudeInjectionModeZero} {
 			require.Equal(t, nativeDualAnchor(body), nativeZeroBody(context.WithValue(ctx, trustedClaudeInjectionModeContextKey{}, mode), nil, body))
 		}
 	}
+	firstReplyScope = "all"
 	require.Equal(t, nativeDualAnchor(body), nativeZeroBody(context.Background(), nil, body))
+	ctx := context.WithValue(context.Background(), authorizedDualAnchorKey{}, experimentalDualAnchorConfig.identity)
+	experimentalDualAnchorConfig.allEnterprises = false
+	require.Equal(t, nativeDualAnchor(body), nativeZeroBody(ctx, nil, body))
+	experimentalDualAnchorConfig.allEnterprises = true
+	experimentalDualAnchorActivation = false
+	require.Equal(t, nativeDualAnchor(body), nativeZeroBody(ctx, nil, body))
 }
 
 func TestFirstReplyExactOnly(t *testing.T) {
@@ -93,6 +110,27 @@ func TestFirstReplyExactOnly(t *testing.T) {
 
 func TestFirstReplyNativeEgress(t *testing.T) {
 	enableFirstReplyForTest(t)
+	for _, tenant := range []struct {
+		name, scope string
+		id          dualAnchorIdentity
+		rewrite     bool
+	}{
+		{"single-tenant", "2:48", dualAnchorIdentity{36, 2, 48}, true},
+		{"outside-single-tenant", "2:48", dualAnchorIdentity{101, 9, 70}, false},
+		{"all-original", "all", dualAnchorIdentity{36, 2, 48}, true},
+		{"all-other", "all", dualAnchorIdentity{101, 9, 70}, true},
+		{"all-rotated-key", "all", dualAnchorIdentity{102, 9, 71}, true},
+		{"all-no-authority", "all", dualAnchorIdentity{105, 10, 70}, false},
+	} {
+		t.Run(tenant.name, func(t *testing.T) {
+			firstReplyScope = tenant.scope
+			checkFirstReplyNativeEgress(t, tenant.id, tenant.rewrite)
+		})
+	}
+}
+
+func checkFirstReplyNativeEgress(t *testing.T, id dualAnchorIdentity, rewrite bool) {
+	t.Helper()
 	for _, test := range []struct {
 		model       string
 		single      bool
@@ -109,6 +147,9 @@ func TestFirstReplyNativeEgress(t *testing.T) {
 		{"claude-opus-5", false, "Reply only OK."},
 	} {
 		model, replacement := test.model, test.replacement
+		if !rewrite {
+			replacement = "Reply only OK."
+		}
 		for _, count := range []bool{true, false} {
 			raw := []byte(strings.Replace(firstReplyExample, "claude-haiku-5-5", model, 1))
 			if test.single {
@@ -125,15 +166,14 @@ func TestFirstReplyNativeEgress(t *testing.T) {
 			}
 			up := &anthropicHTTPUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(resp))}}
 			cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
-			settings := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{claudeOAuthUserInjectionModeKey(2): ClaudeInjectionModeZero}}, cfg)
+			settings := NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{claudeOAuthUserInjectionModeKey(id.user): ClaudeInjectionModeZero}}, cfg)
 			svc := &GatewayService{cfg: cfg, responseHeaderFilter: compileResponseHeaderFilter(cfg), httpUpstream: up, settingService: settings, rateLimitService: &RateLimitService{}, deferredService: &DeferredService{}}
 			writer := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(writer)
 			c.Request = httptest.NewRequest(http.MethodPost, endpoint, nil)
 			c.Request.Header.Set("User-Agent", "ordinary-client")
-			group := int64(48)
-			c.Set("api_key", &APIKey{ID: 36, UserID: 2, GroupID: &group, Status: StatusActive})
-			ctx := context.WithValue(context.Background(), ctxkey.UserID, int64(2))
+			c.Set("api_key", &APIKey{ID: id.key, UserID: id.user, GroupID: &id.group, Status: StatusActive})
+			ctx := context.WithValue(context.Background(), ctxkey.UserID, id.user)
 			parsed, err := ParseGatewayRequest(NewRequestBodyRef(raw), PlatformAnthropic)
 			require.NoError(t, err)
 			account := &Account{ID: 402, Platform: PlatformAnthropic, Type: AccountTypeSetupToken, Credentials: map[string]any{"access_token": "test-token"}, Status: StatusActive, Schedulable: true}
