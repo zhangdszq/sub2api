@@ -176,7 +176,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		ctx = service.WithHeaderOverrideRequestScope(ctx, apiKey.User.ID, apiKey.ID, apiKey.GroupID)
 		ctx = service.WithAPIKeyOverflowScope(ctx, apiKey)
 		hasInjectionRelayEnvelope := service.HasClaudeInjectionRelayHeaders(c.Request.Header)
-		ctx = service.WithVerifiedClaudeInjectionModeFromRelay(ctx, c.Request.Header, c.Request.URL.Path)
+		ctx = service.WithVerifiedClaudeInjectionModeFromRelayRequest(ctx, c.Request.Header, c.Request.Method, c.Request.URL.Path)
 		service.StripClaudeInjectionRelayHeaders(c.Request.Header)
 		if _, verified := service.TrustedClaudeInjectionModeFromContext(ctx); hasInjectionRelayEnvelope && !verified {
 			AbortWithError(c, http.StatusForbidden, "CLAUDE_INJECTION_RELAY_INVALID", "Invalid or expired Claude injection relay policy")

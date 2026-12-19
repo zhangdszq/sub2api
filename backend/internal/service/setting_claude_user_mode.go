@@ -11,17 +11,49 @@ import (
 )
 
 const (
-	ClaudeInjectionModeMicro = "MICRO"
-	ClaudeInjectionModeFull  = "FULL"
-	ClaudeInjectionModeZero  = "ZERO"
-	claudeUserModeCacheTTL   = 60 * time.Second
-	claudeUserModeErrorTTL   = 5 * time.Second
-	claudeUserModeCacheLimit = 4096
+	ClaudeInjectionModeMicro    = "MICRO"
+	ClaudeInjectionModeFull     = "FULL"
+	ClaudeInjectionModeZero     = "ZERO"
+	ClaudeInjectionModeZeroDual = "ZERO_DUAL"
+	claudeUserModeCacheTTL      = 60 * time.Second
+	claudeUserModeErrorTTL      = 5 * time.Second
+	claudeUserModeCacheLimit    = 4096
 )
 
 type cachedClaudeUserMode struct {
 	mode      string
 	expiresAt time.Time
+	verified  bool // false when mode was inferred after a store failure
+}
+
+// Track only users with reads in progress; unrelated writes cannot invalidate
+// their reads, and idle users do not leave an unbounded version map behind.
+type claudeUserModeReadState struct {
+	generation uint64
+	readers    int
+}
+
+// Callers hold claudeUserModeMu.
+func (s *SettingService) beginClaudeModeReadLocked(userID int64) (*claudeUserModeReadState, uint64) {
+	if s.claudeUserModeReadStates == nil {
+		s.claudeUserModeReadStates = make(map[int64]*claudeUserModeReadState)
+	}
+	state := s.claudeUserModeReadStates[userID]
+	if state == nil {
+		state = &claudeUserModeReadState{}
+		s.claudeUserModeReadStates[userID] = state
+	}
+	state.readers++
+	return state, state.generation
+}
+
+func (s *SettingService) endClaudeModeRead(userID int64, state *claudeUserModeReadState) {
+	s.claudeUserModeMu.Lock()
+	defer s.claudeUserModeMu.Unlock()
+	state.readers--
+	if state.readers == 0 {
+		delete(s.claudeUserModeReadStates, userID)
+	}
 }
 
 func claudeOAuthUserInjectionModeKey(userID int64) string {
@@ -73,7 +105,9 @@ func (s *SettingService) SetClaudeOAuthInjectionModeForUser(ctx context.Context,
 	}
 	s.claudeUserModeMu.Lock()
 	defer s.claudeUserModeMu.Unlock()
-	s.claudeUserModeGeneration++
+	if state := s.claudeUserModeReadStates[userID]; state != nil {
+		state.generation++
+	}
 	s.cacheClaudeUserModeLocked(userID, mode, claudeUserModeCacheTTL)
 	return nil
 }
@@ -93,7 +127,35 @@ func (s *SettingService) cacheClaudeUserModeLocked(userID int64, mode string, tt
 			clear(s.claudeUserModeCache)
 		}
 	}
-	s.claudeUserModeCache[userID] = cachedClaudeUserMode{mode: mode, expiresAt: now.Add(ttl)}
+	s.claudeUserModeCache[userID] = cachedClaudeUserMode{mode: mode, expiresAt: now.Add(ttl), verified: true}
+}
+
+// checkedClaudeOAuthInjectionModeForUser never treats an error fallback as an
+// authoritative mode. A missing key is a successful, explicit MICRO default.
+func (s *SettingService) checkedClaudeOAuthInjectionModeForUser(ctx context.Context, userID int64) (string, error) {
+	if s == nil || s.settingRepo == nil || userID <= 0 {
+		return "", fmt.Errorf("Claude injection mode is unavailable")
+	}
+	s.claudeUserModeMu.Lock()
+	// Other nodes can change this user's mode without invalidating our cache.
+	// Re-read authoritative state for every new protected request.
+	state, generation := s.beginClaudeModeReadLocked(userID)
+	s.claudeUserModeMu.Unlock()
+	defer s.endClaudeModeRead(userID, state)
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gatewayForwardingDBTimeout)
+	defer cancel()
+	mode, err := s.GetClaudeOAuthInjectionModeForUser(dbCtx, userID)
+	if err != nil {
+		return "", err
+	}
+	s.claudeUserModeMu.Lock()
+	defer s.claudeUserModeMu.Unlock()
+	if state.generation != generation {
+		// A concurrent write for this user invalidates this request snapshot.
+		return "", fmt.Errorf("Claude injection mode changed during resolution")
+	}
+	s.cacheClaudeUserModeLocked(userID, mode, claudeUserModeCacheTTL)
+	return mode, nil
 }
 
 // ClaudeOAuthMinimalSystemForUser is the gateway hot-path compatibility resolver.
@@ -115,8 +177,9 @@ func (s *SettingService) ClaudeOAuthInjectionModeForUser(ctx context.Context, us
 	value, _, _ := s.claudeUserModeSF.Do(strconv.FormatInt(userID, 10), func() (any, error) {
 		s.claudeUserModeMu.Lock()
 		entry, ok := s.claudeUserModeCache[userID]
-		generation := s.claudeUserModeGeneration
+		state, generation := s.beginClaudeModeReadLocked(userID)
 		s.claudeUserModeMu.Unlock()
+		defer s.endClaudeModeRead(userID, state)
 		if ok && time.Now().Before(entry.expiresAt) {
 			return entry.mode, nil
 		}
@@ -135,8 +198,13 @@ func (s *SettingService) ClaudeOAuthInjectionModeForUser(ctx context.Context, us
 		}
 		s.claudeUserModeMu.Lock()
 		defer s.claudeUserModeMu.Unlock()
-		if s.claudeUserModeGeneration == generation {
+		if state.generation == generation {
 			s.cacheClaudeUserModeLocked(userID, mode, ttl)
+			if err != nil {
+				cached := s.claudeUserModeCache[userID]
+				cached.verified = false
+				s.claudeUserModeCache[userID] = cached
+			}
 		} else if current, exists := s.claudeUserModeCache[userID]; exists && time.Now().Before(current.expiresAt) {
 			mode = current.mode
 		}

@@ -88,7 +88,7 @@ func TestHandleFailoverExhausted_SetsNoRetryHeaderOn529AndMicroPreserved(t *test
 	gin.SetMode(gin.TestMode)
 
 	t.Run("MICRO preserved 529 overrides upstream x-should-retry true with false", func(t *testing.T) {
-		svc := &service.GatewayService{}
+		svc := gatewayWithVerifiedMicroForTest()
 		setup, _ := nativeProtocolHandlerContext(t, true)
 		parsed, err := service.ParseGatewayRequest(service.NewRequestBodyRef([]byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}`)), service.PlatformAnthropic)
 		require.NoError(t, err)

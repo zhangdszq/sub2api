@@ -84,6 +84,10 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		h.chatCompletionsErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by composite groups")
 		return
 	}
+	var modeErr error
+	if platform := resolveMessagesTargetPlatform(c, apiKey); platform == "" || platform == service.PlatformAnthropic {
+		_, modeErr = h.gatewayService.EnsureVerifiedClaudeInjectionMode(c.Request.Context(), c)
+	}
 	if rejectSystemOneOnlyPlatform(c, apiKey, h.chatCompletionsErrorResponse) {
 		return
 	}
@@ -100,6 +104,10 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 	if service.IsGPTImageGenerationModel(reqModel) {
 		h.chatCompletionsErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "This model is not supported on the Chat Completions endpoint")
+		return
+	}
+	if modeErr != nil {
+		h.chatCompletionsErrorResponse(c, http.StatusServiceUnavailable, "api_error", "Claude injection mode temporarily unavailable")
 		return
 	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))

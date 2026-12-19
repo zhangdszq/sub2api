@@ -32,6 +32,19 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	body []byte,
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
+	if account != nil && account.Platform == PlatformAnthropic {
+		var modeErr error
+		ctx, modeErr = s.EnsureVerifiedClaudeInjectionMode(ctx, c)
+		if modeErr != nil {
+			if c != nil && c.Writer != nil && !c.Writer.Written() {
+				writeChatCompletionsError(c, http.StatusServiceUnavailable, "api_error", "Claude injection mode temporarily unavailable")
+			}
+			return nil, modeErr
+		}
+		if DualAnchorAllEnterprisesEnabled() {
+			ctx = s.withDualAnchorKeyPolicy(ctx, c)
+		}
+	}
 	ctx = s.withClaudeInjectionModeSnapshot(ctx, c)
 	startTime := time.Now()
 
@@ -101,6 +114,15 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		anthropicBody = withChatCompletionsMetadataUserID(body, anthropicBody)
 	}
 
+	// Split only the converted client system on the final direct Anthropic hop.
+	// Seed the existing compatibility cache policy first so a system breakpoint
+	// is available to copy to the head; attribution is added only afterwards.
+	promptCacheKey := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
+	if DualAnchorAllEnterprisesEnabled() && dualAnchorAuthorized(ctx) && account.IsAnthropicOAuthOrSetupToken() && !account.IsCustomBaseURLEnabled() {
+		anthropicBody = applyResponsesAutoCacheBreakpoints(anthropicBody, promptCacheKey != "")
+		anthropicBody = experimentalDualAnchor(anthropicBody)
+	}
+
 	// 6. Apply Claude Code mimicry for OAuth accounts.
 	// Chat Completions 协议进来的请求永远不是 Claude Code 客户端，所以对 OAuth 账号
 	// 必须完整执行 /v1/messages 主路径上的伪装链路（system 重写 + normalize + metadata 注入），
@@ -118,7 +140,6 @@ func (s *GatewayService) ForwardAsChatCompletions(
 
 	// 6.5 Auto-inject Anthropic prompt cache breakpoints for Chat Completions requests
 	// forwarded to Anthropic, matching /v1/responses auto-caching behavior.
-	promptCacheKey := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
 	setResponsesPromptCacheKeyForRelay(c, promptCacheKey)
 	anthropicBody = applyResponsesAutoCacheBreakpoints(anthropicBody, promptCacheKey != "")
 

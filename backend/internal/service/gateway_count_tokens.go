@@ -22,6 +22,15 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return fmt.Errorf("parse request: empty request")
 	}
+	if account != nil && account.Platform == PlatformAnthropic {
+		var modeErr error
+		ctx, modeErr = s.EnsureVerifiedClaudeInjectionMode(ctx, c)
+		if modeErr != nil {
+			s.countTokensError(c, http.StatusServiceUnavailable, "api_error", "Claude injection mode temporarily unavailable")
+			return modeErr
+		}
+	}
+	ctx = s.withDualAnchorKeyPolicy(ctx, c)
 	ctx = s.withClaudeInjectionModeSnapshot(ctx, c)
 	ctx = s.nativeAnthropicProtocolContext(ctx, c, account)
 	preserveProtocol := preserveAnthropicClientSemantics(ctx)
@@ -121,6 +130,12 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		isClaudeCodeCT = systemHasBillingAttributionBlock(body)
 	}
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT
+	// Match generation while leaving relay hops and untrusted requests unchanged.
+	if experimentalDualAnchorActivation && dualAnchorAuthorized(ctx) && account.Platform == PlatformAnthropic && account.IsOAuth() && !account.IsCustomBaseURLEnabled() {
+		if err := replaceBody(experimentalDualAnchor(body)); err != nil {
+			return err
+		}
+	}
 
 	if c != nil {
 		c.Set(claudeOAuthSessionIDKey, "")

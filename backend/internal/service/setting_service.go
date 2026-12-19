@@ -137,7 +137,7 @@ type SettingService struct {
 	claudeUserModeMu            sync.Mutex
 	claudeUserModeWriteMu       sync.Mutex
 	claudeUserModeCache         map[int64]cachedClaudeUserMode
-	claudeUserModeGeneration    uint64
+	claudeUserModeReadStates    map[int64]*claudeUserModeReadState
 	claudeUserModeSF            singleflight.Group
 	codexRestrictionPolicyCache atomic.Value // *cachedCodexRestrictionPolicy
 	codexRestrictionPolicySF    singleflight.Group

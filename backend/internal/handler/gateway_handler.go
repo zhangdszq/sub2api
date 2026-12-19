@@ -181,6 +181,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	reqStream := parsedReq.Stream
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
+	// Resolve authenticated Anthropic policy before any streaming heartbeat or
+	// mode-dependent request rewrite. A store outage must not guess MICRO.
+	var modeErr error
+	if platform := resolveMessagesTargetPlatform(c, apiKey); platform == "" || platform == service.PlatformAnthropic {
+		_, modeErr = h.gatewayService.EnsureVerifiedClaudeInjectionMode(c.Request.Context(), c)
+	}
 	aliasFields, err := h.rectifyEnterpriseMessageAliases(c, apiKey, parsedReq)
 	if err != nil {
 		setOpsRequestContext(c, reqModel, reqStream)
@@ -277,6 +283,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 	body = parsedReq.Body.Bytes()
+	if modeErr != nil {
+		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Claude injection mode temporarily unavailable")
+		return
+	}
 
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolAnthropicMessages, reqModel, body); decision != nil && !decision.AllowNextStage {
 		h.anthropicSecurityAuditError(c, decision)
@@ -2334,6 +2344,10 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	// count_tokens 走 messages 严格校验时，复用已解析请求，避免二次反序列化。
 	SetClaudeCodeClientContext(c, body, parsedReq)
 	ensureCompositeTargetPlatform(c, apiKey, parsedReq.Model)
+	var modeErr error
+	if platform := resolveMessagesTargetPlatform(c, apiKey); platform == "" || platform == service.PlatformAnthropic {
+		_, modeErr = h.gatewayService.EnsureVerifiedClaudeInjectionMode(c.Request.Context(), c)
+	}
 	reqLog = reqLog.With(zap.String("model", parsedReq.Model), zap.Bool("stream", parsedReq.Stream))
 	// 在请求上下文中记录 thinking 状态，供 Antigravity 最终模型 key 推导/模型维度限流使用
 	c.Request = c.Request.WithContext(service.WithThinkingEnabled(c.Request.Context(), parsedReq.ThinkingEnabled, h.metadataBridgeEnabled()))
@@ -2369,6 +2383,10 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	historyChanged, err := h.preflightEnterpriseThinking(c, apiKey, parsedReq, reqLog)
 	if err != nil {
 		h.rejectThinkingHistory(c, apiKey, parsedReq.Model, service.AnyTokenRequestCountTokens, err)
+		return
+	}
+	if modeErr != nil {
+		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Claude injection mode temporarily unavailable")
 		return
 	}
 

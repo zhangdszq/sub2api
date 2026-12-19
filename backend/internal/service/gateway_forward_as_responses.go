@@ -35,6 +35,19 @@ func (s *GatewayService) ForwardAsResponses(
 	body []byte,
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
+	if account != nil && account.Platform == PlatformAnthropic {
+		var modeErr error
+		ctx, modeErr = s.EnsureVerifiedClaudeInjectionMode(ctx, c)
+		if modeErr != nil {
+			if c != nil && c.Writer != nil && !c.Writer.Written() {
+				writeResponsesError(c, http.StatusServiceUnavailable, "api_error", "Claude injection mode temporarily unavailable")
+			}
+			return nil, modeErr
+		}
+		if DualAnchorAllEnterprisesEnabled() {
+			ctx = s.withDualAnchorKeyPolicy(ctx, c)
+		}
+	}
 	ctx = s.withClaudeInjectionModeSnapshot(ctx, c)
 	startTime := time.Now()
 
@@ -110,6 +123,14 @@ func (s *GatewayService) ForwardAsResponses(
 		anthropicBody, _ = applyClaude55DefaultLowEffort(anthropicBody, mappedModel)
 	}
 
+	// Split only the converted client system, before adding attribution, and
+	// only at the last direct Anthropic hop.
+	promptCacheKey := strings.TrimSpace(responsesReq.PromptCacheKey)
+	if DualAnchorAllEnterprisesEnabled() && dualAnchorAuthorized(ctx) && account.IsAnthropicOAuthOrSetupToken() && !account.IsCustomBaseURLEnabled() {
+		anthropicBody = applyResponsesAutoCacheBreakpoints(anthropicBody, promptCacheKey != "")
+		anthropicBody = experimentalDualAnchor(anthropicBody)
+	}
+
 	// 6. Apply Claude Code mimicry for OAuth accounts (non-Claude-Code endpoints).
 	// OpenAI Responses 协议进来的请求永远不是 Claude Code 客户端，所以对 OAuth 账号
 	// 必须完整执行 /v1/messages 主路径上的伪装链路（system 重写 + normalize + metadata 注入），
@@ -129,7 +150,6 @@ func (s *GatewayService) ForwardAsResponses(
 	// OpenAI Responses API caches prefixes automatically without explicit cache_control
 	// markers; injecting ephemeral breakpoints enables Anthropic prompt caching across
 	// repeated turns, appended turns, and changed-suffix requests.
-	promptCacheKey := strings.TrimSpace(responsesReq.PromptCacheKey)
 	setResponsesPromptCacheKeyForRelay(c, promptCacheKey)
 	anthropicBody = applyResponsesAutoCacheBreakpoints(anthropicBody, promptCacheKey != "")
 

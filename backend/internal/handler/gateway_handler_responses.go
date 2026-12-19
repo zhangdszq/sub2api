@@ -84,6 +84,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by composite groups")
 		return
 	}
+	var modeErr error
+	if platform := resolveMessagesTargetPlatform(c, apiKey); platform == "" || platform == service.PlatformAnthropic {
+		_, modeErr = h.gatewayService.EnsureVerifiedClaudeInjectionMode(c.Request.Context(), c)
+	}
 	if rejectSystemOneOnlyPlatform(c, apiKey, h.responsesErrorResponse) {
 		return
 	}
@@ -96,6 +100,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	reqStream, ok := parseOpenAICompatibleStream(body)
 	if !ok {
 		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
+		return
+	}
+	if modeErr != nil {
+		h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "Claude injection mode temporarily unavailable")
 		return
 	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))

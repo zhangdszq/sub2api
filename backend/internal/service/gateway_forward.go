@@ -144,6 +144,17 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if parsed == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}
+	if account != nil && account.Platform == PlatformAnthropic {
+		var modeErr error
+		ctx, modeErr = s.EnsureVerifiedClaudeInjectionMode(ctx, c)
+		if modeErr != nil {
+			if c != nil && c.Writer != nil && !c.Writer.Written() {
+				writeGatewayErrorResponse(c, http.StatusServiceUnavailable, "api_error", "Claude injection mode temporarily unavailable")
+			}
+			return nil, modeErr
+		}
+	}
+	ctx = s.withDualAnchorKeyPolicy(ctx, c)
 	ctx = s.withClaudeInjectionModeSnapshot(ctx, c)
 	ctx = s.nativeAnthropicProtocolContext(ctx, c, account)
 	preserveProtocol := preserveAnthropicClientSemantics(ctx)
@@ -303,6 +314,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
+	// Apply only on the final direct Anthropic OAuth hop, before the retry loop.
+	// A relay must forward the original body so it cannot be split twice.
+	if experimentalDualAnchorActivation && dualAnchorAuthorized(ctx) && account.Platform == PlatformAnthropic && account.IsOAuth() && !account.IsCustomBaseURLEnabled() {
+		if err := replaceBody(experimentalDualAnchor(body)); err != nil {
+			return nil, err
+		}
+	}
 
 	// 每次转发尝试先清空上一轮可能残留的 mimic sessionID，避免换号 failover 跨账号串用。
 	mimicSessionID := ""

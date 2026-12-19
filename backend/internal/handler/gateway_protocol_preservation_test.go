@@ -72,7 +72,7 @@ func TestNativeProtocolBetaErrorWrittenExactlyOnce(t *testing.T) {
 }
 
 func TestNativeProtocolExhaustedFailoverPreservesFinalError(t *testing.T) {
-	svc := &service.GatewayService{}
+	svc := gatewayWithVerifiedMicroForTest()
 	// The real service entry freezes authenticated MICRO ownership before
 	// validation. Missing max_tokens stops this setup before any upstream call.
 	setup, _ := nativeProtocolHandlerContext(t, true)

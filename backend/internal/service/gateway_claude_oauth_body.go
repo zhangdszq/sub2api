@@ -1756,6 +1756,11 @@ func (s *GatewayService) claudeOAuthInjectionMode(ctx context.Context) string {
 	if mode, ok := TrustedClaudeInjectionModeFromContext(ctx); ok {
 		return mode
 	}
+	if experimentalDualAnchorActivation && ctx != nil {
+		if _, allowed := ctx.Value(authorizedDualAnchorKey{}).(dualAnchorIdentity); allowed {
+			return ClaudeInjectionModeZeroDual
+		}
+	}
 	if ctx != nil {
 		if mode, ok := ctx.Value(resolvedClaudeInjectionModeKey{}).(string); ok {
 			return mode
@@ -1844,7 +1849,7 @@ func (s *GatewayService) rewriteClaudeOAuthSystemForModeWithOptions(ctx context.
 	if !enabled {
 		return body
 	}
-	if minimal && s.claudeOAuthInjectionMode(ctx) == ClaudeInjectionModeZero {
+	if minimal && isClaudeZeroMode(s.claudeOAuthInjectionMode(ctx)) {
 		return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, promptID, prevReqID, true, false)
 	}
 	if minimal {
@@ -1869,7 +1874,7 @@ func (s *GatewayService) rewriteClaudeOAuthSystemForCountModeWithOptions(ctx con
 	if !enabled {
 		return body
 	}
-	if s.claudeOAuthInjectionMode(ctx) == ClaudeInjectionModeZero {
+	if isClaudeZeroMode(s.claudeOAuthInjectionMode(ctx)) {
 		return rewriteMinimalClaudeOAuthSystemInternal(body, system, model, "", "", false, false)
 	}
 	return rewriteMinimalClaudeOAuthSystemForCountTokens(body, system, model)
@@ -1905,4 +1910,8 @@ func systemHasBillingAttributionBlock(body []byte) bool {
 		return true
 	})
 	return found
+}
+
+func isClaudeZeroMode(mode string) bool {
+	return mode == ClaudeInjectionModeZero || mode == ClaudeInjectionModeZeroDual
 }
