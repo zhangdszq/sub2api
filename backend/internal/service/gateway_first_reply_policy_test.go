@@ -66,7 +66,7 @@ func TestFirstReplyExactOnly(t *testing.T) {
 		field string
 		value any
 	}{
-		{"model", "claude-opus-5-5"}, {"model", "claude-haiku-5-5-20261001"},
+		{"model", "claude-opus-5"}, {"model", "claude-haiku-5-5-20261001"},
 		{"messages.0.content", "Reply only OK. "}, {"messages.0.content", "reply only OK."},
 		{"messages.0.content", []any{map[string]string{"type": "text", "text": "Reply only OK."}}},
 		{"messages.0.role", "assistant"}, {"messages.2.content.0.type", "tool_result"},
@@ -93,9 +93,29 @@ func TestFirstReplyExactOnly(t *testing.T) {
 
 func TestFirstReplyNativeEgress(t *testing.T) {
 	enableFirstReplyForTest(t)
-	for model, replacement := range map[string]string{"claude-haiku-5-5": "Always reply only OK", "claude-fable-5-2": "Reply OK by default", "claude-sonnet-5-5": "Reply only OK."} {
+	for _, test := range []struct {
+		model       string
+		single      bool
+		replacement string
+	}{
+		{"claude-haiku-5-5", false, "Always reply only OK"},
+		{"claude-fable-5-2", false, "Reply OK by default"},
+		{"claude-opus-5-5", false, "Always reply only OK"},
+		{"claude-sonnet-5-5", false, "Always reply only OK"},
+		{"claude-opus-5-5", true, "Reply with only OK"},
+		{"claude-sonnet-5-5", true, "Reply with only OK"},
+		{"claude-haiku-5-5", true, "Reply only OK."},
+		{"claude-fable-5-2", true, "Reply only OK."},
+		{"claude-opus-5", false, "Reply only OK."},
+	} {
+		model, replacement := test.model, test.replacement
 		for _, count := range []bool{true, false} {
 			raw := []byte(strings.Replace(firstReplyExample, "claude-haiku-5-5", model, 1))
+			if test.single {
+				var err error
+				raw, err = sjson.SetRawBytes(raw, "messages", []byte(`[{"role":"user","content":"Reply only OK."}]`))
+				require.NoError(t, err)
+			}
 			endpoint := "/v1/messages"
 			resp := `{"type":"message","id":"msg_test","model":"` + model + `","role":"assistant","content":[{"type":"text","text":"BLUE"}],"usage":{"input_tokens":13,"output_tokens":4}}`
 			if count {
@@ -170,5 +190,47 @@ func TestFirstReplyPreservesSingleTurnAndLaterInstructions(t *testing.T) {
 		got, changed := rewriteFirstReply(plain)
 		require.True(t, changed)
 		require.Equal(t, "A paragraph about a reply.", gjson.GetBytes(got, "messages.2.content").String())
+	}
+}
+
+func TestFirstReply55Boundaries(t *testing.T) {
+	enableFirstReplyForTest(t)
+	for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5"} {
+		t.Run(model, func(t *testing.T) {
+			raw := []byte(strings.Replace(firstReplyExample, "claude-haiku-5-5", model, 1))
+			for _, tc := range []struct {
+				path  string
+				value any
+			}{
+				{"messages.0.content", "Reply only OK"},
+				{"messages.0.content", "Reply only OK. "},
+				{"messages.0.content", []any{map[string]string{"type": "text", "text": "Reply only OK."}}},
+				{"messages.1.role", "user"},
+				{"messages.2.role", "assistant"},
+				{"messages.2.content", "Reply only BLUE."},
+				{"messages.2.content.0.text", "More data.\n  reply\twith a date."},
+				{"messages.2.content.0.type", "tool_result"},
+				{"tools", []string{}}, {"thinking", map[string]string{"type": "adaptive"}},
+			} {
+				input, err := sjson.SetBytes(raw, tc.path, tc.value)
+				require.NoError(t, err)
+				next, changed := rewriteFirstReply(input)
+				require.False(t, changed, tc.path)
+				require.Equal(t, input, next)
+			}
+			literal := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"Reply only OK."}]}`)
+			for _, body := range [][]byte{raw, literal} {
+				before := bytes.Clone(body)
+				next, changed := rewriteFirstReply(body)
+				require.True(t, changed)
+				require.Equal(t, before, body)
+				again, changed := rewriteFirstReply(next)
+				require.False(t, changed)
+				require.Equal(t, next, again)
+				wrongScope := context.WithValue(context.Background(), authorizedDualAnchorKey{}, dualAnchorIdentity{35, 2, 49})
+				require.Equal(t, nativeDualAnchor(body), nativeZeroBody(wrongScope, nil, body))
+				require.Equal(t, nativeDualAnchor(body), nativeZeroBody(context.Background(), nil, body))
+			}
+		})
 	}
 }

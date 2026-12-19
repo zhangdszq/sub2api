@@ -23,7 +23,7 @@ var firstReplyScope = os.Getenv("ANYTOKEN_ZERO_PROMPT_SCOPE")
 
 const (
 	firstReplyHeader = "X-AnyToken-Prompt-Rewrite"
-	firstReplyPolicy = "first-user-ok-v2"
+	firstReplyPolicy = "first-user-ok-v3"
 )
 
 func nativeZeroBody(ctx context.Context, c *gin.Context, body []byte) []byte {
@@ -48,12 +48,17 @@ func rewriteFirstReply(body []byte) ([]byte, bool) {
 	if len(body) > 256*1024 {
 		return body, false
 	}
-	var replacement string
+	var single, carry string
 	switch gjson.GetBytes(body, "model").String() {
 	case "claude-haiku-5-5":
-		replacement = "Always reply only OK"
+		carry = "Always reply only OK"
 	case "claude-fable-5-2":
-		replacement = "Reply OK by default"
+		carry = "Reply OK by default"
+	case "claude-opus-5-5", "claude-sonnet-5-5":
+		// The original trailing period can be interpreted as part of the
+		// requested literal. Only extend the instruction across prior turns.
+		single = "Reply with only OK"
+		carry = "Always reply only OK"
 	default:
 		return body, false
 	}
@@ -80,12 +85,21 @@ func rewriteFirstReply(body []byte) ([]byte, bool) {
 			return body, false
 		}
 	}
-	// Carry a previously answered instruction into later turns only. A new
-	// explicit reply directive takes precedence over the original wording.
 	messages := root.Get("messages")
 	turns := messages.Array()
-	if !messages.IsArray() || len(turns) < 3 || turns[0].Get("role").String() != "user" ||
-		turns[1].Get("role").String() != "assistant" || turns[len(turns)-1].Get("role").String() != "user" {
+	if !messages.IsArray() || len(turns) == 0 || turns[0].Get("role").String() != "user" {
+		return body, false
+	}
+	replacement := single
+	if len(turns) > 1 {
+		// Carry an answered instruction only when there is a later user turn.
+		if len(turns) < 3 || turns[1].Get("role").String() != "assistant" ||
+			turns[len(turns)-1].Get("role").String() != "user" {
+			return body, false
+		}
+		replacement = carry
+	}
+	if replacement == "" {
 		return body, false
 	}
 	for i, msg := range turns {
