@@ -16,6 +16,7 @@ import (
 // retain values borrowed from the JSON view, including names and stop sequences.
 type messageResponseShape struct {
 	kinds                                          []string
+	nativeTools                                    *nativeToolObservations
 	stopReason                                     string
 	blocks, toolCalls, serverTools, thinkingBlocks int
 	textBytes, textChars, outputTokens             int
@@ -63,7 +64,7 @@ func (s *messageResponseShape) text(v gjson.Result) {
 }
 
 func (s *messageResponseShape) block(b gjson.Result) {
-	kind := diagnosticEnum(b.Get("type"), "text", "thinking", "redacted_thinking", "tool_use", "server_tool_use", "mcp_tool_use", "tool_result", "web_search_tool_result", "web_fetch_tool_result", "mcp_tool_result", "code_execution_tool_result", "compaction", "refusal")
+	kind := diagnosticEnum(b.Get("type"), "text", "thinking", "redacted_thinking", "tool_use", "server_tool_use", "mcp_tool_use", "tool_result", "web_search_tool_result", "web_fetch_tool_result", "mcp_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "advisor_tool_result", "compaction", "refusal")
 	s.blocks++
 	if len(s.kinds) < 32 {
 		s.kinds = append(s.kinds, kind)
@@ -78,6 +79,9 @@ func (s *messageResponseShape) block(b gjson.Result) {
 	case "server_tool_use":
 		s.toolCalls++
 		s.serverTools++
+		s.observeNativeTool(kind, b)
+	case "web_search_tool_result", "web_fetch_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "advisor_tool_result":
+		s.observeNativeTool(kind, b)
 	}
 }
 
@@ -129,7 +133,7 @@ func (s *messageResponseShape) event(data string) {
 func (d *messagesDiagnostic) logResponseShape(c *gin.Context) {
 	s := d.shape
 	ctx := c.Request.Context()
-	logger.FromContext(ctx).Info("gateway.messages_response_shape",
+	fields := []zap.Field{
 		zap.String("trace_id", resolveAnyTokenClientTraceID(ctx, "")),
 		zap.Int64("api_key_id", d.keyID), zap.Int64("account_id", d.accountID),
 		zap.Int64("pool_account_id", d.poolID), zap.Bool("relay", d.relay),
@@ -139,5 +143,13 @@ func (d *messagesDiagnostic) logResponseShape(c *gin.Context) {
 		zap.Int("text_bytes", s.textBytes), zap.Int("text_chars", s.textChars),
 		zap.Bool("has_visible_text", s.hasNonSpace), zap.Int("thinking_blocks", s.thinkingBlocks),
 		zap.Int("tool_calls", s.toolCalls), zap.Int("server_tool_calls", s.serverTools),
-		zap.Bool("shape_invalid", s.invalid))
+		zap.Bool("shape_invalid", s.invalid),
+	}
+	if o := s.nativeTools; o != nil {
+		fields = append(fields, zap.Strings("server_tool_outcomes", o.outcomes),
+			zap.Strings("server_tool_continuation_outcomes", o.continued),
+			zap.Int("server_tool_rate_limited", o.limited), zap.Int("server_tool_pending", len(o.calls)-len(o.outcomes)),
+			zap.Int("server_tool_unmatched", o.unmatched), zap.Bool("server_tool_truncated", o.truncated))
+	}
+	logger.FromContext(ctx).Info("gateway.messages_response_shape", fields...)
 }

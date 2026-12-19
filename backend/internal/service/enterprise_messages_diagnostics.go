@@ -109,6 +109,7 @@ func finishMessagesDiagnostics(c *gin.Context, wire []byte, usage *ClaudeUsage, 
 	}
 	d.shape.complete = true
 	d.shape.outputTokens = usage.OutputTokens
+	d.shape.nativeTools.correlateContinuation(wire)
 	if !d.shape.stream && usage.OutputTokens == 0 && d.response != nil {
 		d.wire = messagesRequestShape(wire)
 	}
