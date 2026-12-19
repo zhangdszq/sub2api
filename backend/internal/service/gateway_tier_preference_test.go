@@ -329,3 +329,35 @@ func TestLegacyTierRestrictionRejectsStaleTierAtAdmission(t *testing.T) {
 	_, err := svc.selectLegacyFromPool(context.Background(), &id, "", "claude-fable-5-2", nil, PlatformAnthropic, false, nil)
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
 }
+
+// Fable 5 releases use a narrow date suffix rather than a family-wide wildcard.
+// New minor versions neither inherit these grants nor replace the 5.2 policy.
+func TestRequiredTierFableFiveAndFiveOneOnly(t *testing.T) {
+	g := &Group{ModelTierRestrictions: map[string]string{
+		"claude-fable-5": "MAX_ONLY", "claude-fable-5-20*": "MAX_ONLY",
+		"claude-fable-5-1": "MAX_ONLY", "claude-fable-5-1-20*": "MAX_ONLY",
+	}}
+	require.NoError(t, validateModelTierRestrictions(g.ModelTierRestrictions))
+	candidates := []Account{
+		{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"anytoken_pool_tier": "PRO"}},
+		{ID: 2, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Extra: map[string]any{"anytoken_pool_tier": "MAX"}},
+		{ID: 3, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"anytoken_pool_tier": "MAX"}},
+	}
+	ctx := withAuthenticatedTierRestrictions(context.Background(), g)
+	for _, m := range []string{"claude-fable-5", "claude-fable-5-1", "claude-fable-5-20261201", "claude-fable-5-1-20261201"} {
+		t.Run(m, func(t *testing.T) {
+			ids, strict := requiredTierRoute(ctx, &Group{}, m, candidates, nil, false)
+			require.True(t, strict)
+			require.Equal(t, []int64{3}, ids)
+			ids, strict = requiredTierRoute(ctx, g, m, candidates[:2], nil, false)
+			require.True(t, strict)
+			require.Empty(t, ids)
+			require.True(t, tierRejectsCandidate(ctx, &Group{}, m, &candidates[0]))
+			require.True(t, tierRejectsCandidate(ctx, &Group{}, m, &candidates[1]))
+			require.False(t, tierRejectsCandidate(ctx, &Group{}, m, &candidates[2]))
+		})
+	}
+	for _, m := range []string{"claude-fable-5-2", "claude-fable-5-2-20261201", "claude-fable-5-3", "claude-mythos-5-2", "claude-opus-5-5"} {
+		require.Empty(t, requiredTierForRequest(ctx, g, m), m)
+	}
+}

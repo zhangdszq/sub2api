@@ -3369,7 +3369,7 @@ func TestGatewayService_GroupResolution_ReusesContextGroup(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, account)
 	require.Equal(t, 0, groupRepo.getByIDCalls)
-	require.Equal(t, 1, groupRepo.getByIDLiteCalls) // require_privacy_set，不走账号计数聚合
+	require.Zero(t, groupRepo.getByIDLiteCalls) // 已加载的分组包含隐私配置，选路不必重复读取
 }
 
 func TestGatewayService_GroupResolution_IgnoresInvalidContextGroup(t *testing.T) {
@@ -3412,7 +3412,7 @@ func TestGatewayService_GroupResolution_IgnoresInvalidContextGroup(t *testing.T)
 	require.NoError(t, err)
 	require.NotNil(t, account)
 	require.Equal(t, 0, groupRepo.getByIDCalls)
-	require.Equal(t, 2, groupRepo.getByIDLiteCalls) // 分组解析 + require_privacy_set
+	require.Equal(t, 1, groupRepo.getByIDLiteCalls) // 一次解析，复用该分组的隐私配置
 }
 
 func TestGatewayService_GroupContext_OverwritesInvalidContextGroup(t *testing.T) {
@@ -3482,7 +3482,7 @@ func TestGatewayService_GroupResolution_FallbackUsesLiteOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, account)
 	require.Equal(t, 0, groupRepo.getByIDCalls)
-	require.Equal(t, 2, groupRepo.getByIDLiteCalls) // fallback 解析 + require_privacy_set
+	require.Equal(t, 1, groupRepo.getByIDLiteCalls) // 只读取回退分组，其隐私配置已加载
 }
 
 func TestGatewayService_ResolveGatewayGroup_DetectsFallbackCycle(t *testing.T) {
@@ -3592,4 +3592,26 @@ func TestGatewayService_SelectAccountForModelWithPlatform_RoutedOpenAIGroup(t *t
 	require.NoError(t, err)
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID, "routed account must win over the higher-priority unrouted one")
+}
+
+// A reused group must still filter accounts that do not satisfy its privacy
+// setting. Checking only repository call counts would miss a lost policy.
+func TestGatewayService_GroupResolution_ContextPrivacyFilter(t *testing.T) {
+	group := &Group{ID: 42, Name: "privacy", Platform: PlatformAntigravity, Status: StatusActive, Hydrated: true, RequirePrivacySet: true}
+	ctx := context.WithValue(context.Background(), ctxkey.Group, group)
+	repo := &mockAccountRepoForPlatform{accounts: []Account{
+		{ID: 1, Platform: PlatformAntigravity, Priority: 1, Status: StatusActive, Schedulable: true},
+		{ID: 2, Platform: PlatformAntigravity, Priority: 2, Status: StatusActive, Schedulable: true, Extra: map[string]any{"privacy_mode": AntigravityPrivacySet}},
+	}, accountsByID: map[int64]*Account{}}
+	for i := range repo.accounts {
+		repo.accountsByID[repo.accounts[i].ID] = &repo.accounts[i]
+	}
+	groups := &mockGroupRepoForGateway{}
+	svc := &GatewayService{accountRepo: repo, groupRepo: groups, cfg: testConfig()}
+	a, err := svc.SelectAccountForModelWithExclusions(ctx, &group.ID, "", "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	require.Equal(t, int64(2), a.ID)
+	require.Zero(t, groups.getByIDLiteCalls)
+	require.Zero(t, groups.getByIDCalls)
 }
