@@ -361,3 +361,56 @@ func TestRequiredTierFableFiveAndFiveOneOnly(t *testing.T) {
 		require.Empty(t, requiredTierForRequest(ctx, g, m), m)
 	}
 }
+
+func TestRequiredTierFableAdvisor(t *testing.T) {
+	g := &Group{ModelTierRestrictions: map[string]string{
+		"claude-fable-5": "MAX_ONLY", "claude-fable-5-20*": "MAX_ONLY",
+		"claude-fable-5-1": "MAX_ONLY", "claude-fable-5-1-20*": "MAX_ONLY",
+	}}
+	const main = "claude-sonnet-5-5"
+	candidates := []Account{
+		{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"anytoken_pool_tier": "PRO"}},
+		{ID: 2, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"anytoken_pool_tier": "MAX"}},
+	}
+	for _, m := range []string{"claude-fable-5", "claude-fable-5-1", "claude-fable-5-20261201", "claude-fable-5-1-20261201", "claude-fable-5-1[1m]"} {
+		t.Run(m, func(t *testing.T) {
+			body := []byte(`{"tools":[{"type":"advisor_20260301","name":"advisor","model":"` + m + `"}]}`)
+			ctx := WithTierRoutingAdvisors(withAuthenticatedTierRestrictions(context.Background(), g), body)
+			clear(body)
+			ctx = WithTierRoutingMappedModel(ctx, main)
+			require.True(t, requiredTierFromAuthenticatedContext(ctx, main))
+			ids, strict := requiredTierRoute(ctx, &Group{}, main, candidates, nil, false)
+			require.True(t, strict)
+			require.Equal(t, []int64{2}, ids)
+			require.True(t, tierRejectsCandidate(ctx, &Group{}, main, &candidates[0]))
+			ids, strict = requiredTierRoute(ctx, g, main, candidates, []int64{1}, true)
+			require.True(t, strict)
+			require.Empty(t, ids)
+			require.Error(t, (&GatewayService{}).VerifyFinalTierPolicy(ctx, &candidates[0], main))
+		})
+	}
+	// No expansion of a group's Fable 5.2 permissions or any unrelated advisor.
+	for _, advisor := range []string{"claude-fable-5-2", "claude-opus-5-5"} {
+		raw := []byte(`{"tools":[{"type":"advisor_20260301","name":"advisor","model":"` + advisor + `"}]}`)
+		ctx := WithTierRoutingAdvisors(context.Background(), raw)
+		require.Empty(t, requiredTierForRequest(ctx, g, main))
+		require.Equal(t, "MAX", requiredTierForRequest(ctx, g, "claude-fable-5"))
+	}
+}
+
+func TestFinalTierAdvisorPolicyRefresh(t *testing.T) {
+	rules := map[string]string{}
+	lookup := authoritativeTierLookup(func(context.Context) (*Group, error) {
+		return &Group{ID: 1, ModelTierRestrictions: rules}, nil
+	})
+	ctx := context.WithValue(context.Background(), authenticatedTierLookupKey{}, lookup)
+	ctx = WithTierRoutingAdvisors(ctx, []byte(`{"tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-fable-5-1"}]}`))
+	selected, err := resolveAuthenticatedTierPolicy(ctx)
+	require.NoError(t, err)
+	id := int64(1)
+	selected = WithTierSelectedGroup(selected, &id)
+	pro := &Account{ID: 13, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{"anytoken_pool_tier": "PRO"}}
+	require.NoError(t, (&GatewayService{}).VerifyFinalTierPolicy(selected, pro, "claude-sonnet-5-5"))
+	rules = map[string]string{"claude-fable-5-1": "MAX_ONLY"}
+	require.Error(t, (&GatewayService{}).VerifyFinalTierPolicy(selected, pro, "claude-sonnet-5-5"))
+}

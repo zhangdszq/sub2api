@@ -89,27 +89,39 @@ func TestTierPolicyRealAuthHandlerSelectionAndForward(t *testing.T) {
 		antigravity string
 		want        int
 		selected    int64
+		advisor     string
 	}{
-		{"max selected over pro", "claude-fable-5-2", "messages", false, true, false, false, "", 200, 2},
-		{"no max cannot select pro", "claude-fable-5-2", "messages", false, false, false, false, "", 503, 0},
-		{"account alias cannot select pro", "alias", "messages", false, false, false, false, "", 503, 0},
-		{"mixed antigravity pro alias cannot escape", "alias", "messages", false, false, false, false, "PRO", 503, 0},
-		{"mixed antigravity max label is not Claude Max", "alias", "messages", false, false, false, false, "MAX", 503, 0},
-		{"channel antigravity pro alias chain cannot escape", "alias", "messages", false, false, false, true, "CHAIN_PRO", 503, 0},
-		{"channel antigravity max alias chain cannot escape", "alias", "messages", false, false, false, true, "CHAIN_MAX", 503, 0},
-		{"channel alias selects max", "alias", "messages", false, true, false, true, "", 200, 2},
-		{"channel alias cannot select pro", "alias", "messages", false, false, false, true, "", 503, 0},
-		{"chat channel alias cannot select pro", "alias", "chat/completions", false, false, false, true, "", 503, 0},
-		{"chat channel alias selects max", "alias", "chat/completions", false, true, false, true, "", 200, 2},
-		{"responses channel alias cannot select pro", "alias", "responses", false, false, false, true, "", 503, 0},
-		{"responses channel alias selects max", "alias", "responses", false, true, false, true, "", 200, 2},
-		{"count cannot select pro", "claude-fable-5-2", "messages/count_tokens", false, false, false, false, "", 503, 0},
-		{"count selects max", "claude-fable-5-2", "messages/count_tokens", false, true, false, false, "", 200, 2},
-		{"count account alias cannot select pro", "alias", "messages/count_tokens", false, false, false, false, "", 503, 0},
-		{"authority down fails closed", "claude-fable-5-2", "messages", true, true, false, false, "", 503, 0},
-		{"fallback preserves source restriction", "claude-fable-5-2", "messages", false, true, true, false, "", 200, 2},
-		{"fallback cannot use pro", "claude-fable-5-2", "messages", false, false, true, false, "", 503, 0},
-		{"count fallback rule enabled after selection", "claude-fable-5-2", "messages/count_tokens", false, false, true, false, "", 503, 0},
+		{"max selected over pro", "claude-fable-5-2", "messages", false, true, false, false, "", 200, 2, ""},
+		{"no max cannot select pro", "claude-fable-5-2", "messages", false, false, false, false, "", 503, 0, ""},
+		{"account alias cannot select pro", "alias", "messages", false, false, false, false, "", 503, 0, ""},
+		{"mixed antigravity pro alias cannot escape", "alias", "messages", false, false, false, false, "PRO", 503, 0, ""},
+		{"mixed antigravity max label is not Claude Max", "alias", "messages", false, false, false, false, "MAX", 503, 0, ""},
+		{"channel antigravity pro alias chain cannot escape", "alias", "messages", false, false, false, true, "CHAIN_PRO", 503, 0, ""},
+		{"channel antigravity max alias chain cannot escape", "alias", "messages", false, false, false, true, "CHAIN_MAX", 503, 0, ""},
+		{"channel alias selects max", "alias", "messages", false, true, false, true, "", 200, 2, ""},
+		{"channel alias cannot select pro", "alias", "messages", false, false, false, true, "", 503, 0, ""},
+		{"chat channel alias cannot select pro", "alias", "chat/completions", false, false, false, true, "", 503, 0, ""},
+		{"chat channel alias selects max", "alias", "chat/completions", false, true, false, true, "", 200, 2, ""},
+		{"responses channel alias cannot select pro", "alias", "responses", false, false, false, true, "", 503, 0, ""},
+		{"responses channel alias selects max", "alias", "responses", false, true, false, true, "", 200, 2, ""},
+		{"count cannot select pro", "claude-fable-5-2", "messages/count_tokens", false, false, false, false, "", 503, 0, ""},
+		{"count selects max", "claude-fable-5-2", "messages/count_tokens", false, true, false, false, "", 200, 2, ""},
+		{"count account alias cannot select pro", "alias", "messages/count_tokens", false, false, false, false, "", 503, 0, ""},
+		{"authority down fails closed", "claude-fable-5-2", "messages", true, true, false, false, "", 503, 0, ""},
+		{"fallback preserves source restriction", "claude-fable-5-2", "messages", false, true, true, false, "", 200, 2, ""},
+		{"fallback cannot use pro", "claude-fable-5-2", "messages", false, false, true, false, "", 503, 0, ""},
+		{"count fallback rule enabled after selection", "claude-fable-5-2", "messages/count_tokens", false, false, true, false, "", 503, 0, ""},
+		{"advisor claude-fable-5 messages Max", "claude-sonnet-5-5", "messages", false, true, false, false, "", 200, 2, "claude-fable-5"},
+		{"advisor claude-fable-5 messages unavailable", "claude-sonnet-5-5", "messages", false, false, false, false, "", 503, 0, "claude-fable-5"},
+		{"advisor claude-fable-5-1 messages Max", "claude-sonnet-5-5", "messages", false, true, false, false, "", 200, 2, "claude-fable-5-1"},
+		{"advisor claude-fable-5-1 messages unavailable", "claude-sonnet-5-5", "messages", false, false, false, false, "", 503, 0, "claude-fable-5-1"},
+		{"advisor claude-fable-5 messages/count_tokens Max", "claude-sonnet-5-5", "messages/count_tokens", false, true, false, false, "", 200, 2, "claude-fable-5"},
+		{"advisor claude-fable-5 messages/count_tokens unavailable", "claude-sonnet-5-5", "messages/count_tokens", false, false, false, false, "", 503, 0, "claude-fable-5"},
+		{"advisor claude-fable-5-1 messages/count_tokens Max", "claude-sonnet-5-5", "messages/count_tokens", false, true, false, false, "", 200, 2, "claude-fable-5-1"},
+		{"advisor claude-fable-5-1 messages/count_tokens unavailable", "claude-sonnet-5-5", "messages/count_tokens", false, false, false, false, "", 503, 0, "claude-fable-5-1"},
+		{"advisor fallback keeps Max policy", "claude-sonnet-5-5", "messages", false, true, true, false, "", 200, 2, "claude-fable-5-1"},
+		{"advisor fallback without Max", "claude-sonnet-5-5", "messages/count_tokens", false, false, true, false, "", 503, 0, "claude-fable-5"},
+		{"advisor policy authority unavailable", "claude-sonnet-5-5", "messages", true, true, false, false, "", 503, 0, "claude-fable-5"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			group := &service.Group{ID: 48, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard, RateMultiplier: 1, ModelTierRestrictions: map[string]string{"claude-fable-5-2": "MAX_ONLY"}}
@@ -122,6 +134,9 @@ func TestTierPolicyRealAuthHandlerSelectionAndForward(t *testing.T) {
 			if tc.name == "count fallback rule enabled after selection" {
 				group.ModelTierRestrictions = map[string]string{}
 			}
+			if tc.advisor != "" {
+				group.ModelTierRestrictions[tc.advisor] = "MAX_ONLY"
+			}
 			cached := *group
 			cached.ModelTierRestrictions = nil
 			mk := func(id int64, tier, typ string) *service.Account {
@@ -131,7 +146,11 @@ func TestTierPolicyRealAuthHandlerSelectionAndForward(t *testing.T) {
 				}
 				return a
 			}
-			pro := mk(1, "PRO", service.AccountTypeAPIKey)
+			proType := service.AccountTypeAPIKey
+			if tc.advisor != "" {
+				proType = service.AccountTypeOAuth
+			}
+			pro := mk(1, "PRO", proType)
 			if tc.name == "count fallback rule enabled after selection" {
 				delete(pro.Credentials, "model_mapping")
 			}
@@ -166,6 +185,9 @@ func TestTierPolicyRealAuthHandlerSelectionAndForward(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))}
 			}}}
+			if tc.advisor != "" {
+				upstream.responses[1] = upstream.responses[2]
+			}
 			if tc.name == "count fallback rule enabled after selection" {
 				upstream.responses[1] = func() *http.Response {
 					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"input_tokens":26}`))}
@@ -200,6 +222,9 @@ func TestTierPolicyRealAuthHandlerSelectionAndForward(t *testing.T) {
 			router.POST("/v1/chat/completions", h.ChatCompletions)
 			router.POST("/v1/responses", h.Responses)
 			body := `{"model":"` + tc.model + `","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`
+			if tc.advisor != "" {
+				body = strings.TrimSuffix(body, "}") + `,"tools":[{"name":"advisor","type":"advisor_20260301","model":"` + tc.advisor + `"}]}`
+			}
 			if tc.endpoint == "responses" {
 				body = `{"model":"` + tc.model + `","max_output_tokens":16,"input":"hello"}`
 			}

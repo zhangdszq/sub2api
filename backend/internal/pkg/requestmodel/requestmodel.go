@@ -140,6 +140,47 @@ func jsonModelCandidates(root gjson.Result) []string {
 	return out
 }
 
+// FableAdvisorModels collects Fable IDs from native Anthropic advisor declarations.
+// Other advisors do not participate in the enterprise Fable pool policy.
+// They share the executor's account, but must never become the primary model
+// used for endpoint dispatch. Ignore client tools, tool inputs and history.
+func FableAdvisorModels(body []byte) []string {
+	if !bytes.Contains(body, []byte("advisor_")) && !bytes.Contains(body, []byte(`\u`)) {
+		return nil
+	}
+	doc := TrimUTF8BOM(body)
+	if !LooksLikeJSON(doc) {
+		return nil
+	}
+	var models []string
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(doc), len(doc)))
+	root.ForEach(func(key, tools gjson.Result) bool {
+		if !strings.EqualFold(key.Str, "tools") || !tools.IsArray() {
+			return true
+		}
+		tools.ForEach(func(_, tool gjson.Result) bool {
+			if !tool.IsObject() {
+				return true
+			}
+			native := false
+			tool.ForEach(func(k, v gjson.Result) bool {
+				native = strings.EqualFold(k.Str, "type") && v.Type == gjson.String && v.Str == "advisor_20260301"
+				return !native
+			})
+			if native {
+				for _, model := range jsonModelCandidates(tool) {
+					if strings.HasPrefix(strings.ToLower(model), "claude-fable-") {
+						models = append(models, model)
+					}
+				}
+			}
+			return true
+		})
+		return true
+	})
+	return models
+}
+
 // jsonSessionModelCandidates 返回每个顶层 "session"（大小写不敏感）对象内
 // 所有键名大小写不敏感等于 "model" 的字符串值。
 func jsonSessionModelCandidates(root gjson.Result) []string {

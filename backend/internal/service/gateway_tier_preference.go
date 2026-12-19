@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 )
 
 type authenticatedTierRestrictionsKey struct{}
@@ -49,6 +50,24 @@ func requiredTier(group *Group, model string) string {
 }
 
 type tierMappedModelKey struct{}
+type tierAdvisorModelsKey struct{}
+
+// WithTierRoutingAdvisors carries Fable advisor models through scheduling,
+// group fallback and the last authoritative check before forwarding.
+func WithTierRoutingAdvisors(ctx context.Context, body []byte) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	if models := requestmodel.FableAdvisorModels(body); len(models) != 0 {
+		for _, raw := range models {
+			if canonical := canonicalAnthropicCreditModel(raw); canonical != raw {
+				models = append(models, canonical)
+			}
+		}
+		return context.WithValue(ctx, tierAdvisorModelsKey{}, models)
+	}
+	return ctx
+}
 
 // WithTierRoutingMappedModel is set by server-side channel resolution, never
 // from an unverified header.
@@ -59,21 +78,28 @@ func WithTierRoutingMappedModel(ctx context.Context, model string) context.Conte
 	return context.WithValue(ctx, tierMappedModelKey{}, model)
 }
 func requiredTierForRequest(ctx context.Context, group *Group, model string) string {
+	if group == nil || len(group.ModelTierRestrictions) == 0 {
+		return ""
+	}
 	var mapped string
+	var advisors []string
 	if ctx != nil {
 		mapped, _ = ctx.Value(tierMappedModelKey{}).(string)
+		advisors, _ = ctx.Value(tierAdvisorModelsKey{}).([]string)
 	}
 	tier := ""
-	for _, candidate := range []string{model, claude.NormalizeModelID(model), mapped, claude.NormalizeModelID(mapped)} {
-		if candidate == "" {
-			continue
-		}
-		value := requiredTier(group, candidate)
-		if value == "INVALID" {
-			return value
-		}
-		if value != "" {
-			tier = value
+	for _, candidates := range [][]string{{model, claude.NormalizeModelID(model), mapped, claude.NormalizeModelID(mapped)}, advisors} {
+		for _, candidate := range candidates {
+			if candidate == "" {
+				continue
+			}
+			value := requiredTier(group, candidate)
+			if value == "INVALID" {
+				return value
+			}
+			if value != "" {
+				tier = value
+			}
 		}
 	}
 	return tier

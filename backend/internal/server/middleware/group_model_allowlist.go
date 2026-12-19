@@ -155,7 +155,17 @@ func groupModelAllowlistModelsFromBody(c *gin.Context) ([]string, bool) {
 		return nil, false
 	}
 	requestmodel.ResetRequestBody(c.Request, body)
-	return requestmodel.FromBodyCandidates(c.FullPath(), c.GetHeader("Content-Type"), body), true
+	models := requestmodel.FromBodyCandidates(c.FullPath(), c.GetHeader("Content-Type"), body)
+	// A Fable advisor is a second model on the same Messages call. Apply both
+	// catalog and group admission without changing the actual request.
+	path := c.FullPath()
+	if len(models) > 0 && (strings.HasSuffix(path, "/messages") || strings.HasSuffix(path, "/messages/count_tokens")) {
+		if key, ok := GetAPIKeyFromContext(c); ok && key != nil && key.Group != nil &&
+			(key.Group.Platform == service.PlatformAnthropic || key.Group.Platform == service.PlatformComposite) {
+			models = append(models, requestmodel.FableAdvisorModels(body)...)
+		}
+	}
+	return models, true
 }
 
 // groupModelAllowlistModelFromParams 从路由参数提取模型名：Gemini 原生 URL 的
