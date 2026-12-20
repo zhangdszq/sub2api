@@ -17,6 +17,8 @@ import (
 // Dynamic filtering runs web search through the code execution sandbox.
 // Direct invocation changes this behavior, so require a verified tenant and
 // explicit deployment opt-in, never a client-supplied header or a tool error.
+// "all" follows verified active ZERO enterprises, including future tenants.
+// A canonical user:group pair remains available for a limited rollout.
 var directSearchScope = os.Getenv("ANYTOKEN_DIRECT_SEARCH_SCOPE")
 
 const (
@@ -27,6 +29,9 @@ const (
 func directSearchAuthorized(ctx context.Context) bool {
 	if directSearchScope == "" || !dualAnchorAuthorized(ctx) {
 		return false
+	}
+	if directSearchScope == "all" {
+		return DualAnchorAllEnterprisesEnabled()
 	}
 	id := ctx.Value(authorizedDualAnchorKey{}).(dualAnchorIdentity)
 	return id.group > 0 && directSearchScope == strconv.FormatInt(id.user, 10)+":"+strconv.FormatInt(id.group, 10)

@@ -88,7 +88,7 @@ func TestDirectSearchScope(t *testing.T) {
 	enableDirectSearchTest(t)
 	id := dualAnchorIdentity{35, 2, 48}
 	ctx := context.WithValue(context.Background(), authorizedDualAnchorKey{}, id)
-	for _, scope := range []string{"", "*", "all", "9:48", "2:49", "02:48", "2:048", "2:48 ", "2:48,3:49"} {
+	for _, scope := range []string{"", "*", "ALL", "all ", "9:48", "2:49", "02:48", "2:048", "2:48 ", "2:48,3:49"} {
 		directSearchScope = scope
 		require.False(t, directSearchAuthorized(ctx))
 	}
@@ -100,9 +100,8 @@ func TestDirectSearchScope(t *testing.T) {
 	require.False(t, directSearchAuthorized(context.WithValue(ctx, authorizedDualAnchorKey{}, dualAnchorIdentity{0, 2, 48})))
 }
 
-func captureDirectSearchEgress(t *testing.T, raw []byte, count bool) ([]byte, string) {
+func captureDirectSearchEgress(t *testing.T, raw []byte, count bool, id dualAnchorIdentity) ([]byte, string) {
 	t.Helper()
-	id := dualAnchorIdentity{35, 2, 48}
 	endpoint := "/v1/messages"
 	resp := `{"type":"message","id":"msg_test","model":"claude-sonnet-5-5","role":"assistant","content":[{"type":"text","text":"result"}],"usage":{"input_tokens":13,"output_tokens":4}}`
 	if count {
@@ -148,7 +147,7 @@ func TestDirectSearchNativeEgress(t *testing.T) {
 				if !count {
 					raw, _ = sjson.SetBytes(raw, "max_tokens", 211)
 				}
-				got, h := captureDirectSearchEgress(t, raw, count)
+				got, h := captureDirectSearchEgress(t, raw, count, dualAnchorIdentity{35, 2, 48})
 				want := ""
 				if scope == "2:48" {
 					want = "direct"
@@ -164,4 +163,43 @@ func TestDirectSearchNativeEgress(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestDirectSearchEnterpriseDefault(t *testing.T) {
+	enableDirectSearchTest(t)
+	directSearchScope = "all"
+	require.False(t, directSearchAuthorized(nil))
+	require.False(t, directSearchAuthorized(context.Background()))
+	ctx := context.WithValue(context.Background(), authorizedDualAnchorKey{}, dualAnchorIdentity{35, 2, 48})
+	for _, mode := range []string{ClaudeInjectionModeFull, ClaudeInjectionModeMicro, ClaudeInjectionModeZero} {
+		require.False(t, directSearchAuthorized(context.WithValue(ctx, trustedClaudeInjectionModeContextKey{}, mode)))
+	}
+	require.True(t, directSearchAuthorized(context.WithValue(ctx, trustedClaudeInjectionModeContextKey{}, ClaudeInjectionModeZeroDual)))
+	for _, tc := range []struct {
+		id   dualAnchorIdentity
+		want string
+	}{
+		{dualAnchorIdentity{35, 2, 48}, "direct"},
+		{dualAnchorIdentity{61, 3, 12}, "direct"},
+		{dualAnchorIdentity{9991, 901, 902}, "direct"},
+		{dualAnchorIdentity{9992, 901, 903}, "direct"},
+		{dualAnchorIdentity{9993, 901, 0}, "direct"},
+		{dualAnchorIdentity{9994, 10, 904}, ""}, // authority denies this user even with a ZERO setting
+	} {
+		for _, count := range []bool{false, true} {
+			raw := []byte(directSearchRequest)
+			if !count {
+				raw, _ = sjson.SetBytes(raw, "max_tokens", 128)
+			}
+			got, header := captureDirectSearchEgress(t, raw, count, tc.id)
+			require.Equal(t, tc.want, header)
+			require.Equal(t, tc.want, gjson.GetBytes(got, "tools.1.allowed_callers.0").String())
+			explicit, _ := sjson.SetBytes(raw, "tools.1.allowed_callers", []string{"code_execution_20260120"})
+			got, header = captureDirectSearchEgress(t, explicit, count, tc.id)
+			require.Empty(t, header)
+			require.Equal(t, "code_execution_20260120", gjson.GetBytes(got, "tools.1.allowed_callers.0").String())
+		}
+	}
+	experimentalDualAnchorConfig.allEnterprises = false
+	require.False(t, directSearchAuthorized(ctx))
 }
