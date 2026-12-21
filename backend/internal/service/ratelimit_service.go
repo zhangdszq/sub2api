@@ -368,6 +368,14 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			s.holdRelayAuth(ctx, account)
 			return true
 		}
+		// The member's ban travels back through the relay; fail this request over but keep the relay.
+		if isRelayMemberAccountFailure(statusCode, responseBody) {
+			slog.Warn("relay_member_account_failure_keeps_relay",
+				"account_id", account.ID, "status_code", statusCode,
+				"node", account.GetExtraString("anytoken_relay_node_code"),
+				"upstream_message", truncateForLog([]byte(extractUpstreamErrorMessage(responseBody)), 300))
+			return true
+		}
 	}
 	// Team 联动熔断必须先于池模式/自定义错误码/临时不可调度的各类早退；
 	// 同请求内与 fastpath 调用点的重复触发由方法内去重吸收。
