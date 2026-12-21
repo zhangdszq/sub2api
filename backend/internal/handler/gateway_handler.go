@@ -772,6 +772,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					)
 					message := cls.Message
 					if !cls.ModelNotFound {
+						if selectionSessionLimited(c, err, selectionStats, fs.LastFailoverErr == nil && !fallbackUsed) {
+							h.writeSessionLimitError(c, streamStarted)
+							return
+						}
 						message = "No available accounts: " + err.Error()
 						setNoRetryHeaderIfApplicable(c, cls.Status, streamStarted, false)
 					}
@@ -2167,11 +2171,12 @@ func (h *GatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, statu
 		flusher, ok := c.Writer.(http.Flusher)
 		if ok {
 			// SSE 错误事件固定 schema，使用 Quote 直拼可避免额外 Marshal 分配。
+			// Anthropic SDK 只把具名的 `event: error` 当作错误抛出，缺事件名的帧会被静默跳过。
 			errorCode := ""
 			if code != "" {
 				errorCode = `,"code":` + strconv.Quote(code)
 			}
-			errorEvent := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + errorCode + `,"message":` + strconv.Quote(message) + `}}` + "\n\n"
+			errorEvent := "event: error\n" + `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + errorCode + `,"message":` + strconv.Quote(message) + `}}` + "\n\n"
 			if _, err := fmt.Fprint(c.Writer, errorEvent); err != nil {
 				_ = c.Error(err)
 			}

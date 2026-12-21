@@ -223,6 +223,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		pendingSession.FinishSession(false)
 		selectionCtx := service.WithStickyRequestContext(fs.SelectionContext(c.Request.Context()), service.StickyRequestContext{AllowStandInBackSwitch: allowBackSwitch})
+		var selectionStats service.SelectionDiagnostics
+		selectionCtx = service.WithSelectionDiagnostics(selectionCtx, &selectionStats)
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectionCtx, apiKey.GroupID, selectionSessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
 		pendingSession = selection
 		if errors.Is(err, service.ErrAccountWaitQueueFull) {
@@ -242,6 +244,10 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				}
 				message := cls.Message
 				if !cls.ModelNotFound {
+					if selectionSessionLimited(c, err, selectionStats, fs.LastFailoverErr == nil) {
+						h.writeChatCompletionsSessionLimitError(c, streamStarted)
+						return
+					}
 					message = "No available accounts: " + err.Error()
 					setNoRetryHeaderIfApplicable(c, cls.Status, streamStarted, false)
 				}

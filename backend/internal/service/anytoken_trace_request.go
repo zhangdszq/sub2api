@@ -156,6 +156,15 @@ func resolveAnyTokenRelayHop(ctx context.Context, key *APIKey) bool {
 	return isAnyTokenRelayAPIKey(key)
 }
 
+// IsAnyTokenRelayHopRequest reports whether this gateway serves c as the regional
+// hop of an AnyToken relay rather than as the client's ingress gateway.
+func IsAnyTokenRelayHopRequest(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	return resolveAnyTokenRelayHop(c.Request.Context(), anyTokenAPIKeyFromGin(c))
+}
+
 func anyTokenAPIKeyFromGin(c *gin.Context) *APIKey {
 	if c == nil {
 		return nil
