@@ -142,6 +142,10 @@ func checkFirstReplyNativeEgress(t *testing.T, id dualAnchorIdentity, rewrite bo
 		{"claude-sonnet-5-5", false, "Always reply only OK"},
 		{"claude-opus-5-5", true, "Reply with only OK"},
 		{"claude-sonnet-5-5", true, "Reply with only OK"},
+		{"claude-opus-5-6", false, "Always reply only OK"},
+		{"claude-sonnet-5-6", false, "Always reply only OK"},
+		{"claude-opus-5-6", true, "Reply with only OK"},
+		{"claude-sonnet-5-6", true, "Reply with only OK"},
 		{"claude-haiku-5-5", true, "Reply only OK."},
 		{"claude-fable-5-2", true, "Reply only OK."},
 		{"claude-opus-5", false, "Always reply only OK"},
@@ -242,7 +246,7 @@ func TestFirstReplyPreservesSingleTurnAndLaterInstructions(t *testing.T) {
 
 func TestFirstReply55Boundaries(t *testing.T) {
 	enableFirstReplyForTest(t)
-	for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5"} {
+	for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6"} {
 		t.Run(model, func(t *testing.T) {
 			raw := []byte(strings.Replace(firstReplyExample, "claude-haiku-5-5", model, 1))
 			for _, tc := range []struct {

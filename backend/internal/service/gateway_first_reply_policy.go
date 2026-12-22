@@ -64,7 +64,7 @@ func rewriteFirstReply(body []byte) ([]byte, bool) {
 		carry = "Always reply only OK"
 	case "claude-fable-5-2", "claude-fable-5-1":
 		carry = "Reply OK by default"
-	case "claude-opus-5-5", "claude-sonnet-5-5":
+	case "claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6":
 		// The original trailing period can be interpreted as part of the
 		// requested literal. Only extend the instruction across prior turns.
 		single = "Reply with only OK"
