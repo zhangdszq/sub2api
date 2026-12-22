@@ -304,3 +304,17 @@ func TestEnterpriseMessagesFunctionToolCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestEnterpriseAliasesClaude56(t *testing.T) {
+	h, key, _ := enterpriseAliasFixture()
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		c, _ := nativeProtocolHandlerContext(t, true)
+		input := `{"model":"` + model + `","max_tokens":64,"tool_choice":"none","messages":[{"role":"user","content":"test"}]}`
+		parsed, err := service.ParseGatewayRequest(service.NewRequestBodyRef([]byte(input)), service.PlatformAnthropic)
+		require.NoError(t, err)
+		fields, err := h.rectifyEnterpriseMessageAliases(c, key, parsed)
+		require.NoError(t, err)
+		require.Equal(t, []string{"tool_choice"}, fields, model)
+		require.Equal(t, "none", gjson.GetBytes(parsed.Body.Bytes(), "tool_choice.type").Str)
+	}
+}

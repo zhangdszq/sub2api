@@ -32,7 +32,7 @@ func resolveMessagesTargetPlatform(c *gin.Context, key *service.APIKey) string {
 func (h *GatewayHandler) rectifyEnterpriseMessageAliases(c *gin.Context, key *service.APIKey, parsed *service.ParsedRequest) ([]string, error) {
 	if h.cfg == nil || !h.cfg.Gateway.EnterpriseMessagesAliases || h.settingService == nil || !parsed.HasAnthropicMessageAliases() ||
 		c.Request.Method != http.MethodPost || c.Request.URL.EscapedPath() != "/v1/messages" ||
-		(!claude.IsOpus55(parsed.Model) && !claude.IsSonnet55(parsed.Model)) ||
+		(!claude.IsOpus55(parsed.Model) && !claude.IsSonnet55(parsed.Model) && claude.Claude56ModelID(parsed.Model) == "") ||
 		resolveMessagesTargetPlatform(c, key) != service.PlatformAnthropic {
 		return nil, nil
 	}

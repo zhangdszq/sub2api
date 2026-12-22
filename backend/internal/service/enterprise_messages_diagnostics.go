@@ -164,7 +164,7 @@ func messagesRequestShape(body []byte) map[string]any {
 	parseRawJSONView(body).ForEach(func(k, v gjson.Result) bool {
 		switch k.Str {
 		case "model":
-			f["model"] = diagnosticEnum(v, "claude-opus-5-5", "claude-sonnet-5-5")
+			f["model"] = diagnosticEnum(v, "claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6")
 		case "max_tokens":
 			f["max_tokens"] = diagnosticCounter(v)
 		case "max_completion_tokens":

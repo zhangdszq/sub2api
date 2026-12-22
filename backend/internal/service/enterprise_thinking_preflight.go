@@ -15,7 +15,7 @@ import (
 // no change. The caller decides whether the owner has opted into repair.
 func (p *ParsedRequest) PreflightThinkingSignatures() ([]byte, int, error) {
 	switch p.Model {
-	case "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5":
+	case "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-5-6", "claude-opus-5-6":
 	default:
 		return nil, 0, nil
 	}

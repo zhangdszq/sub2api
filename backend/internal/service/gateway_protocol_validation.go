@@ -100,7 +100,7 @@ func StripEnterpriseMessagesMetadata(body []byte) []byte {
 			valid = v.Type == gjson.String && v.Str == ""
 			return valid
 		case "model":
-			valid = v.Type == gjson.String && v.Str == "claude-opus-5-5"
+			valid = v.Type == gjson.String && (v.Str == "claude-opus-5-5" || v.Str == "claude-opus-5-6")
 		case "max_tokens":
 			valid = v.Type == gjson.Number && v.Num >= 1 && v.Num <= 32000 && math.Trunc(v.Num) == v.Num
 		}

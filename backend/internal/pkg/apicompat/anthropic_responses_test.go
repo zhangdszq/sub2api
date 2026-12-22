@@ -2121,6 +2121,11 @@ func TestClaude56ResponsesAdaptiveThinking(t *testing.T) {
 		req := &ResponsesRequest{Model: model, Input: json.RawMessage(`"hello"`)}
 		out, err := ResponsesToAnthropicRequest(req)
 		require.NoError(t, err)
+		// This fork keeps native omission semantics: no effort, no injected thinking.
+		require.Nil(t, out.Thinking)
+		req.Reasoning = &ResponsesReasoning{Effort: "medium"}
+		out, err = ResponsesToAnthropicRequest(req)
+		require.NoError(t, err)
 		require.Equal(t, "adaptive", out.Thinking.Type)
 		require.Equal(t, "medium", out.OutputConfig.Effort)
 		req.Reasoning = &ResponsesReasoning{Effort: "none"}
