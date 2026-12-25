@@ -1186,25 +1186,18 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		eventName := ""
-		dataLine := ""
-		diagnosticData := make([]string, 0, 4)
+		parts := make([]string, 0, 4)
 		for _, line := range lines {
 			trimmed := strings.TrimSpace(line)
 			if strings.HasPrefix(trimmed, "event:") {
 				eventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
 				continue
 			}
-			if strings.HasPrefix(trimmed, "data:") {
-				part := strings.TrimLeft(strings.TrimPrefix(trimmed, "data:"), " \t\n\f\r")
-				if shape != nil {
-					diagnosticData = append(diagnosticData, part)
-				}
-				if dataLine == "" {
-					dataLine = part
-				}
+			if part, ok := extractAnthropicSSEDataLine(trimmed); ok {
+				parts = append(parts, part)
 			}
 		}
-
+		dataLine := strings.Join(parts, "\n")
 		if eventName == "error" {
 			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 		}
@@ -1212,10 +1205,15 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		if dataLine == "" {
 			return []string{strings.Join(lines, "\n") + "\n\n"}, "", nil, nil
 		}
-		// Keep the existing first-line forwarding and billing behavior. Only
-		// diagnostics parse the full upstream event when data spans lines.
-		if shape != nil {
-			shape.event(strings.Join(diagnosticData, "\n"))
+		shape.event(dataLine)
+		if len(parts) > 1 {
+			// The rewrite and tool-restoration paths emit a single data line.
+			// Compact without re-encoding signed strings or rounding JSON numbers.
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, []byte(dataLine)); err != nil {
+				return []string{strings.Join(lines, "\n") + "\n\n"}, dataLine, nil, nil
+			}
+			dataLine = compact.String()
 		}
 
 		if dataLine == "[DONE]" {

@@ -564,15 +564,28 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		clientModel = originalModels[0]
 	}
 
-	// Strict native streams keep the upstream event unchanged, including fields
-	// unknown to this gateway. Track complete SSE data (including multi-line JSON)
-	// only to mark a terminal upstream error and prevent a second synthetic error.
+	// A single SSE event may contain several data lines, including nested
+	// tool JSON which must never be interpreted as usage or a terminal event.
+	// The scanner limits both the byte and line count of the current event.
 	preserveProtocol := preserveAnthropicClientSemantics(ctx)
 	shape := beginMessageShape(c, account, resp, true)
 	var preservedEvent string
-	// The scanner already bounds bytes and lines per event. Retain fragments
-	// only until this event ends, including on the non-native diagnostic path.
 	preservedData := make([]string, 0, 4)
+	observeEvent := func() string {
+		data := strings.Join(preservedData, "\n")
+		clear(preservedData)
+		preservedData = preservedData[:0]
+		shape.event(data)
+		trimmed := strings.TrimSpace(data)
+		if trimmed == "[DONE]" || gjson.Valid(trimmed) {
+			observer.ObserveAnthropic([]byte(trimmed))
+			parseSSEUsagePassthrough(trimmed, usage)
+			if observeRefusalEvent(c, account, resp, trimmed) || anthropicStreamEventIsTerminal(preservedEvent, trimmed) {
+				sawTerminalEvent = true
+			}
+		}
+		return data
+	}
 	preservedStreamError := func(data string) error {
 		if !preserveProtocol {
 			return nil
@@ -596,8 +609,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
-				data := strings.Join(preservedData, "\n")
-				shape.event(data)
+				data := observeEvent()
 				if streamErr := preservedStreamError(data); streamErr != nil {
 					flusher.Flush()
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, streamErr
@@ -618,12 +630,11 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				// Keep any complete usage already received before a transport error.
+				if len(preservedData) > 0 {
+					observeEvent()
+				}
 				if sawTerminalEvent {
-					// A terminal delta can precede a read error without a
-					// blank line. Preserve the transport's existing result.
-					if shape != nil {
-						shape.event(strings.Join(preservedData, "\n"))
-					}
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
 				if clientDisconnected {
@@ -640,33 +651,21 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 
 			line := ev.line
-			if preserveProtocol && strings.HasPrefix(line, "event:") {
+			if strings.HasPrefix(line, "event:") {
 				preservedEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 			}
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
-				if preserveProtocol || shape != nil {
-					preservedData = append(preservedData, data)
-				}
+				preservedData = append(preservedData, data)
 				trimmed := strings.TrimSpace(data)
-				observer.ObserveAnthropic([]byte(trimmed))
-				if observeRefusalEvent(c, account, resp, trimmed) || anthropicStreamEventIsTerminal("", trimmed) {
-					sawTerminalEvent = true
-				}
 				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
-				parseSSEUsagePassthrough(data, usage)
-			} else {
-				trimmed := strings.TrimSpace(line)
-				if strings.HasPrefix(trimmed, "event:") && anthropicStreamEventIsTerminal(strings.TrimSpace(strings.TrimPrefix(trimmed, "event:")), "") {
-					sawTerminalEvent = true
-				}
-			}
-
-			if data, ok := extractAnthropicSSEDataLine(line); ok && clientModel != "" && gjson.Get(data, "type").String() == "message_start" && gjson.Get(data, "message.model").Exists() {
-				if rewritten, err := sjson.Set(data, "message.model", clientModel); err == nil {
-					line = "data: " + rewritten
+				// Never patch a JSON fragment or a nested message in tool input.
+				if clientModel != "" && len(preservedData) == 1 && gjson.Valid(data) && gjson.Get(data, "type").String() == "message_start" && gjson.Get(data, "message.model").Exists() {
+					if rewritten, err := sjson.Set(data, "message.model", clientModel); err == nil {
+						line = "data: " + rewritten
+					}
 				}
 			}
 
@@ -689,23 +688,8 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				}
 			}
 
-			if line == "" && (preserveProtocol || shape != nil) {
-				data := strings.Join(preservedData, "\n")
-				shape.event(data)
-				multiline := len(preservedData) > 1
-				clear(preservedData)
-				preservedData = preservedData[:0]
-				if !preserveProtocol {
-					continue
-				}
-				observer.ObserveAnthropic([]byte(data))
-				if multiline {
-					// Single-line usage was already recorded on arrival.
-					parseSSEUsagePassthrough(data, usage)
-				}
-				if (multiline && observeRefusalEvent(c, account, resp, data)) || anthropicStreamEventIsTerminal(preservedEvent, data) {
-					sawTerminalEvent = true
-				}
+			if line == "" {
+				data := observeEvent()
 				if streamErr := preservedStreamError(data); streamErr != nil {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, streamErr
 				}
@@ -716,6 +700,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
 			if time.Since(lastRead) < streamInterval {
 				continue
+			}
+			if len(preservedData) > 0 {
+				observeEvent()
 			}
 			if clientDisconnected {
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
