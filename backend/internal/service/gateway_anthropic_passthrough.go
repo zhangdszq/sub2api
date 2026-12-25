@@ -571,6 +571,27 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	shape := beginMessageShape(c, account, resp, true)
 	var preservedEvent string
 	preservedData := make([]string, 0, 4)
+	writeLine := func(line string) {
+		if !clientDisconnected {
+			restored := reverseToolNamesIfPresentString(c, line)
+			if _, err := io.WriteString(w, restored); err != nil {
+				clientDisconnected = true
+				logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+			} else if _, err := io.WriteString(w, "\n"); err != nil {
+				clientDisconnected = true
+				logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+			} else if line == "" {
+				// 按 SSE 事件边界刷出，减少每行 flush 带来的 syscall 开销。
+				flusher.Flush()
+				lastDataAt = time.Now()
+				resetKeepaliveTimer()
+				inPartialEvent = false
+			} else {
+				inPartialEvent = true
+			}
+		}
+	}
+	var mappedLines []string
 	observeEvent := func() string {
 		data := strings.Join(preservedData, "\n")
 		clear(preservedData)
@@ -583,6 +604,14 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			if observeRefusalEvent(c, account, resp, trimmed) || anthropicStreamEventIsTerminal(preservedEvent, trimmed) {
 				sawTerminalEvent = true
 			}
+		}
+		if len(mappedLines) > 0 {
+			restoreAnthropicSSEModel(mappedLines, data, clientModel)
+			for _, line := range mappedLines {
+				writeLine(line)
+			}
+			clear(mappedLines)
+			mappedLines = mappedLines[:0]
 		}
 		return data
 	}
@@ -661,35 +690,19 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
-				// Never patch a JSON fragment or a nested message in tool input.
-				if clientModel != "" && len(preservedData) == 1 && gjson.Valid(data) && gjson.Get(data, "type").String() == "message_start" && gjson.Get(data, "message.model").Exists() {
-					if rewritten, err := sjson.Set(data, "message.model", clientModel); err == nil {
-						line = "data: " + rewritten
-					}
-				}
 			}
-
-			if !clientDisconnected {
-				restored := reverseToolNamesIfPresentString(c, line)
-				if _, err := io.WriteString(w, restored); err != nil {
-					clientDisconnected = true
-					logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
-				} else if _, err := io.WriteString(w, "\n"); err != nil {
-					clientDisconnected = true
-					logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
-				} else if line == "" {
-					// 按 SSE 事件边界刷出，减少每行 flush 带来的 syscall 开销。
-					flusher.Flush()
-					lastDataAt = time.Now()
-					resetKeepaliveTimer()
-					inPartialEvent = false
-				} else {
+			if line != "" {
+				if clientModel != "" && len(preservedData) != 0 {
+					// Hold only the current mapped event, including interleaved
+					// comments. Don't insert keepalives between data fragments.
+					mappedLines = append(mappedLines, line)
 					inPartialEvent = true
+				} else {
+					writeLine(line)
 				}
-			}
-
-			if line == "" {
+			} else {
 				data := observeEvent()
+				writeLine("")
 				if streamErr := preservedStreamError(data); streamErr != nil {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, streamErr
 				}
@@ -734,6 +747,36 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			lastDataAt = time.Now()
 			resetKeepaliveTimer()
 		}
+	}
+}
+
+// Only replace the model value in a complete message_start. Its JSON string
+// cannot span physical lines, so framing, comments and other fields stay intact.
+func restoreAnthropicSSEModel(lines []string, data, model string) {
+	if !gjson.Valid(data) || gjson.Get(data, "type").String() != "message_start" {
+		return
+	}
+	value := gjson.Get(data, "message.model")
+	if value.Type != gjson.String || value.Str == model {
+		return
+	}
+	offset := value.Index
+	for i, line := range lines {
+		part, ok := extractAnthropicSSEDataLine(line)
+		if !ok {
+			continue
+		}
+		if offset >= len(part) {
+			offset -= len(part) + 1 // newline inserted by strings.Join
+			continue
+		}
+		if offset < 0 || !strings.HasPrefix(part[offset:], value.Raw) {
+			return
+		}
+		at := len(line) - len(part) + offset
+		quoted, _ := json.Marshal(model)
+		lines[i] = line[:at] + string(quoted) + line[at+len(value.Raw):]
+		return
 	}
 }
 

@@ -118,3 +118,25 @@ func TestMessagesEventIntegrity(t *testing.T) {
 		})
 	}
 }
+
+func TestMessagesMultiLineModelAlias(t *testing.T) {
+	const start = "event: message_start\nid: test\ndata: {\"type\":\"message_start\",\"message\":{"
+	const field = "\"model\":\"upstream\","
+	const end = "\"usage\":{\"input_tokens\":10}}}\n\n"
+	const nested = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"input\":\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"upstream\"}}\ndata: }}\n\n"
+	const stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	for _, raw := range []string{
+		start + field + end,
+		start + field + "\ndata: " + end,
+		start + "\n: keep this comment\ndata:\t  " + field + end,
+	} {
+		ctx, c, rec := protocolResponseContext(t)
+		resp := protocolFixtureResponse(200, "text/event-stream", raw+nested+stop)
+		svc := newStreamingResponseTestGatewayService()
+		result, err := svc.handleStreamingResponse(ctx, resp, c, &Account{ID: 1}, time.Now(), "client-alias", "upstream", false)
+		require.NoError(t, err)
+		require.Equal(t, 10, result.usage.InputTokens)
+		require.Equal(t, strings.Replace(raw, "upstream", "client-alias", 1)+nested+stop, rec.Body.String())
+		require.Equal(t, "upstream", observedUpstreamResponseModel(c))
+	}
+}
