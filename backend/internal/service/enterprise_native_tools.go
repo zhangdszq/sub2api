@@ -178,7 +178,8 @@ func nativeToolOutcome(tool string, content gjson.Result) string {
 	}
 	switch tool {
 	case "bash_code_execution", "code_execution":
-		if t == tool+"_result" {
+		// Programmatic search can encrypt stdout while preserving the exit code.
+		if t == tool+"_result" || (tool == "code_execution" && t == "encrypted_code_execution_result") {
 			rc := content.Get("return_code")
 			if rc.Type == gjson.Number {
 				if n, err := strconv.ParseInt(rc.Raw, 10, 32); err == nil {

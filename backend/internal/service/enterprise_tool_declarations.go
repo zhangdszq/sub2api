@@ -8,6 +8,10 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// Match the diagnostic request array budget. The smaller response ID
+// tracking limit does not apply to unrelated custom tools on the request.
+const maxToolDeclarations = 1024
+
 // A search or fetch can produce an execution error even without an explicit
 // execution tool. Describe only what this hop sent. The declarations do not
 // prove why a tool ran or what was declared in an earlier turn.
@@ -49,7 +53,7 @@ func inspectNativeToolDeclarations(wire []byte) nativeToolDeclarations {
 	n := 0
 	tools.ForEach(func(_, tool gjson.Result) bool {
 		n++
-		if n > maxObservedNativeTools || !d.observe(tool) {
+		if n > maxToolDeclarations || !d.observe(tool) {
 			d = unknown
 			return false
 		}
@@ -107,16 +111,40 @@ func (d *nativeToolDeclarations) observe(tool gjson.Result) bool {
 	if !callers.Exists() {
 		return true
 	}
-	if !callers.IsArray() || callers.Get("1").Exists() {
+	if !callers.IsArray() {
 		return false
 	}
-	switch callers.Get("0").Str {
-	case "direct":
-		*slot += ".direct"
-	case "code_execution_20250825", "code_execution_20260120", "code_execution_20260521":
-		*slot += ".programmatic"
-	default:
+	// The wire can permit both direct and programmatic invocation. Only
+	// retain the set of modes, never a caller string from the request.
+	var direct, programmatic bool
+	seen := make(map[string]bool, 4)
+	valid = true
+	callers.ForEach(func(_, caller gjson.Result) bool {
+		if seen[caller.Str] {
+			valid = false
+			return false
+		}
+		switch caller.Str {
+		case "direct":
+			direct = true
+		case "code_execution_20250825", "code_execution_20260120", "code_execution_20260521":
+			programmatic = true
+		default:
+			valid = false
+			return false
+		}
+		seen[caller.Str] = true
+		return true
+	})
+	switch {
+	case !valid || (!direct && !programmatic):
 		return false
+	case direct && programmatic:
+		*slot += ".mixed"
+	case direct:
+		*slot += ".direct"
+	default:
+		*slot += ".programmatic"
 	}
 	return true
 }
