@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -40,27 +41,83 @@ func TestMessagesSignedSearchContinuation(t *testing.T) {
 	}
 }
 
-func TestMessagesPartialStreamAccounting(t *testing.T) {
+func TestMessagesStreamBoundary(t *testing.T) {
 	const start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n"
-	for _, tc := range []struct {
-		name, tail string
-		output     int
-	}{
-		{"complete usage before EOF", "event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: \"usage\":{\"output_tokens\":17}}\n", 17},
-		{"truncated usage", "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":17", 0},
-		{"nested stop", "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"input\":\ndata: {\"type\":\"message_stop\"}\ndata: }}\n\n", 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, c, rec := protocolResponseContext(t)
-			svc := newStreamingResponseTestGatewayService()
-			resp := protocolFixtureResponse(200, "text/event-stream", start+tc.tail)
-			result, err := svc.handleStreamingResponse(ctx, resp, c, &Account{ID: 1}, time.Now(), "model", "model", true)
-			require.ErrorContains(t, err, "missing terminal event")
-			require.Equal(t, 7, result.usage.InputTokens)
-			require.Equal(t, tc.output, result.usage.OutputTokens)
-			require.Contains(t, rec.Body.String(), start)
-		})
+	const usage = "event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: \"usage\":{\"output_tokens\":17}}\n"
+	const truncated = "event: message_delta\ndata: {\"type\":\"message_delta\",\ndata: \"usage\":{\"output_tokens\":17\n"
+	const ping = "event: ping\ndata:\ndata:  \n\n"
+	for _, mode := range []string{"native", "compat", "passthrough"} {
+		for _, tc := range []struct {
+			name, stream, end, wantErr string
+			output                     int
+		}{
+			{"empty stop", ping + "event: message_stop\n\n", "", "", 0},
+			{"empty stop data", ping + "event: message_stop\ndata:\n\n", "", "", 0},
+			{"complete usage", start + usage, "", "missing terminal event", 17},
+			{"truncated usage", start + truncated, "", "missing terminal event", 0},
+			{"complete reset", start + usage, "reset", "stream read error", 17},
+			{"truncated reset", start + truncated, "reset", "stream read error", 0},
+			{"complete timeout", start + usage, "timeout", "stream data interval timeout", 17},
+			{"truncated timeout", start + truncated, "timeout", "stream data interval timeout", 0},
+			{"nested refusal", start + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"input\":\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\ndata: }}\n\n", "", "missing terminal event", 0},
+			{"stop reset", start + "event: message_stop\n", "reset", "", 0},
+		} {
+			// Compat has not emitted the unterminated stop header to the client.
+			if mode == "compat" && tc.name == "stop reset" {
+				tc.wantErr = "stream read error"
+			}
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				ctx, c, rec := protocolResponseContext(t)
+				t.Parallel()
+				if mode != "native" {
+					ctx = context.Background()
+					c.Request = c.Request.WithContext(ctx)
+				}
+				svc := newStreamingResponseTestGatewayService()
+				resp := protocolFixtureResponse(200, "text/event-stream", tc.stream)
+				switch tc.end {
+				case "reset":
+					resp.Body = io.NopCloser(io.MultiReader(resp.Body, iotest.ErrReader(io.ErrUnexpectedEOF)))
+				case "timeout":
+					svc.cfg.Gateway.StreamDataIntervalTimeout = 1
+					pr, pw := io.Pipe()
+					defer pr.Close()
+					defer pw.Close()
+					resp.Body = io.NopCloser(io.MultiReader(resp.Body, pr))
+				}
+				var r *streamingResult
+				var err error
+				if mode == "passthrough" {
+					r, err = svc.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, &Account{ID: 1}, time.Now(), "model")
+				} else {
+					r, err = svc.handleStreamingResponse(ctx, resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
+				}
+				if tc.wantErr == "" {
+					require.NoError(t, err)
+					require.NotContains(t, rec.Body.String(), "stream_read_error")
+				} else {
+					require.ErrorContains(t, err, tc.wantErr)
+				}
+				require.NotNil(t, r)
+				if strings.HasPrefix(tc.stream, ping) {
+					require.Nil(t, r.firstTokenMs)
+				} else {
+					require.Equal(t, 7, r.usage.InputTokens)
+				}
+				require.Equal(t, tc.output, r.usage.OutputTokens)
+			})
+		}
 	}
+}
+
+func TestMessagesCompatToolName(t *testing.T) {
+	c, rec, _ := newToolNameSplitContext(t)
+	const stream = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\ndata: \"delta\":{\"type\":\"text_delta\",\"text\":\"analyze_rea01 done\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	resp := protocolFixtureResponse(200, "text/event-stream", stream)
+	_, err := newStreamingResponseTestGatewayService().handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model", "model", true)
+	require.NoError(t, err)
+	require.Contains(t, rec.Body.String(), "read done")
+	require.NotContains(t, rec.Body.String(), toolNameSplitFake)
 }
 
 func TestMessagesEventIntegrity(t *testing.T) {
@@ -125,18 +182,38 @@ func TestMessagesMultiLineModelAlias(t *testing.T) {
 	const end = "\"usage\":{\"input_tokens\":10}}}\n\n"
 	const nested = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"input\":\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"upstream\"}}\ndata: }}\n\n"
 	const stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-	for _, raw := range []string{
-		start + field + end,
-		start + field + "\ndata: " + end,
-		start + "\n: keep this comment\ndata:\t  " + field + end,
-	} {
-		ctx, c, rec := protocolResponseContext(t)
-		resp := protocolFixtureResponse(200, "text/event-stream", raw+nested+stop)
-		svc := newStreamingResponseTestGatewayService()
-		result, err := svc.handleStreamingResponse(ctx, resp, c, &Account{ID: 1}, time.Now(), "client-alias", "upstream", false)
-		require.NoError(t, err)
-		require.Equal(t, 10, result.usage.InputTokens)
-		require.Equal(t, strings.Replace(raw, "upstream", "client-alias", 1)+nested+stop, rec.Body.String())
-		require.Equal(t, "upstream", observedUpstreamResponseModel(c))
+	for _, mode := range []string{"native", "compat", "passthrough"} {
+		for _, raw := range []string{
+			start + field + end,
+			start + field + "\ndata: " + end,
+			start + "\n: keep this comment\ndata:\t  " + field + end,
+		} {
+			ctx, c, rec := protocolResponseContext(t)
+			if mode != "native" {
+				ctx = context.Background()
+				if mode == "passthrough" {
+					ctx = WithCompositeRouteDecision(ctx, CompositeRouteDecision{Matched: true, PublicModel: "client-alias", UpstreamModel: "upstream"})
+				}
+				c.Request = c.Request.WithContext(ctx)
+			}
+			resp := protocolFixtureResponse(200, "text/event-stream", raw+nested+stop)
+			svc := newStreamingResponseTestGatewayService()
+			var result *streamingResult
+			var err error
+			if mode == "passthrough" {
+				result, err = svc.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, &Account{ID: 1}, time.Now(), "upstream")
+			} else {
+				result, err = svc.handleStreamingResponse(ctx, resp, c, &Account{ID: 1}, time.Now(), "client-alias", "upstream", false)
+			}
+			require.NoError(t, err)
+			require.Equal(t, 10, result.usage.InputTokens)
+			if mode == "compat" {
+				require.Equal(t, 1, strings.Count(rec.Body.String(), "client-alias"))
+				require.Equal(t, 1, strings.Count(rec.Body.String(), "upstream"))
+			} else {
+				require.Equal(t, strings.Replace(raw, "upstream", "client-alias", 1)+nested+stop, rec.Body.String())
+			}
+			require.Equal(t, "upstream", observedUpstreamResponseModel(c))
+		}
 	}
 }

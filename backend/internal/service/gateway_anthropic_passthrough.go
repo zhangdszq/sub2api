@@ -598,10 +598,13 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		preservedData = preservedData[:0]
 		shape.event(data)
 		trimmed := strings.TrimSpace(data)
+		if anthropicStreamEventIsTerminal(preservedEvent, "") {
+			sawTerminalEvent = true
+		}
 		if trimmed == "[DONE]" || gjson.Valid(trimmed) {
 			observer.ObserveAnthropic([]byte(trimmed))
 			parseSSEUsagePassthrough(trimmed, usage)
-			if observeRefusalEvent(c, account, resp, trimmed) || anthropicStreamEventIsTerminal(preservedEvent, trimmed) {
+			if observeRefusalEvent(c, account, resp, trimmed) || anthropicStreamEventIsTerminal("", trimmed) {
 				sawTerminalEvent = true
 			}
 		}
@@ -660,7 +663,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 			if ev.err != nil {
 				// Keep any complete usage already received before a transport error.
-				if len(preservedData) > 0 {
+				if len(preservedData) > 0 || preservedEvent != "" {
 					observeEvent()
 				}
 				if sawTerminalEvent {
@@ -714,7 +717,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			if time.Since(lastRead) < streamInterval {
 				continue
 			}
-			if len(preservedData) > 0 {
+			if len(preservedData) > 0 || preservedEvent != "" {
 				observeEvent()
 			}
 			if clientDisconnected {

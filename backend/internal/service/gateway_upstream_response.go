@@ -1202,11 +1202,15 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 		}
 
+		if anthropicStreamEventIsTerminal(eventName, "") {
+			sawTerminalEvent = true
+		}
+		dataLine = strings.TrimSpace(dataLine)
 		if dataLine == "" {
 			return []string{strings.Join(lines, "\n") + "\n\n"}, "", nil, nil
 		}
 		shape.event(dataLine)
-		if len(parts) > 1 {
+		if len(parts) > 1 && dataLine != "[DONE]" {
 			// The rewrite and tool-restoration paths emit a single data line.
 			// Compact without re-encoding signed strings or rounding JSON numbers.
 			var compact bytes.Buffer
@@ -1416,6 +1420,34 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		flusher.Flush()
 	}
 
+	// On disconnect a complete usage payload may lack just the SSE delimiter.
+	// Reuse the normal cache/usage logic without sending a partial frame or
+	// treating an undelivered event as successful completion.
+	observePendingUsage := func() {
+		if len(pendingEventLines) == 0 {
+			return
+		}
+		var parts []string
+		for _, line := range pendingEventLines {
+			if part, ok := extractAnthropicSSEDataLine(strings.TrimSpace(line)); ok {
+				parts = append(parts, part)
+			}
+		}
+		data := strings.Join(parts, "\n")
+		if !gjson.Valid(data) {
+			return
+		}
+		switch gjson.Get(data, "type").String() {
+		case "message_start", "message_delta":
+			terminal := sawTerminalEvent
+			_, _, patch, _ := processSSEEvent(pendingEventLines)
+			sawTerminalEvent = terminal
+			if patch != nil {
+				mergeSSEUsagePatch(usage, patch)
+			}
+		}
+	}
+
 	markDisconnected := func() {
 		clientDisconnected = true
 		logger.LegacyPrintf("service.gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
@@ -1466,6 +1498,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
+				observePendingUsage()
 				// 上游完成，返回结果
 				flushCarry()
 				if !sawTerminalEvent {
@@ -1474,6 +1507,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				observePendingUsage()
 				if sawTerminalEvent {
 					flushCarry()
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
@@ -1596,6 +1630,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if time.Since(lastRead) < streamInterval {
 				continue
 			}
+			observePendingUsage()
 			if clientDisconnected {
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
 			}
@@ -1651,19 +1686,19 @@ func (s *GatewayService) parseSSEUsage(data string, usage *ClaudeUsage) {
 }
 
 type sseUsagePatch struct {
-	iterations               *anthropicStreamIterationSnapshot
-	promptTokens             int
-	promptCacheMissTokens    *int
-	inputTokens              int
-	hasInputTokens           bool
-	outputTokens             int
-	hasOutputTokens          bool
-	cacheCreationInputTokens int
-	hasCacheCreationInput    bool
-	cacheReadInputTokens     int
-	hasCacheReadInput        bool
-	cacheCreation5mTokens    int
-	hasCacheCreation5m       bool
+	iterations                    *anthropicStreamIterationSnapshot
+	promptTokens                  int
+	promptCacheMissTokens         *int
+	inputTokens                   int
+	hasInputTokens                bool
+	outputTokens                  int
+	hasOutputTokens               bool
+	cacheCreationInputTokens      int
+	hasCacheCreationInput         bool
+	cacheReadInputTokens          int
+	hasCacheReadInput             bool
+	cacheCreation5mTokens         int
+	hasCacheCreation5m            bool
 	cacheCreation1hTokens         int
 	hasCacheCreation1h            bool
 	upstreamCacheCreation1hTokens int
