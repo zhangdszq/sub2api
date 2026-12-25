@@ -183,6 +183,8 @@ func TestEnterpriseNativeToolContinuation(t *testing.T) {
 	}{
 		{"pending", a + "," + u, true},
 		{"assistant_tail", a, true},
+		{"chained", `{"role":"assistant","content":[` + strings.Replace(result, "srv_1", "srv_0", 1) + "," + call + `]}` + "," + u, true},
+		{"reused", `{"role":"assistant","content":[` + result + "," + call + `]}` + "," + u, false},
 		{"stale", a + "," + u + "," + u, false},
 		{"wrong_name", strings.Replace(a, "web_search", "code_execution", 1) + "," + u, false},
 		{"wrong_id", strings.Replace(a, "srv_1", "srv_2", 1) + "," + u, false},

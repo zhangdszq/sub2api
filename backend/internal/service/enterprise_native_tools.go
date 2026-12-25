@@ -127,8 +127,16 @@ func (o *nativeToolObservations) correlateContinuation(wire []byte) {
 		return true
 	})
 	p := prior.nativeTools
-	if p == nil || p.unmatched != 0 || p.truncated {
+	if p == nil || p.truncated || p.unmatched != len(p.unpaired) {
 		return
+	}
+	// A turn can finish a call from an earlier turn and start another.
+	// An older result only makes the history ambiguous if its ID was
+	// reused by a call in this turn. Never count the older result here.
+	for _, earlier := range p.unpaired {
+		if _, reused := p.calls[earlier.key]; reused {
+			return
+		}
 	}
 	for _, result := range o.unpaired {
 		if _, sameResponse := o.calls[result.key]; sameResponse || p.calls[result.key] != result.name {
