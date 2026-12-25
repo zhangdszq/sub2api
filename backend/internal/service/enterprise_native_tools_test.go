@@ -4,16 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"testing"
 )
 
 func TestEnterpriseNativeToolOutcomes(t *testing.T) {
@@ -36,6 +37,9 @@ func TestEnterpriseNativeToolOutcomes(t *testing.T) {
 		{"bash_code_execution", `{"type":"bash_code_execution_result","return_code":0}`, "exit_zero"},
 		{"bash_code_execution", `{"type":"bash_code_execution_tool_result_error","error_code":"too_many_requests"}`, "too_many_requests"},
 		{"text_editor_code_execution", `{"type":"text_editor_code_execution_view_result","content":"PRIVATE"}`, "editor_result"},
+		{"bash_code_execution", `{"type":"bash_code_execution_tool_result_error","error_code":"execution_time_exceeded"}`, "execution_time_exceeded"},
+		{"bash_code_execution", `{"type":"bash_code_execution_tool_result_error","error_code":"output_file_too_large"}`, "output_file_too_large"},
+		{"text_editor_code_execution", `{"type":"text_editor_code_execution_tool_result_error","error_code":"file_not_found"}`, "file_not_found"},
 		{"advisor", `{"type":"advisor_redacted_result","encrypted_content":"PRIVATE"}`, "advisor_result"},
 		{"advisor", `{"type":"advisor_tool_result_error","error_code":"unavailable"}`, "unavailable"},
 	} {
@@ -86,15 +90,36 @@ func TestEnterpriseNativeToolForward(t *testing.T) {
 		`{"type":"bash_code_execution_tool_result","tool_use_id":"srv_PRIVATE_e","content":{"type":"bash_code_execution_tool_result_error","error_code":"too_many_requests"}}`,
 		`{"type":"text","text":"PRIVATE"}`,
 	}
-	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stream_%v", stream), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		stream, passthrough, explicit bool
+	}{
+		{"json", false, false, false},
+		{"sse", true, false, false},
+		{"explicit_json", false, false, true},
+		{"explicit_sse", true, false, true},
+		{"apikey_json", false, true, true},
+		{"apikey_sse", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := tc.stream
+			wantSearch, wantExec := "web_search_20260209", "absent"
+			content := blocks
 			body := fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":256,"stream":%t,"messages":[{"role":"user","content":"PRIVATE"}],"tools":[{"type":"web_search_20260209","name":"web_search"}]}`, stream)
+			if tc.explicit {
+				wantSearch, wantExec = "absent", "code_execution_20250825"
+				body = strings.Replace(body, `"web_search_20260209","name":"web_search"`, `"code_execution_20250825","name":"code_execution"`, 1)
+				content = blocks[2:]
+			}
 			typ := "application/json"
-			raw := `{"type":"message","model":"claude-opus-5-5","content":[` + strings.Join(blocks, ",") + `],"stop_reason":"end_turn","usage":{"input_tokens":23,"output_tokens":61}}`
+			raw := `{"type":"message","model":"claude-opus-5-5","content":[` + strings.Join(content, ",") + `],"stop_reason":"end_turn","usage":{"input_tokens":23,"output_tokens":61}}`
 			if stream {
 				typ = "text/event-stream"
 				raw = "event: message_start\ndata: " + `{"type":"message_start","message":{"type":"message","content":[],"usage":{"input_tokens":23}}}` + "\n\n"
-				for i, b := range blocks {
+				for i, b := range content {
+					if tc.explicit {
+						b = strings.Replace(b, `,"content":`, ",\ndata: \"content\":", 1)
+					}
 					raw += fmt.Sprintf("event: content_block_start\ndata: "+`{"type":"content_block_start","index":%d,"content_block":%s}`+"\n\nevent: content_block_stop\ndata: "+`{"type":"content_block_stop","index":%d}`+"\n\n", i, b, i)
 				}
 				raw += "event: message_delta\ndata: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":61}}` + "\n\nevent: message_stop\ndata: " + `{"type":"message_stop"}` + "\n\n"
@@ -103,6 +128,11 @@ func TestEnterpriseNativeToolForward(t *testing.T) {
 				return protocolFixtureResponse(200, typ, raw), nil
 			}}
 			svc, account := newProtocolFixtureService(t, u)
+			if tc.passthrough {
+				account.Type = AccountTypeAPIKey
+				account.Credentials = map[string]any{"api_key": "PRIVATE"}
+				account.Extra = map[string]any{"anthropic_passthrough": true}
+			}
 			core, logs := observer.New(zap.InfoLevel)
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
@@ -116,6 +146,7 @@ func TestEnterpriseNativeToolForward(t *testing.T) {
 			require.NoError(t, err)
 			finish()
 			require.Len(t, u.bodies, 1)
+			require.JSONEq(t, gjson.Get(body, "tools").Raw, gjson.GetBytes(u.bodies[0], "tools").Raw)
 			require.Equal(t, 200, rec.Code)
 			require.Equal(t, raw, rec.Body.String())
 			require.Equal(t, 23, res.Usage.InputTokens)
@@ -124,15 +155,19 @@ func TestEnterpriseNativeToolForward(t *testing.T) {
 			require.Len(t, events, 1)
 			fields := events[0].ContextMap()
 			require.EqualValues(t, 1, fields["server_tool_rate_limited"])
-			require.Equal(t, "web_search_20260209", fields["server_tool_search_declaration"])
+			require.Equal(t, wantSearch, fields["server_tool_search_declaration"])
 			require.Equal(t, "absent", fields["server_tool_fetch_declaration"])
-			require.Equal(t, "absent", fields["server_tool_execution_declaration"])
+			require.Equal(t, wantExec, fields["server_tool_execution_declaration"])
 			require.EqualValues(t, 0, fields["server_tool_pending"])
 			require.EqualValues(t, 0, fields["server_tool_unmatched"])
 			encoded, err := json.Marshal(fields)
 			require.NoError(t, err)
 			require.NotContains(t, string(encoded), "PRIVATE")
-			require.JSONEq(t, `["web_search.results","bash_code_execution.too_many_requests"]`, gjson.GetBytes(encoded, "server_tool_outcomes").Raw)
+			want := `["web_search.results","bash_code_execution.too_many_requests"]`
+			if tc.explicit {
+				want = `["bash_code_execution.too_many_requests"]`
+			}
+			require.JSONEq(t, want, gjson.GetBytes(encoded, "server_tool_outcomes").Raw)
 		})
 	}
 }

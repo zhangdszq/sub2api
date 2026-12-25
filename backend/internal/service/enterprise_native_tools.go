@@ -158,7 +158,8 @@ func nativeToolOutcome(tool string, content gjson.Result) string {
 	t := content.Get("type").Str
 	if t == tool+"_tool_result_error" {
 		v := content.Get("error_code")
-		code := diagnosticEnum(v, "too_many_requests", "max_uses_exceeded", "invalid_tool_input", "unavailable")
+		code := diagnosticEnum(v, "too_many_requests", "max_uses_exceeded", "invalid_tool_input", "unavailable",
+			"execution_time_exceeded", "output_file_too_large", "file_not_found")
 		if v.Type == gjson.String && code != "other" {
 			return code
 		}
