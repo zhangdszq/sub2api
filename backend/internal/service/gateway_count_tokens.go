@@ -94,6 +94,29 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		}
 	}
 
+	// The count endpoint rejects even explicit generation defaults. Only remove
+	// them after validating the original fields. Keep all other input and beta
+	// fields intact, including for clients using native protocol preservation.
+	if requestPolicy.allowClaude56Defaults && account != nil && account.Platform == PlatformAnthropic {
+		body := parsed.Body.Bytes()
+		changed := false
+		for _, field := range []string{"temperature", "top_p", "top_k"} {
+			if gjson.GetBytes(body, field).Exists() {
+				if next, ok := deleteJSONPathBytes(body, field); ok {
+					body, changed = next, true
+				}
+			}
+		}
+		if changed {
+			forward, err := parsed.CloneForBody(body)
+			if err != nil {
+				return fmt.Errorf("prepare count_tokens input: %w", err)
+			}
+			forward.Model, forward.OnUpstreamAccepted = parsed.Model, parsed.OnUpstreamAccepted
+			parsed = forward
+		}
+	}
+
 	if account != nil && account.IsAnthropicAPIKeyPassthroughEnabled() {
 		passthroughBody := parsed.Body.Bytes()
 		passthroughModel := parsed.Model

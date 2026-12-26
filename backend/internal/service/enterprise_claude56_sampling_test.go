@@ -35,6 +35,8 @@ func TestEnterpriseClaude56SamplingForward(t *testing.T) {
 		{"other_model", messages, "claude-sonnet-5-5", `"temperature":null`, true, false},
 		{"stream", messages, "claude-opus-5-6", `"stream":true,"temperature":1`, true, true},
 		{"count", count, "claude-opus-5-6", `"temperature":1`, true, true},
+		{"count_top_p", count, "claude-sonnet-5-6", `"top_p":0.99`, true, true},
+		{"count_nulls", count, "claude-opus-5-6", `"temperature":null,"top_p":0.99,"top_k":null`, true, true},
 		{"chat", chat, "claude-sonnet-5-6", `"temperature":1`, true, true},
 		{"responses", responses, "claude-opus-5-6", `"top_p":0.99`, true, true},
 		{"non_default", messages, "claude-opus-5-6", `"temperature":0.7`, true, false},
@@ -90,6 +92,7 @@ func TestEnterpriseClaude56SamplingForward(t *testing.T) {
 				require.NoError(t, parseErr)
 				if tc.path == count {
 					err = svc.ForwardCountTokens(ctx, c, account, parsed)
+					require.Equal(t, raw, string(parsed.Body.Bytes()), "preserve original request on failover")
 				} else {
 					result, err = svc.Forward(ctx, c, account, parsed)
 				}
@@ -108,6 +111,10 @@ func TestEnterpriseClaude56SamplingForward(t *testing.T) {
 			if tc.path == count {
 				require.JSONEq(t, `{"input_tokens":12}`, rec.Body.String())
 				require.False(t, gjson.GetBytes(sent, "system").Exists())
+				require.JSONEq(t, gjson.GetBytes(body, "messages").Raw, gjson.GetBytes(sent, "messages").Raw)
+				for _, field := range []string{"temperature", "top_p", "top_k"} {
+					require.False(t, gjson.GetBytes(sent, field).Exists(), "count_tokens rejects generation field %s", field)
+				}
 				return
 			}
 			require.Equal(t, int64(137), gjson.GetBytes(sent, "max_tokens").Int())
