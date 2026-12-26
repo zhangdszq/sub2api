@@ -145,6 +145,9 @@ func (d *messagesDiagnostic) logResponseShape(c *gin.Context) {
 		zap.Int("tool_calls", s.toolCalls), zap.Int("server_tool_calls", s.serverTools),
 		zap.Bool("shape_invalid", s.invalid),
 	}
+	if d.samplingDefault != "" {
+		fields = append(fields, zap.String("claude56_sampling_default", d.samplingDefault))
+	}
 	if o := s.nativeTools; o != nil {
 		fields = append(fields, zap.Strings("server_tool_outcomes", o.outcomes),
 			zap.Strings("server_tool_continuation_outcomes", o.continued),

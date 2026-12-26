@@ -800,17 +800,58 @@ func isClaude55SignedThinkingModel(model string) bool {
 	return claude.PreservesThinkingSignatures(model)
 }
 
+// Sub2API #9630: under the 2023-06-01 API, 5.6 accepts one explicit
+// sampling default. Never drop or rewrite client-supplied non-defaults.
+func (p anthropicRequestPolicy) validateClaude56Sampling(body []byte, model string) error {
+	temperature, topP := gjson.GetBytes(body, "temperature"), gjson.GetBytes(body, "top_p")
+	if !p.allowClaude56Defaults {
+		if temperature.Exists() {
+			return fmt.Errorf("%s does not support temperature; omit it", model)
+		}
+		if topP.Exists() {
+			return fmt.Errorf("%s does not support top_p; omit it", model)
+		}
+	}
+	for _, field := range []string{"top_k", "thinking.budget_tokens"} {
+		if res := gjson.GetBytes(body, field); res.Exists() && (!p.allowClaude56Defaults || res.Type != gjson.Null) {
+			return fmt.Errorf("%s does not support %s; omit it", model, field)
+		}
+	}
+	hasTemperature := temperature.Exists() && temperature.Type != gjson.Null
+	hasTopP := topP.Exists() && topP.Type != gjson.Null
+	if hasTemperature && (temperature.Type != gjson.Number || temperature.Float() != 1) {
+		return fmt.Errorf("%s does not support non-default temperature", model)
+	}
+	if hasTopP && (topP.Type != gjson.Number || topP.Float() != 0.99) {
+		return fmt.Errorf("%s does not support non-default top_p", model)
+	}
+	if hasTemperature && hasTopP {
+		return fmt.Errorf("%s does not allow temperature and top_p together; omit both", model)
+	}
+	if p.diagnostic != nil {
+		switch {
+		case hasTemperature:
+			p.diagnostic.samplingDefault = "temperature"
+		case hasTopP:
+			p.diagnostic.samplingDefault = "top_p"
+		}
+	}
+	return nil
+}
+
 // validateClaude55Request rejects settings that the upstream cannot honor.
 // Call before OAuth mimicry can remove tool_choice or alter thinking defaults.
 func validateClaude55Request(body []byte, model string) error {
+	return anthropicRequestPolicy{}.validateClaudeRequestSettings(body, model)
+}
+
+func (p anthropicRequestPolicy) validateClaudeRequestSettings(body []byte, model string) error {
 	if !isClaude55SignedThinkingModel(model) {
 		return nil
 	}
 	if claude.Claude56ModelID(model) != "" {
-		for _, field := range []string{"temperature", "top_p", "top_k", "thinking.budget_tokens"} {
-			if gjson.GetBytes(body, field).Exists() {
-				return fmt.Errorf("%s does not support %s; omit it", model, field)
-			}
+		if err := p.validateClaude56Sampling(body, model); err != nil {
+			return err
 		}
 	}
 	isSonnet55 := claude.IsSonnet55(model)

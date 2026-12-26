@@ -17,6 +17,7 @@ const messagesDiagnosticKey = "anytoken.enterprise_messages_diagnostic"
 // event. Never store a gjson.Result (a borrowed view of a body) in the context.
 type messagesDiagnostic struct {
 	keyID             int64
+	samplingDefault   string // Fixed field name only, never the input value.
 	refused           bool
 	shape             *messageResponseShape
 	response          map[string]any

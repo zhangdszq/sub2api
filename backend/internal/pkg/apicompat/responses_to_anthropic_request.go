@@ -14,6 +14,13 @@ import (
 // enables Anthropic platform groups to accept OpenAI Responses API requests
 // by converting them to the native /v1/messages format before forwarding upstream.
 func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, error) {
+	return ResponsesToAnthropicRequestWithSamplingPolicy(req, false)
+}
+
+// ResponsesToAnthropicRequestWithSamplingPolicy keeps the caller's validated
+// Claude 5.6 policy across Chat and Responses conversion. Other models are unchanged.
+func ResponsesToAnthropicRequestWithSamplingPolicy(req *ResponsesRequest, allowClaude56Defaults bool) (*AnthropicRequest, error) {
+	isClaude56 := claude.Claude56ModelID(req.Model) != ""
 	isSonnet55 := claude.IsSonnet55(req.Model)
 	isHaiku55 := claude.IsHaiku55(req.Model)
 	isFableOrMythos52 := claude.IsFable52(req.Model) || claude.IsMythos52(req.Model)
@@ -66,7 +73,7 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 	// Resolve the upstream model before conversion: client aliases need not
 	// identify a Claude model.
 	if isAdaptiveModel {
-		if claude.Claude56ModelID(req.Model) != "" && (req.Temperature != nil || req.TopP != nil) {
+		if isClaude56 && !allowClaude56Defaults && (req.Temperature != nil || req.TopP != nil) {
 			return nil, fmt.Errorf("%s does not support temperature or top_p; omit both", req.Model)
 		}
 		var choice struct {
@@ -88,7 +95,7 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 				return nil, fmt.Errorf("claude-sonnet-5-5 does not support non-default top_p")
 			}
 		}
-		if isHaiku55 || isFableOrMythos52 {
+		if isHaiku55 || isFableOrMythos52 || isClaude56 {
 			if req.Temperature != nil && *req.Temperature != 1 {
 				return nil, fmt.Errorf("%s does not support non-default temperature", req.Model)
 			}

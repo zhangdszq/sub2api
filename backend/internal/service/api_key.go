@@ -1,6 +1,7 @@
 package service
 
 import (
+	"regexp"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
@@ -149,4 +150,20 @@ type APIKeyListFilters struct {
 	Search  string
 	Status  string
 	GroupID *int64 // nil=不筛选, 0=无分组, >0=指定分组
+}
+
+// The control plane provisions one restricted identity per enterprise via
+// ensureEnterpriseUserMapping. Neither key names nor client headers convey ownership.
+var enterpriseIdentity = regexp.MustCompile(`^org-[a-z0-9-]+@enterprise[.]anytoken[.]internal$`)
+
+// IsEnterprise checks the persisted owner of an authenticated key.
+func (key *APIKey) IsEnterprise() bool {
+	return key != nil && key.User != nil && key.UserID > 0 && key.User.ID == key.UserID &&
+		key.User.RestrictPublicGroups && enterpriseIdentity.MatchString(key.User.Email)
+}
+
+// A regional gateway authenticates the ingress with an admin-owned relay key.
+// The ingress has already applied the original caller's sampling policy.
+func (key *APIKey) allowsClaude56SamplingDefaults() bool {
+	return key.IsEnterprise() || isAnyTokenRelayAPIKey(key)
 }

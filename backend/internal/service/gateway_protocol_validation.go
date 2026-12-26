@@ -163,11 +163,36 @@ func validateAnthropicMessageFieldName(name string) error {
 	return nil
 }
 
+// Evaluate the resolved model and authenticated caller before either the
+// protocol preflight or model-specific validation. A zero policy is strict.
+type anthropicRequestPolicy struct {
+	allowClaude56Defaults bool
+	diagnostic            *messagesDiagnostic
+}
+
+func anthropicRequestPolicyFor(c *gin.Context, model string) anthropicRequestPolicy {
+	diagnostic := messagesDiagnosticFor(c)
+	if diagnostic != nil {
+		// A retry can resolve to a different model.
+		diagnostic.samplingDefault = ""
+	}
+	if c == nil || c.Request == nil || claude.Claude56ModelID(model) == "" ||
+		!anyTokenAPIKeyFromGin(c).allowsClaude56SamplingDefaults() {
+		return anthropicRequestPolicy{}
+	}
+	switch getHeaderRaw(c.Request.Header, "anthropic-version") {
+	case "", "2023-06-01":
+		return anthropicRequestPolicy{allowClaude56Defaults: true, diagnostic: diagnostic}
+	default:
+		return anthropicRequestPolicy{}
+	}
+}
+
 // validateAnthropicClientRequest checks the original request before compatibility
 // defaults can hide an invalid parameter. Counting accepts input fields without
 // a generation budget. Model-specific and unknown feature validation stays with
 // the upstream; this is deliberately not a closed list of supported parameters.
-func validateAnthropicClientRequest(body []byte, headers http.Header, countOnly bool) error {
+func (p anthropicRequestPolicy) validateAnthropicClientRequest(body []byte, headers http.Header, countOnly bool) error {
 	if !countOnly {
 		budget := gjson.GetBytes(body, "max_tokens")
 		if !budget.Exists() {
@@ -190,6 +215,7 @@ func validateAnthropicClientRequest(body []byte, headers http.Header, countOnly 
 		}
 	} else if version == "" || version == "2023-06-01" {
 		if temperature := gjson.GetBytes(body, "temperature"); temperature.Exists() &&
+			!(p.allowClaude56Defaults && temperature.Type == gjson.Null) &&
 			(temperature.Type != gjson.Number || temperature.Num < 0 || temperature.Num > 1 || math.IsNaN(temperature.Num)) {
 			return fmt.Errorf("temperature: must be a number between 0 and 1")
 		}

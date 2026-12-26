@@ -33,7 +33,7 @@ func TestAnthropicMessagesBetaFields(t *testing.T) {
 				require.NoError(t, err)
 				headers := http.Header{}
 				headers.Set("anthropic-beta", feature.beta)
-				require.NoError(t, validateAnthropicClientRequest(body, headers, countOnly))
+				require.NoError(t, anthropicRequestPolicy{}.validateAnthropicClientRequest(body, headers, countOnly))
 				require.NoError(t, ValidateAnthropicMessagesTopLevelFields(body))
 				parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), domain.PlatformAnthropic)
 				require.NoError(t, err)

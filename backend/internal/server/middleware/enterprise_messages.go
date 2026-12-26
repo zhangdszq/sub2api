@@ -3,7 +3,6 @@ package middleware
 import (
 	"fmt"
 	"net/http"
-	"regexp"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
@@ -16,14 +15,9 @@ import (
 	"go.uber.org/zap"
 )
 
-// The control plane provisions one restricted identity per enterprise via
-// ensureEnterpriseUserMapping. Neither key names nor client headers convey ownership.
-var enterpriseIdentity = regexp.MustCompile(`^org-[a-z0-9-]+@enterprise[.]anytoken[.]internal$`)
-
 // IsEnterpriseMessagesKey checks the owner persisted for the authenticated key.
 func IsEnterpriseMessagesKey(key *service.APIKey) bool {
-	return key != nil && key.User != nil && key.UserID > 0 && key.User.ID == key.UserID &&
-		key.User.RestrictPublicGroups && enterpriseIdentity.MatchString(key.User.Email)
+	return key.IsEnterprise()
 }
 
 // EnterpriseMessagesCompatibility runs after authentication, original-body

@@ -57,7 +57,7 @@ func TestAnthropicProtocolValidation(t *testing.T) {
 			body = append(body, '}')
 			headers := http.Header{"Anthropic-Version": {tc.version}, "Anthropic-Beta": {tc.beta}}
 			original := string(body)
-			err := validateAnthropicClientRequest(body, headers, tc.countOnly)
+			err := anthropicRequestPolicy{}.validateAnthropicClientRequest(body, headers, tc.countOnly)
 			if tc.wantError == "" {
 				require.NoError(t, err)
 			} else {
@@ -169,7 +169,7 @@ func TestAnthropicProtocolMetadataIdentityIsPreserved(t *testing.T) {
 func TestAnthropicProtocolValidationUsesEveryBetaHeader(t *testing.T) {
 	body := []byte(`{"max_tokens":64,"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"error"},"display":"updates"}}`)
 	headers := http.Header{"Anthropic-Beta": {"other", claude.BetaThinkingBindingControls}, "anthropic-beta": {anthropicBetaThinkingDisplayUpdates}}
-	require.NoError(t, validateAnthropicClientRequest(body, headers, false))
+	require.NoError(t, anthropicRequestPolicy{}.validateAnthropicClientRequest(body, headers, false))
 }
 
 func TestAnthropicProtocolBillingSyncDoesNotRewriteCustomerBlocks(t *testing.T) {

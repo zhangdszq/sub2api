@@ -157,26 +157,6 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	ctx = s.withDualAnchorKeyPolicy(ctx, c)
 	ctx = s.withClaudeInjectionModeSnapshot(ctx, c)
 	ctx = s.nativeAnthropicProtocolContext(ctx, c, account)
-	preserveProtocol := preserveAnthropicClientSemantics(ctx)
-	if preserveProtocol {
-		var headers http.Header
-		if c != nil && c.Request != nil {
-			headers = c.Request.Header
-		}
-		if err := validateAnthropicClientRequest(parsed.Body.Bytes(), headers, false); err != nil {
-			BeginAnyTokenRequestTrace(c)
-			MarkAnthropicValidationFailure(c)
-			MarkResponseCommitted(c)
-			writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return nil, &gatewayRequestValidationError{err}
-		}
-	}
-	// Client classification uses the incoming metadata; forwarding uses a separate body.
-	incoming := parsed
-	parsed, privacyErr := s.anthropicForwardingRequest(ctx, account, parsed)
-	if privacyErr != nil {
-		return nil, privacyErr
-	}
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
 	validationModel := parsed.Model
 	if account != nil {
@@ -192,6 +172,27 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			}
 		}
 	}
+	requestPolicy := anthropicRequestPolicyFor(c, validationModel)
+	preserveProtocol := preserveAnthropicClientSemantics(ctx)
+	if preserveProtocol {
+		var headers http.Header
+		if c != nil && c.Request != nil {
+			headers = c.Request.Header
+		}
+		if err := requestPolicy.validateAnthropicClientRequest(parsed.Body.Bytes(), headers, false); err != nil {
+			BeginAnyTokenRequestTrace(c)
+			MarkAnthropicValidationFailure(c)
+			MarkResponseCommitted(c)
+			writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, &gatewayRequestValidationError{err}
+		}
+	}
+	// Client classification uses the incoming metadata; forwarding uses a separate body.
+	incoming := parsed
+	parsed, privacyErr := s.anthropicForwardingRequest(ctx, account, parsed)
+	if privacyErr != nil {
+		return nil, privacyErr
+	}
 	if err := s.verifyFinalTierPolicy(ctx, account, validationModel); err != nil {
 		if c != nil && c.Writer != nil && !c.Writer.Written() {
 			writeGatewayErrorResponse(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
@@ -199,7 +200,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		return nil, err
 	}
 	if account != nil && account.Platform == PlatformAnthropic {
-		if err := validateClaude55Request(parsed.Body.Bytes(), validationModel); err != nil {
+		if err := requestPolicy.validateClaudeRequestSettings(parsed.Body.Bytes(), validationModel); err != nil {
 			BeginAnyTokenRequestTrace(c)
 			MarkAnthropicValidationFailure(c)
 			MarkResponseCommitted(c)

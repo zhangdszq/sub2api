@@ -2138,3 +2138,28 @@ func TestClaude56ResponsesAdaptiveThinking(t *testing.T) {
 		require.ErrorContains(t, err, "temperature")
 	}
 }
+
+func TestEnterpriseClaude56SamplingConversion(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		def, low, topP := 1.0, 0.7, 0.99
+		for _, tc := range []struct {
+			temp, top *float64
+			allowed   bool
+		}{
+			{&def, nil, true}, {nil, &topP, true}, {&def, &topP, false}, {&low, nil, false}, {nil, &def, false},
+		} {
+			req := &ResponsesRequest{Model: model, Input: json.RawMessage(`"hello"`), Temperature: tc.temp, TopP: tc.top}
+			_, err := ResponsesToAnthropicRequest(req)
+			require.Error(t, err)
+			out, err := ResponsesToAnthropicRequestWithSamplingPolicy(req, true)
+			if !tc.allowed {
+				require.Error(t, err)
+				continue
+			}
+			require.NoError(t, err)
+			require.Equal(t, req.Temperature, out.Temperature)
+			require.Equal(t, req.TopP, out.TopP)
+			require.Nil(t, out.Thinking)
+		}
+	}
+}

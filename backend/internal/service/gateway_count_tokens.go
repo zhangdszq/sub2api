@@ -33,13 +33,24 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	ctx = s.withDualAnchorKeyPolicy(ctx, c)
 	ctx = s.withClaudeInjectionModeSnapshot(ctx, c)
 	ctx = s.nativeAnthropicProtocolContext(ctx, c, account)
+	validationModel := parsed.Model
+	if account != nil {
+		if account.IsBedrock() {
+			if resolved, ok := ResolveBedrockModelID(account, validationModel); ok {
+				validationModel = resolved
+			}
+		} else if account.Type == AccountTypeAPIKey {
+			validationModel = account.GetMappedModel(validationModel)
+		}
+	}
+	requestPolicy := anthropicRequestPolicyFor(c, validationModel)
 	preserveProtocol := preserveAnthropicClientSemantics(ctx)
 	if preserveProtocol {
 		var headers http.Header
 		if c != nil && c.Request != nil {
 			headers = c.Request.Header
 		}
-		if err := validateAnthropicClientRequest(parsed.Body.Bytes(), headers, true); err != nil {
+		if err := requestPolicy.validateAnthropicClientRequest(parsed.Body.Bytes(), headers, true); err != nil {
 			BeginAnyTokenRequestTrace(c)
 			s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return &gatewayRequestValidationError{err}
@@ -59,16 +70,6 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return nil
 	}
 
-	validationModel := parsed.Model
-	if account != nil {
-		if account.IsBedrock() {
-			if resolved, ok := ResolveBedrockModelID(account, validationModel); ok {
-				validationModel = resolved
-			}
-		} else if account.Type == AccountTypeAPIKey {
-			validationModel = account.GetMappedModel(validationModel)
-		}
-	}
 	if err := s.verifyFinalTierPolicy(ctx, account, validationModel); err != nil {
 		s.countTokensError(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
 		return err
@@ -86,7 +87,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		c.Set(betaPolicyFilterSetKey, filterSet)
 	}
 	if account != nil && account.Platform == PlatformAnthropic {
-		if err := validateClaude55Request(parsed.Body.Bytes(), validationModel); err != nil {
+		if err := requestPolicy.validateClaudeRequestSettings(parsed.Body.Bytes(), validationModel); err != nil {
 			BeginAnyTokenRequestTrace(c)
 			s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return &gatewayRequestValidationError{err}

@@ -94,12 +94,13 @@ func (s *GatewayService) ForwardAsResponses(
 		writeResponsesError(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
 		return nil, err
 	}
-	if err := validateClaude55Request(body, mappedModel); err != nil {
+	requestPolicy := anthropicRequestPolicyFor(c, mappedModel)
+	if err := requestPolicy.validateClaudeRequestSettings(body, mappedModel); err != nil {
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
+	anthropicReq, err := apicompat.ResponsesToAnthropicRequestWithSamplingPolicy(&responsesReq, requestPolicy.allowClaude56Defaults)
 	if err != nil {
 		if isClaude55SignedThinkingModel(mappedModel) {
 			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
