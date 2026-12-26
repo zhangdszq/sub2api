@@ -13,6 +13,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestGatewayEnsureForwardErrorResponse_WritesFallbackWhenNotWritten(t *testing.T) {
@@ -219,4 +221,51 @@ func TestGatewayForwardErrorAlreadyCommunicated(t *testing.T) {
 
 		require.False(t, reported)
 	})
+}
+
+func TestReportMessagesForwardError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	local := &service.BetaBlockedError{Message: "private local validation detail"}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		status  int
+		partial *service.ForwardResult
+		local   bool
+	}{
+		{"local rejection", local, 400, nil, true},
+		{"provider 400", errors.New("upstream 400"), 400, nil, false},
+		{"partial result", local, 400, &service.ForwardResult{}, false},
+		{"server failure", local, 500, nil, false},
+		{"unwritten", local, 0, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			before := c.Writer.Size()
+			if tc.status != 0 {
+				c.JSON(tc.status, gin.H{"type": "error"})
+			}
+			core, events := observer.New(zap.InfoLevel)
+			account := &service.Account{ID: 14, Name: "private-account", Proxy: &service.Proxy{ID: 3, Name: "private-proxy", Host: "private-host"}}
+			(&GatewayHandler{}).reportMessagesForwardError(c, zap.New(core), account, tc.partial, tc.err, before, false)
+			require.Len(t, events.All(), 1)
+			row := events.All()[0]
+			if tc.local {
+				require.Equal(t, zap.InfoLevel, row.Level)
+				require.Equal(t, "gateway.messages_validation_rejected", row.Message)
+				require.Equal(t, map[string]any{"status": int64(400)}, row.ContextMap())
+			} else {
+				require.Equal(t, zap.ErrorLevel, row.Level)
+				require.Equal(t, "gateway.forward_failed", row.Message)
+			}
+			if tc.status != 0 {
+				require.Equal(t, tc.status, rec.Code)
+				require.JSONEq(t, `{"type":"error"}`, rec.Body.String())
+			} else {
+				require.Equal(t, http.StatusBadGateway, rec.Code)
+			}
+		})
+	}
 }

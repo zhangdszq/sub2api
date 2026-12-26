@@ -597,30 +597,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						return
 					}
 				}
-				upstreamErrorAlreadyCommunicated := gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
-				wroteFallback := false
-				if !upstreamErrorAlreadyCommunicated {
-					wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
-				}
-				forwardFailedFields := []zap.Field{
-					zap.Int64("account_id", account.ID),
-					zap.String("account_name", account.Name),
-					zap.String("account_platform", account.Platform),
-					zap.Bool("fallback_error_response_written", wroteFallback),
-					zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
-					zap.Error(err),
-				}
-				if account.Proxy != nil {
-					forwardFailedFields = append(forwardFailedFields,
-						zap.Int64("proxy_id", account.Proxy.ID),
-						zap.String("proxy_name", account.Proxy.Name),
-						zap.String("proxy_host", account.Proxy.Host),
-						zap.Int("proxy_port", account.Proxy.Port),
-					)
-				} else if account.ProxyID != nil {
-					forwardFailedFields = append(forwardFailedFields, zap.Int64p("proxy_id", account.ProxyID))
-				}
-				reqLog.Error("gateway.forward_failed", forwardFailedFields...)
+				h.reportMessagesForwardError(c, reqLog, account, result, err, writerSizeBeforeForward, streamStarted)
 				return
 			}
 
@@ -1179,30 +1156,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						return
 					}
 				}
-				upstreamErrorAlreadyCommunicated := gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
-				wroteFallback := false
-				if !upstreamErrorAlreadyCommunicated {
-					wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
-				}
-				forwardFailedFields := []zap.Field{
-					zap.Int64("account_id", account.ID),
-					zap.String("account_name", account.Name),
-					zap.String("account_platform", account.Platform),
-					zap.Bool("fallback_error_response_written", wroteFallback),
-					zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
-					zap.Error(err),
-				}
-				if account.Proxy != nil {
-					forwardFailedFields = append(forwardFailedFields,
-						zap.Int64("proxy_id", account.Proxy.ID),
-						zap.String("proxy_name", account.Proxy.Name),
-						zap.String("proxy_host", account.Proxy.Host),
-						zap.Int("proxy_port", account.Proxy.Port),
-					)
-				} else if account.ProxyID != nil {
-					forwardFailedFields = append(forwardFailedFields, zap.Int64p("proxy_id", account.ProxyID))
-				}
-				reqLog.Error("gateway.forward_failed", forwardFailedFields...)
+				h.reportMessagesForwardError(c, reqLog, account, result, err, writerSizeBeforeForward, streamStarted)
 				// Forward 与错误一起返回的部分结果：流中断前上游已计量的 usage 照常入账，
 				// 避免上游已产生消耗的请求完全漏记（#5148）。failover 错误恒定 result=nil，
 				// 不会走到这里重复计费。
@@ -2210,6 +2164,39 @@ func (h *GatewayHandler) ensureForwardErrorResponse(c *gin.Context, streamStarte
 	}
 	h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed", streamStarted)
 	return true
+}
+
+func (h *GatewayHandler) reportMessagesForwardError(c *gin.Context, reqLog *zap.Logger, account *service.Account, result *service.ForwardResult, err error, writerSizeBeforeForward int, streamStarted bool) {
+	upstreamErrorAlreadyCommunicated := gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+	// Only a complete, local 400 is a validation event. Partial usage,
+	// upstream rejections and fallback responses retain failure diagnostics.
+	if result == nil && upstreamErrorAlreadyCommunicated && c.Writer.Status() == http.StatusBadRequest && service.IsGatewayRequestValidationError(err) {
+		reqLog.Info("gateway.messages_validation_rejected", zap.Int("status", http.StatusBadRequest))
+		return
+	}
+	wroteFallback := false
+	if !upstreamErrorAlreadyCommunicated {
+		wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
+	}
+	forwardFailedFields := []zap.Field{
+		zap.Int64("account_id", account.ID),
+		zap.String("account_name", account.Name),
+		zap.String("account_platform", account.Platform),
+		zap.Bool("fallback_error_response_written", wroteFallback),
+		zap.Bool("upstream_error_response_already_written", upstreamErrorAlreadyCommunicated),
+		zap.Error(err),
+	}
+	if account.Proxy != nil {
+		forwardFailedFields = append(forwardFailedFields,
+			zap.Int64("proxy_id", account.Proxy.ID),
+			zap.String("proxy_name", account.Proxy.Name),
+			zap.String("proxy_host", account.Proxy.Host),
+			zap.Int("proxy_port", account.Proxy.Port),
+		)
+	} else if account.ProxyID != nil {
+		forwardFailedFields = append(forwardFailedFields, zap.Int64p("proxy_id", account.ProxyID))
+	}
+	reqLog.Error("gateway.forward_failed", forwardFailedFields...)
 }
 
 // gatewayForwardErrorAlreadyCommunicated reports whether a Forward implementation
