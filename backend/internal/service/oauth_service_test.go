@@ -4,12 +4,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/oauth"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/stretchr/testify/require"
 )
 
 // --- mock: ClaudeOAuthClient ---
@@ -617,4 +619,31 @@ func TestOAuthService_Stop_NoPanic(t *testing.T) {
 
 	// 多次调用也不应 panic
 	svc.Stop()
+}
+
+func TestClaudeOAuthMissingBoundProxyNeverGoesDirect(t *testing.T) {
+	for _, lookupErr := range []error{nil, ErrProxyNotFound, errors.New("temporary proxy store failure")} {
+		called := false
+		svc := NewOAuthService(&mockProxyRepoForOAuth{getByIDFunc: func(ctx context.Context, id int64) (*Proxy, error) { return nil, lookupErr }},
+			&mockClaudeOAuthClient{
+				getOrgUUIDFunc: func(_ context.Context, _, _ string) (string, error) {
+					called = true
+					return "", errors.New("unexpected network call")
+				},
+				refreshTokenFunc: func(_ context.Context, _, _ string) (*oauth.TokenResponse, error) {
+					called = true
+					return nil, errors.New("unexpected network call")
+				},
+			})
+		id := int64(9)
+		auth, err := svc.GenerateAuthURL(context.Background(), &id)
+		require.Error(t, err)
+		require.Nil(t, auth)
+		_, err = svc.CookieAuth(context.Background(), &CookieAuthInput{ProxyID: &id})
+		require.Error(t, err)
+		_, err = svc.RefreshAccountToken(context.Background(), &Account{Platform: PlatformAnthropic, Type: AccountTypeOAuth, ProxyID: &id, Credentials: map[string]any{"refresh_token": "test-only"}})
+		require.Error(t, err)
+		require.False(t, called)
+		svc.Stop()
+	}
 }

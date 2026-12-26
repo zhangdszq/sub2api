@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -250,6 +251,13 @@ func (s *claudeOAuthService) RefreshToken(ctx context.Context, refreshToken, pro
 		SetSuccessResult(&tokenResp).
 		Post(s.tokenURL)
 
+		// A rejected proxy CONNECT is a transport failure. Do not expose the
+	// proxy URL, credentials or raw error to callers. A provider's OAuth
+	// response body (including invalid_grant) must never trigger this branch.
+	if proxyURL != "" && ((err != nil && strings.Contains(strings.ToLower(err.Error()), "proxy authentication required")) ||
+		(resp != nil && resp.Response != nil && resp.StatusCode == http.StatusProxyAuthRequired)) {
+		return nil, service.NewUsageTransportError(errors.New("proxy authentication required"))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}

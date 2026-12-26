@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/oauth"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -391,4 +394,37 @@ func (s *ClaudeOAuthServiceSuite) TestRefreshToken() {
 
 func TestClaudeOAuthServiceSuite(t *testing.T) {
 	suite.Run(t, new(ClaudeOAuthServiceSuite))
+}
+
+func TestClaudeOAuthRefreshProxyAuthFailure(t *testing.T) {
+	// Real CONNECT negotiation on loopback, with no upstream connection.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			t.Errorf("unexpected method %s", r.Method)
+		}
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	defer proxy.Close()
+	client := &claudeOAuthService{tokenURL: "https://example.invalid/oauth/token", clientFactory: createReqClient}
+	_, err := client.RefreshToken(context.Background(), "fixture-token", proxy.URL)
+	require.Error(t, err)
+	status, body := infraerrors.ToHTTP(err)
+	require.Equal(t, http.StatusBadGateway, status)
+	require.Equal(t, service.UsageTransportErrorReason, body.Reason)
+	require.Equal(t, service.UsageTransportErrorPrefix+"proxy authentication required", body.Message)
+	require.NotContains(t, err.Error(), "fixture-token")
+	require.NotContains(t, err.Error(), "example.invalid")
+}
+
+func TestClaudeOAuthRefreshProviderRejectionIsNotProxyAuth(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_grant","description":"proxy authentication required"}`)
+	}))
+	defer provider.Close()
+	client := &claudeOAuthService{tokenURL: provider.URL, clientFactory: func(_ string) (*req.Client, error) { return req.C(), nil }}
+	_, err := client.RefreshToken(context.Background(), "fixture-token", "http://proxy.invalid:8080")
+	require.ErrorContains(t, err, "invalid_grant")
+	_, body := infraerrors.ToHTTP(err)
+	require.NotEqual(t, service.UsageTransportErrorReason, body.Reason)
 }
