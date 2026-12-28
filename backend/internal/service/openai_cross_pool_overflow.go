@@ -29,6 +29,11 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	var aliasErr error
+	ctx, aliasErr = s.withChannelAlias(ctx, groupID, requestedModel)
+	if aliasErr != nil {
+		return nil, OpenAIAccountScheduleDecision{}, aliasErr
+	}
 	selection, decision, err := s.selectAccountWithSchedulerInGroup(ctx, groupID, previousResponseID, sessionHash,
 		requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability,
 		requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
@@ -45,8 +50,14 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 		noteCrossPoolOverflowOutcome(scope, selection, false, 0, requestedModel)
 		return selection, decision, err
 	}
+	overflowCtx, lookupErr := s.withChannelAlias(withCrossPoolOverflowPass(ctx), &overflow.ID, requestedModel)
+	// An overflow group without its own mapping cannot interpret the primary group's private alias.
+	if lookupErr != nil || (hasChannelAlias(ctx) && !hasChannelAlias(overflowCtx)) {
+		noteCrossPoolOverflowOutcome(scope, selection, false, 0, requestedModel)
+		return selection, decision, err
+	}
 	overflowSelection, overflowDecision, overflowErr := s.selectAccountWithSchedulerInGroup(
-		withCrossPoolOverflowPass(ctx), &overflow.ID, "", "", requestedModel, excludedIDs, requiredTransport,
+		overflowCtx, &overflow.ID, "", "", requestedModel, excludedIDs, requiredTransport,
 		requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
 	chosen, chosenErr, used := pickCrossPoolOverflow(selection, err, overflowSelection, overflowErr)
 	if used {

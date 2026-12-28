@@ -93,3 +93,24 @@ func TestOpenAICrossPoolOverflow_PrimaryHealthyKeepsStickyBinding(t *testing.T) 
 	require.NoError(t, svc.BindStickySessionAfterProfitAdmission(ctx, &keyGroupID, "sess", sel.Account.ID))
 	require.NotEmpty(t, cache.sessionBindings)
 }
+
+type channelOverflowRepo struct{ schedulerTestOpenAIAccountRepo }
+
+func (channelOverflowRepo) AnyTokenAliasOwners(ctx context.Context, groupID int64, model string) (map[int64]string, error) {
+	if groupID == crossPoolKeyGroupID && model == "team-fast" {
+		return map[int64]string{41: "gpt-5.1"}, nil
+	}
+	return nil, nil
+}
+
+func TestAnyTokenChannelAliasCannotSpillToUnmappedOverflow(t *testing.T) {
+	svc, ctx, _, primary := newOpenAICrossPoolFixture(t)
+	svc.accountRepo = channelOverflowRepo{svc.accountRepo.(schedulerTestOpenAIAccountRepo)}
+	until := time.Now().Add(time.Hour)
+	primary.TempUnschedulableUntil = &until
+	keyGroupID := crossPoolKeyGroupID
+	sel, _, err := svc.SelectAccountWithSchedulerForCapability(ctx, &keyGroupID, "", "sess", "team-fast", nil,
+		OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, false, true)
+	require.Error(t, err)
+	require.Nil(t, sel)
+}

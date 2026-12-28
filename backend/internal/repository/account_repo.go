@@ -736,7 +736,8 @@ func lockAndMergeAccountProbeExtra(
 			extra -> 'opencode_go_usage_snapshot',
 			extra -> 'grok_observed_models',
 			extra -> 'upstream_model_metadata',
-			extra -> 'upstream_billing_group_sync_enabled'
+			extra -> 'upstream_billing_group_sync_enabled',
+			extra -> 'quota_used'
 		FROM accounts
 		WHERE id = $1 AND deleted_at IS NULL
 		FOR NO KEY UPDATE
@@ -760,6 +761,7 @@ func lockAndMergeAccountProbeExtra(
 		currentEnabled                 []byte
 		currentRateSyncEnabled         []byte
 		currentGroupSyncEnabled        []byte
+		currentQuotaUsed               []byte
 		currentSnapshot                []byte
 		currentOllamaSession           []byte
 		currentOllamaAutoRefresh       []byte
@@ -785,6 +787,7 @@ func lockAndMergeAccountProbeExtra(
 		&currentGrokObservedModels,
 		&currentUpstreamModelMetadata,
 		&currentGroupSyncEnabled,
+		&currentQuotaUsed,
 	); err != nil {
 		return nil, err
 	}
@@ -793,6 +796,13 @@ func lockAndMergeAccountProbeExtra(
 	}
 
 	extra := copyJSONMap(normalizeJSONMap(account.Extra))
+	// A settlement may have committed between admin GetByID and this row lock.
+	// Never replace the lifetime meter with the earlier configuration snapshot.
+	if account.Type == service.AccountTypeAPIKey && account.Platform == service.PlatformOpenAI && strings.HasPrefix(account.Name, "AT-CHANNEL-") {
+		if err := mergeChannelMeter(extra, currentQuotaUsed); err != nil {
+			return nil, err
+		}
+	}
 	for _, key := range []string{
 		service.UpstreamBillingProbeEnabledExtraKey,
 		service.UpstreamBillingRateSyncEnabledExtraKey,
@@ -907,6 +917,48 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	return extra, nil
+}
+
+func mergeChannelMeter(extra map[string]any, raw []byte) error {
+	value, present, err := decodeAccountExtraJSON(raw)
+	if err != nil {
+		return err
+	}
+	if present {
+		extra["quota_used"] = value
+	} else {
+		delete(extra, "quota_used")
+	}
+	return nil
+}
+
+// AnyTokenAliasOwners returns only explicit non-identity aliases in managed department and API groups.
+// Include held or exhausted owners so a retry never sends their alias to an unrelated subscription.
+func (r *accountRepository) AnyTokenAliasOwners(ctx context.Context, groupID int64, model string) (map[int64]string, error) {
+	rows, err := r.sql.QueryContext(ctx, `
+        SELECT a.id, a.credentials -> 'model_mapping' ->> $2::text
+        FROM account_groups ag
+        JOIN groups g ON g.id = ag.group_id
+        JOIN accounts a ON a.id = ag.account_id
+        WHERE ag.group_id = $1 AND g.deleted_at IS NULL AND g.platform = 'openai'
+            AND (g.name LIKE 'dept-mix-%' OR g.name LIKE 'ATKEY-%') AND a.deleted_at IS NULL
+            AND a.platform = 'openai' AND a.type = 'apikey' AND a.name LIKE 'AT-CHANNEL-%'
+            AND (a.credentials -> 'model_mapping' ->> $2::text) NOT IN ('', $2::text)
+    `, groupID, model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	owners := make(map[int64]string)
+	for rows.Next() {
+		var id int64
+		var target string
+		if err := rows.Scan(&id, &target); err != nil {
+			return nil, err
+		}
+		owners[id] = target
+	}
+	return owners, rows.Err()
 }
 
 func decodeAccountExtraJSON(raw []byte) (any, bool, error) {

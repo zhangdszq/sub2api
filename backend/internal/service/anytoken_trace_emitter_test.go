@@ -159,7 +159,8 @@ func TestAnyTokenTerminalValidationAndUpstreamErrors(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(ctx)
-		body := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"test"}],"max_tokens":8,"thinking":{"type":"enabled","budget_tokens":4}}`)
+		// Opus now converts enabled thinking to adaptive. Explicit disabled remains invalid on both models.
+		body := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"test"}],"max_tokens":8,"thinking":{"type":"disabled"}}`)
 		req, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
 		require.NoError(t, err)
 		result, err := svc.Forward(ctx, c, acc, req)
