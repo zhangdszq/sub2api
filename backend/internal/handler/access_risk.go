@@ -1,0 +1,126 @@
+package handler
+
+import (
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+)
+
+// The standalone AnyToken nginx overwrites X-Real-IP on the loopback hop.
+// Explicit trusted proxy configuration always takes priority.
+func accessClientIP(c *gin.Context, localProxy bool) string {
+	raw := ip.GetTrustedClientIP(c)
+	if peer, err := netip.ParseAddr(c.RemoteIP()); localProxy && err == nil && peer.IsLoopback() && c.GetHeader("X-Real-IP") != "" {
+		raw = c.GetHeader("X-Real-IP")
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil || addr.Zone() != "" {
+		return ""
+	}
+	return addr.Unmap().String()
+}
+
+func recordAccessEvent(c *gin.Context, risk *service.AccessRisk, ip string, status int, body []byte, blocked bool) {
+	if ip == "" {
+		return
+	}
+	requestID, _ := c.Request.Context().Value(ctxkey.RequestID).(string)
+	if requestID == "" {
+		requestID, _ = c.Request.Context().Value(ctxkey.ClientRequestID).(string)
+	}
+	event := service.AccessEvent{Time: time.Now(), IP: ip, Status: status, Route: c.FullPath(), RequestID: requestID, Category: "blocked"}
+	if blocked {
+		risk.Record(event)
+		return
+	}
+	event.Platform = resolveOpsPlatform(c.Request.Context(), getOpsAPIKey(c), guessPlatformFromPath(event.Route))
+	model := c.GetString(opsModelKey)
+	if len(model) <= 128 && !strings.ContainsRune(model, 0) {
+		event.Model = model
+	}
+	if event.Platform == "" && strings.HasPrefix(model, "claude-") {
+		event.Platform = service.PlatformAnthropic
+	}
+	var upstream service.OpsInsertErrorLogInput
+	applyOpsUpstreamFieldsFromContext(c, &upstream)
+	// Record provider failures even when a later attempt recovered. For the
+	// final attempt use the same status attribution as the Ops error log.
+	for i, attempt := range upstream.UpstreamErrors {
+		if attempt == nil || attempt.Stage == string(service.GatewayFailureStageAccountAuth) {
+			continue
+		}
+		if i == len(upstream.UpstreamErrors)-1 {
+			if attempt.Platform != "" {
+				event.Platform = attempt.Platform
+			}
+			break
+		}
+		if attempt.UpstreamStatusCode <= 0 || attempt.UpstreamStatusCode == 200 {
+			continue
+		}
+		earlier := event
+		if attempt.Platform != "" {
+			earlier.Platform = attempt.Platform
+		}
+		earlier.Upstream = attempt.UpstreamStatusCode
+		earlier.Category = accessCategory(status, earlier.Upstream, attempt.Message)
+		risk.Record(earlier)
+	}
+	if upstream.UpstreamStatusCode != nil {
+		event.Upstream = *upstream.UpstreamStatusCode
+	}
+	if status == 200 && (event.Upstream <= 0 || event.Upstream == 200) {
+		return
+	}
+	message := parseOpsErrorResponse(body).Message
+	if upstream.UpstreamErrorMessage != nil {
+		message = *upstream.UpstreamErrorMessage
+	}
+	event.Category = accessCategory(status, event.Upstream, message)
+	risk.Record(event)
+}
+
+// Store only the classification, never provider response bodies or request text.
+func accessCategory(status, upstream int, message string) string {
+	msg := strings.ToLower(message)
+	if upstream > 0 {
+		status = upstream
+	}
+	switch {
+	case status == 400 && strings.Contains(msg, "third-party apps now draw from your extra usage"):
+		return "extra_usage"
+	case status == 429 || strings.Contains(msg, "rate_limit_error"):
+		return "rate_limit"
+	case status == 529 || strings.Contains(msg, "overloaded_error"):
+		return "overloaded"
+	case status == 401:
+		return "authentication"
+	case status == 402 || strings.Contains(msg, "credit balance") || strings.Contains(msg, "insufficient_quota"):
+		return "billing"
+	case status == 403:
+		return "permission"
+	case status == 404:
+		return "not_found"
+	case status == 408 || status == 504 || status == 524:
+		return "timeout"
+	case status == 413 || strings.Contains(msg, "prompt is too long") || strings.Contains(msg, "context_length_exceeded"):
+		return "too_large"
+	case status == 400 && (strings.Contains(msg, "signature") || strings.Contains(msg, "thinking block")):
+		return "thinking"
+	case status == 400 && (strings.Contains(msg, "tool_use") || strings.Contains(msg, "tool_result")):
+		return "tools"
+	case status == 400 || status == 422:
+		return "invalid_request"
+	case status == 499:
+		return "disconnected"
+	case status >= 500:
+		return "server_error"
+	default:
+		return "other"
+	}
+}
