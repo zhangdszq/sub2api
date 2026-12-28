@@ -172,7 +172,12 @@ func openAIWSEventShouldParseUsage(eventType string) bool {
 }
 
 func openAIWSMessageShouldParseUsage(eventType string, message []byte) bool {
-	return openAIWSEventShouldParseUsage(eventType) && bytes.Contains(message, []byte(`"usage"`))
+	// A failed turn may have no token counters. Bing charges can also
+	// arrive independently of the token usage object.
+	return openAIWSEventShouldParseUsage(eventType) &&
+		(strings.TrimSpace(eventType) == "response.failed" ||
+			bytes.Contains(message, []byte(`"usage"`)) ||
+			bytes.Contains(message, []byte(`"tool_usage"`)))
 }
 
 func parseOpenAIWSEventEnvelope(message []byte) (eventType string, responseID string, response gjson.Result) {

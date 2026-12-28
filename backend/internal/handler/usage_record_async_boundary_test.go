@@ -62,7 +62,7 @@ func TestUsageRecordTasksDoNotCaptureGinContext(t *testing.T) {
 					return true
 				}
 				switch method.Sel.Name {
-				case "submitUsageRecordTask", "submitMandatoryUsageRecordTask", "submitOpenAIUsageRecordTask":
+				case "submitUsageRecordTask", "submitMandatoryUsageRecordTask", "submitOpenAIUsageRecordTask", "submitChannelUsageRecordTask":
 				default:
 					return true
 				}

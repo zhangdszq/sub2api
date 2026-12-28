@@ -161,3 +161,33 @@ func TestAnyTokenAzureRealtimeFailedFrame(t *testing.T) {
 	data = azureRealtimeFrame(a, "session.created", []byte(`{"type":"session.created","session":{"model":"secret-deploy"}}`), "public")
 	require.Equal(t, "public", gjson.GetBytes(data, "session.model").String())
 }
+
+func TestAnyTokenAzureWSUsageGateAndSettlement(t *testing.T) {
+	a := azureFixture(map[string]any{"waiveEmptyFailure": true, "perRequest": 0.5, "bingPerThousand": 15.0})
+	for _, tc := range []struct {
+		name, raw string
+		empty     bool
+		bing      int64
+		wantCost  float64
+	}{
+		{"failed_without_usage", `{"type":"response.failed","response":{"output":[]}}`, true, 0, 0},
+		{"failed_with_output", `{"type":"response.failed","response":{"output":[{"type":"message"}]}}`, false, 0, 0.5},
+		{"nested_tool_usage_only", `{"type":"response.completed","response":{"tool_usage":{"web_search":{"num_requests":2}}}}`, false, 2, 0.53},
+		{"top_level_tool_usage_only", `{"type":"response.done","tool_usage":{"web_search":{"num_requests":3}}}`, false, 3, 0.545},
+		{"failed_after_search", `{"type":"response.failed","response":{"output":[],"tool_usage":{"web_search":{"num_requests":1}}}}`, true, 1, 0.515},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := OpenAIUsage{InputTokens: 17}
+			data := []byte(tc.raw)
+			event, _, _ := parseOpenAIWSEventEnvelope(data)
+			require.True(t, openAIWSMessageShouldParseUsage(event, data))
+			parseOpenAIWSResponseUsageFromCompletedEvent(data, &usage)
+			require.Equal(t, tc.empty, usage.emptyFailure)
+			require.Equal(t, tc.bing, usage.bingRequests)
+			require.Equal(t, 17, usage.InputTokens)
+			require.InDelta(t, tc.wantCost, adjustAzureCost(a, usage, nil, 1).ActualCost, 1e-9)
+		})
+	}
+	require.False(t, openAIWSMessageShouldParseUsage("response.output_text.delta", []byte(`{"tool_usage":{}}`)))
+	require.False(t, openAIWSMessageShouldParseUsage("response.completed", []byte(`{"type":"response.completed"}`)))
+}
