@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -17,10 +18,10 @@ func (r *opsRepository) InsertAccessEvents(ctx context.Context, events []service
 		return err
 	}
 	_, err = r.db.ExecContext(ctx, `INSERT INTO gateway_access_events
- (occurred_at,client_ip,status,upstream,platform,category,model,route,request_id)
- SELECT "time",ip,status,upstream,platform,category,model,route,"requestId"
+ (occurred_at,client_ip,status,upstream,platform,category,model,route,request_id,local_rejection)
+ SELECT "time",ip,status,upstream,platform,category,model,route,"requestId","localRejection"
  FROM jsonb_to_recordset($1::jsonb) AS t("time" timestamptz, ip inet, status int, upstream int,
- platform text, category text, model text, route text, "requestId" text)`, string(payload))
+ platform text, category text, model text, route text, "requestId" text, "localRejection" jsonb)`, string(payload))
 	return err
 }
 
@@ -120,15 +121,16 @@ func (r *opsRepository) AccessReport(ctx context.Context, f service.AccessFilter
 // The two records are timestamped in the same middleware after the response.
 func (r *opsRepository) AccessError(ctx context.Context, id int64) (*service.AccessEvent, *service.OpsErrorLogDetail, error) {
 	rows, err := r.db.QueryContext(ctx, `
- SELECT e.id::text, e.category, e.status, e.upstream, o.id,
+ SELECT e.id::text, e.category, e.status, e.upstream, e.local_rejection, e.route, COALESCE(o.request_path,''), o.id,
         COALESCE(o.error_phase,''), COALESCE(o.error_type,''), COALESCE(o.error_message,''),
         o.account_id, o.upstream_latency_ms, o.upstream_status_code, COALESCE(o.upstream_error_message,''),
         COALESCE(o.upstream_errors::text,'')
  FROM gateway_access_events e
- LEFT JOIN ops_error_logs o ON e.category <> 'blocked' AND e.request_id <> '' AND o.request_id=e.request_id
-   AND o.created_at BETWEEN e.occurred_at AND e.occurred_at + interval '1 second'
-   AND (o.request_path=e.route OR o.inbound_endpoint=e.route)
-   AND (o.status_code=e.status OR (e.status=200 AND o.status_code>=400))
+ LEFT JOIN ops_error_logs o ON e.local_rejection IS NULL AND e.category <> 'blocked' AND e.request_id <> '' AND o.request_id=e.request_id
+   AND o.created_at BETWEEN e.occurred_at - interval '1 second' AND e.occurred_at + interval '1 second'
+   AND (o.request_path=e.route OR e.route LIKE '%/*%' OR e.route LIKE '%/:%')
+   AND CASE WHEN e.status=200 AND e.upstream=0 THEN o.status_code>=400
+            ELSE o.status_code=e.status END
  WHERE e.id=$1 AND e.occurred_at >= now()-interval '24 hours'
  LIMIT 2`, id)
 	if err != nil {
@@ -141,12 +143,40 @@ func (r *opsRepository) AccessError(ctx context.Context, id int64) (*service.Acc
 	var e service.AccessEvent
 	var o service.OpsErrorLogDetail
 	var matched sql.NullInt64
-	if err = rows.Scan(&e.ID, &e.Category, &e.Status, &e.Upstream, &matched, &o.Phase, &o.Type, &o.Message,
+	var local []byte
+	if err = rows.Scan(&e.ID, &e.Category, &e.Status, &e.Upstream, &local, &e.Route, &o.RequestPath, &matched, &o.Phase, &o.Type, &o.Message,
 		&o.AccountID, &o.UpstreamLatencyMs, &o.UpstreamStatusCode, &o.UpstreamErrorMessage, &o.UpstreamErrors); err != nil {
 		return nil, nil, err
 	}
-	if rows.Next() || !matched.Valid {
+	if len(local) > 0 {
+		if err := json.Unmarshal(local, &e.LocalRejection); err != nil {
+			return nil, nil, err
+		}
+	}
+	if rows.Next() || !matched.Valid || !accessRouteMatches(e.Route, o.RequestPath) {
 		return &e, nil, rows.Err()
 	}
 	return &e, &o, rows.Err()
+}
+
+// Match Gin's segment and terminal catch-all templates without persisting IDs
+// from concrete paths, or interpreting user input as a regular expression.
+func accessRouteMatches(route, path string) bool {
+	if route == path {
+		return true
+	}
+	for {
+		part, rest, more := strings.Cut(route, "/")
+		value, suffix, hasNext := strings.Cut(path, "/")
+		if strings.HasPrefix(part, "*") && !more {
+			return true
+		}
+		if more != hasNext || (part != value && !(strings.HasPrefix(part, ":") && value != "")) {
+			return false
+		}
+		if !more {
+			return true
+		}
+		route, path = rest, suffix
+	}
 }

@@ -512,7 +512,7 @@ func parseAnthropicBetaHeader(header string) []string {
 // 参考: AWS Bedrock 官方文档 + litellm anthropic_beta_headers_config.json
 // 更新策略: 当 AWS Bedrock 新增支持的 beta token 时需同步更新此白名单
 var bedrockSupportedBetaTokens = map[string]bool{
-	"dangerous-tool-use-2026-09-03":          true,
+	safeguardsBeta:                           true,
 	"computer-use-2025-01-24":                true,
 	"computer-use-2025-11-24":                true,
 	"context-1m-2025-08-07":                  true,

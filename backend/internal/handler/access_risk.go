@@ -8,6 +8,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -120,7 +121,16 @@ func recordAccessEvent(c *gin.Context, risk *service.AccessRisk, ip string, stat
 	if !accessFailure(status) && !accessFailure(event.Upstream) {
 		return
 	}
-	message := parseOpsErrorResponse(writer.capturedBytes()).Message
+	parsed := parseOpsErrorResponse(writer.capturedBytes())
+	message := parsed.Message
+	if reason, rejected := middleware.GetIngressRejectReason(c); event.Upstream == 0 && len(upstream.UpstreamErrors) == 0 && (rejected || c.GetBool(service.AnthropicValidationRejectedKey)) {
+		kind := parsed.ErrorType
+		if kind == "" {
+			kind = string(reason)
+			message = ""
+		}
+		event.LocalRejection = service.RedactedAccessMessage(kind, message)
+	}
 	if upstream.UpstreamErrorMessage != nil {
 		message = *upstream.UpstreamErrorMessage
 	}
@@ -133,7 +143,7 @@ func extraUsageMessage(msg string) bool {
 		strings.Contains(msg, "extra usage required") || strings.Contains(msg, "out of extra usage")
 }
 
-// Store only the classification, never provider response bodies or request text.
+// Never store provider response bodies or request text in the access log.
 func accessCategory(status, upstream int, message string) string {
 	msg := strings.ToLower(message)
 	if upstream > 0 {

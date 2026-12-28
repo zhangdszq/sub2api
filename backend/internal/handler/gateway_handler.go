@@ -279,6 +279,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
+	if platform := resolveMessagesTargetPlatform(c, apiKey); platform == "" || platform == service.PlatformAnthropic {
+		service.PairSafeguardsBeta(c.Request.Header, body)
+	}
 	historyChanged, err := h.preflightEnterpriseThinking(c, apiKey, parsedReq, reqLog)
 	if err != nil {
 		h.rejectThinkingHistory(c, apiKey, parsedReq.Model, service.AnyTokenRequestMessages, err)

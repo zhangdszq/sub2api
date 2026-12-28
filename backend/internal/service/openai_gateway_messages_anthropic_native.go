@@ -175,7 +175,7 @@ func (s *OpenAIGatewayService) buildNativeAnthropicUpstreamRequest(
 	// header 忘带 token"的 bug 让第三方上游 400。
 	clientBeta := ""
 	if c != nil && c.Request != nil {
-		clientBeta = getHeaderRaw(c.Request.Header, "anthropic-beta")
+		clientBeta = anthropicClientBetaHeader(c.Request.Header)
 	}
 	if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
 		clientBeta = beta
@@ -233,6 +233,9 @@ func (s *OpenAIGatewayService) buildNativeAnthropicUpstreamRequest(
 	payloads := append([][]byte{body}, sessionBodies...)
 	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, payloads...)
 
+	if err := checkSafeguardsBeta(body, anthropicClientBetaHeader(req.Header)); err != nil {
+		return nil, nil, err
+	}
 	replaytrial.ObserveForward(c, body)
 	return req, body, nil
 }

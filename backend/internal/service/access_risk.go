@@ -11,17 +11,18 @@ import (
 )
 
 type AccessEvent struct {
-	ID        string    `json:"id,omitempty"`
-	Time      time.Time `json:"time"`
-	IP        string    `json:"ip"`
-	Status    int       `json:"status"`
-	Upstream  int       `json:"upstream"`
-	Platform  string    `json:"platform"`
-	Category  string    `json:"category"`
-	Model     string    `json:"model"`
-	Route     string    `json:"route"`
-	RequestID string    `json:"requestId"`
-	Blockable bool      `json:"blockable"`
+	ID             string              `json:"id,omitempty"`
+	Time           time.Time           `json:"time"`
+	IP             string              `json:"ip"`
+	Status         int                 `json:"status"`
+	Upstream       int                 `json:"upstream"`
+	Platform       string              `json:"platform"`
+	Category       string              `json:"category"`
+	Model          string              `json:"model"`
+	Route          string              `json:"route"`
+	RequestID      string              `json:"requestId"`
+	LocalRejection *AccessErrorMessage `json:"localRejection,omitempty"`
+	Blockable      bool                `json:"blockable"`
 }
 
 type AccessFilter struct {

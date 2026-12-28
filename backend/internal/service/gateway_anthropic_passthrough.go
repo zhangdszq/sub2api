@@ -425,6 +425,9 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	}
 	applyAnyTokenRelaySessionHeader(c, account, req)
 
+	if err := checkSafeguardsBeta(body, anthropicClientBetaHeader(req.Header)); err != nil {
+		return nil, nil, err
+	}
 	replaytrial.ObserveForward(c, body)
 	return req, body, nil
 }

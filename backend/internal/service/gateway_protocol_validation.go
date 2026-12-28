@@ -16,6 +16,24 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+const AnthropicValidationRejectedKey = "access_risk_anthropic_validation_rejected"
+const safeguardsBeta = "dangerous-tool-use-2026-09-03"
+
+// Pair an explicit Messages review request before normal channel beta policy.
+// Never restore a token after the policy has filtered or blocked it.
+func PairSafeguardsBeta(headers http.Header, body []byte) {
+	if headers != nil && gjson.GetBytes(body, "safeguards").Exists() && !containsBetaPattern(anthropicClientBetaHeader(headers), "dangerous-tool-use-*") {
+		headers.Add("Anthropic-Beta", safeguardsBeta)
+	}
+}
+
+func checkSafeguardsBeta(body []byte, beta string) error {
+	if !containsBetaPattern(beta, "dangerous-tool-use-*") && gjson.GetBytes(body, "safeguards").Exists() {
+		return &BetaBlockedError{Message: "safeguards requires the dangerous-tool-use beta on this channel"}
+	}
+	return nil
+}
+
 const anthropicBetaThinkingDisplayUpdates = "thinking-display-updates-2026-08-18"
 
 var errAnthropicBodyMustBeObject = errors.New("request body must be a JSON object")
@@ -26,6 +44,7 @@ func MarkAnthropicValidationFailure(c *gin.Context) {
 	if c == nil || c.Writer == nil || c.Writer.Written() {
 		return
 	}
+	c.Set(AnthropicValidationRejectedKey, true)
 	headers := c.Writer.Header()
 	if headers.Get("X-Should-Retry") == "" && headers.Get("Retry-After") == "" {
 		headers.Set("X-Should-Retry", "false")

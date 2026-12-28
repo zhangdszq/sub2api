@@ -308,6 +308,9 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 	applyAnyTokenRelaySessionHeader(c, account, req)
 
+	if err := checkSafeguardsBeta(body, anthropicClientBetaHeader(req.Header)); err != nil {
+		return nil, nil, err
+	}
 	replaytrial.ObserveForward(c, body)
 	return req, body, nil
 }
@@ -332,6 +335,7 @@ func getAnthropicGatewayBaseURL(account *Account) string {
 // thinking-token-count-2026-05-13；以及 claude-code-20250219 / oauth-2025-04-20 等
 // 客户端身份 beta——Vertex service_account 走 Bearer 鉴权，不需要它们。
 var vertexSupportedBetaTokens = map[string]bool{
+	safeguardsBeta:                           true,
 	"context-1m-2025-08-07":                  true,
 	"context-management-2025-06-27":          true,
 	"fine-grained-tool-streaming-2025-05-14": true,
@@ -397,6 +401,9 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 
 	// 能力维度 sanitize：基于最终 beta（而非原始 client 值）决定是否保留 body 中的
 	// context_management，与 Anthropic 直连 / Bedrock 路径对称。
+	if err := checkSafeguardsBeta(vertexBody, finalBeta); err != nil {
+		return nil, err
+	}
 	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(vertexBody, finalBeta); changed {
 		vertexBody = sanitized
 	}
@@ -548,7 +555,7 @@ func filterSonnet55ToolsetBeta(header string, body []byte, modelID string) strin
 }
 
 func filterSonnet55ToolsetBetaHeader(headers http.Header, body []byte, modelID string) {
-	header := getHeaderRaw(headers, "anthropic-beta")
+	header := anthropicClientBetaHeader(headers)
 	filtered := filterSonnet55ToolsetBeta(header, body, modelID)
 	if filtered == header {
 		return
