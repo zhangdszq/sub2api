@@ -54,6 +54,7 @@ type capture struct {
 	generation             string
 	deadline               time.Time
 	upstreamID             string
+	upstreamMs, totalMs    int64
 }
 
 type Trial struct {
@@ -234,10 +235,20 @@ func (t *Trial) Observe(c *gin.Context, body []byte, trace string, start time.Ti
 	w := &replyWriter{ResponseWriter: orig, rec: r, deadline: deadline}
 	c.Writer = w
 	r.deadline = w.deadline
-	if !t.rolling {
+	var clock *attemptClock
+	if t.rolling {
+		clock = new(attemptClock)
+		c.Request = c.Request.WithContext(withAttemptClock(c.Request.Context(), clock))
+	} else {
 		c.Set(forwardKey, r)
 	}
 	return func() {
+		if clock != nil {
+			if last := clock.last.Load(); last != nil {
+				r.upstreamMs = last.Load()
+			}
+			r.totalMs = max(1, time.Since(start).Milliseconds())
+		}
 		c.Writer = orig
 		c.Set(forwardKey, (*capture)(nil))
 		r.mu.Lock()

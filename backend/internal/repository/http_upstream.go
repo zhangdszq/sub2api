@@ -31,6 +31,7 @@ import (
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/replaytrial"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -307,18 +308,23 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 		drainTimeout = drainTimeouts[0]
 	}
 	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), drainTimeout)
+	finish := replaytrial.BeginUpstream(req)
 	resp, err := servertiming.Do(client, req.WithContext(ctx))
 	if err != nil {
+		if finish != nil {
+			finish()
+		}
 		cancel()
 		return resp, err
 	}
 	decompressResponseBody(resp)
-	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel, finish: finish}
 	return resp, nil
 }
 
 type cancelOnCloseBody struct {
 	io.ReadCloser
+	finish func()
 	cancel context.CancelFunc
 	once   sync.Once
 	err    error
@@ -332,11 +338,18 @@ func (b *cancelOnCloseBody) Read(p []byte) (int, error) {
 	if b.closed {
 		return 0, http.ErrBodyReadAfterClose
 	}
-	return b.ReadCloser.Read(p)
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.finish != nil {
+		b.finish()
+	}
+	return n, err
 }
 
 func (b *cancelOnCloseBody) Close() error {
 	b.once.Do(func() {
+		if b.finish != nil {
+			b.finish()
+		}
 		// Cancel before closing, including before closing a decompressor. In Go
 		// 1.27 an early HTTP/1 close concurrent with Read can otherwise leave an
 		// EOF waiter on a reused connection and stall subsequent responses.

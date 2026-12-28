@@ -94,13 +94,15 @@ func (t *Trial) pollSwitch(client *redis.Client) {
 }
 
 type recordMeta struct {
-	ID      string `json:"id"`
-	Trace   string `json:"trace"`
-	Started int64  `json:"started"`
-	Status  int    `json:"status"`
-	Model   string `json:"model"`
-	Stream  bool   `json:"stream"`
-	Partial bool   `json:"partial"`
+	ID         string `json:"id"`
+	Trace      string `json:"trace"`
+	Started    int64  `json:"started"`
+	Status     int    `json:"status"`
+	Model      string `json:"model"`
+	Stream     bool   `json:"stream"`
+	Partial    bool   `json:"partial"`
+	UpstreamMs int64  `json:"upstreamMs,omitempty"`
+	TotalMs    int64  `json:"totalMs,omitempty"`
 }
 
 func (t *Trial) rollingWorker(client *redis.Client) {
@@ -127,7 +129,11 @@ func (t *Trial) writeConversation(client *redis.Client, r *capture) error {
 		t.partial.Add(1)
 	}
 	id := uuid.NewString()
-	meta, err := json.Marshal(recordMeta{id, r.Trace, r.Start.UnixMilli(), r.Status, model, r.Stream, c.Partial})
+	meta, err := json.Marshal(recordMeta{
+		ID: id, Trace: r.Trace, Started: r.Start.UnixMilli(), Status: r.Status,
+		Model: model, Stream: r.Stream, Partial: c.Partial,
+		UpstreamMs: r.upstreamMs, TotalMs: r.totalMs,
+	})
 	if err != nil {
 		return err
 	}

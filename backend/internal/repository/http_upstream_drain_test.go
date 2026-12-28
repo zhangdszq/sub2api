@@ -65,3 +65,25 @@ func TestHTTPUpstreamDrainPreservesLateTerminalUsage(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, strings.Contains(string(body), "output_tokens\":7") && strings.Contains(string(body), "message_stop"))
 }
+
+func TestHTTPUpstreamTimingEndsAtBodyEOFOrEarlyClose(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		finished := false
+		body := &cancelOnCloseBody{
+			ReadCloser: io.NopCloser(strings.NewReader("streamed")),
+			cancel:     func() {},
+			finish:     func() { finished = true },
+		}
+		chunk := make([]byte, 4)
+		_, err := body.Read(chunk)
+		require.NoError(t, err)
+		require.False(t, finished, "the first streamed chunk must not stop the attempt clock")
+		if !early {
+			_, err = io.ReadAll(body)
+			require.NoError(t, err)
+			require.True(t, finished, "reading through EOF finishes the measurement before close")
+		}
+		require.NoError(t, body.Close())
+		require.True(t, finished)
+	}
+}
