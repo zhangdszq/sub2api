@@ -17,22 +17,27 @@ import (
 func accessClientIP(c *gin.Context, localProxy bool, loadBalancers []string) string {
 	raw := ip.GetTrustedClientIP(c)
 	if peer, err := netip.ParseAddr(c.RemoteIP()); localProxy && err == nil && peer.Unmap().IsLoopback() && c.GetHeader("X-Real-IP") != "" {
-		raw = c.GetHeader("X-Real-IP")
+		raw = canonicalAccessIP(c.GetHeader("X-Real-IP"))
 		// nginx appends its direct peer and overwrites X-Real-IP. The ALB
 		// appends the client immediately before it. Ignore any client-supplied prefix.
 		if slices.Contains(loadBalancers, raw) {
-			chain := strings.Split(c.GetHeader("X-Forwarded-For"), ",")
+			chain := strings.Split(strings.Join(c.Request.Header.Values("X-Forwarded-For"), ","), ",")
 			n := len(chain)
-			if n < 2 || strings.TrimSpace(chain[n-1]) != raw {
+			if n < 2 || canonicalAccessIP(chain[n-1]) != raw {
 				return ""
 			}
-			raw = strings.TrimSpace(chain[n-2])
+			raw = canonicalAccessIP(chain[n-2])
 			if slices.Contains(loadBalancers, raw) {
 				return ""
 			}
 		}
+		return raw
 	}
-	addr, err := netip.ParseAddr(raw)
+	return canonicalAccessIP(raw)
+}
+
+func canonicalAccessIP(raw string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
 	if err != nil || addr.Zone() != "" {
 		return ""
 	}

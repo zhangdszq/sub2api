@@ -105,6 +105,7 @@ func TestAccessRiskLoadBalancer(t *testing.T) {
 	for _, tc := range []struct{ peer, real, chain, want string }{
 		{"127.0.0.1:70", "10.0.0.2", "192.0.2.3, 203.0.113.7, 10.0.0.2", "203.0.113.7"},
 		{"[::ffff:127.0.0.1]:70", "10.0.0.2", "2001:db8::1, 10.0.0.2", "2001:db8::1"},
+		{"127.0.0.1:70", " ::ffff:10.0.0.2 ", "203.0.113.7, 10.0.0.2", "203.0.113.7"},
 		{"127.0.0.1:70", "10.0.0.2", "203.0.113.7, 10.0.0.3", ""},
 		{"127.0.0.1:70", "10.0.0.3", "203.0.113.7, 10.0.0.3", "10.0.0.3"},
 		{"203.0.113.2:70", "10.0.0.2", "203.0.113.7, 10.0.0.2", "203.0.113.2"},
@@ -112,7 +113,8 @@ func TestAccessRiskLoadBalancer(t *testing.T) {
 		req := httptest.NewRequest("GET", "/", nil)
 		req.RemoteAddr = tc.peer
 		req.Header.Set("X-Real-IP", tc.real)
-		req.Header.Set("X-Forwarded-For", tc.chain)
+		req.Header.Add("X-Forwarded-For", "192.0.2.44, 10.0.0.2")
+		req.Header.Add("X-Forwarded-For", tc.chain)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		require.Equal(t, tc.want, w.Body.String())

@@ -1976,6 +1976,21 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 		cfg.Gateway.EnterpriseThinkingPreflightUserIDs = parseInt64SliceEnv(ids)
 	}
 	cfg.Server.TrustedProxiesConfigured = trustedProxiesConfigured
+	if value, ok := os.LookupEnv("SERVER_ACCESS_RISK_LOAD_BALANCERS"); ok {
+		cfg.Server.AccessRiskLoadBalancers = strings.Split(value, ",")
+	}
+	hosts := normalizeStringSlice(cfg.Server.AccessRiskLoadBalancers)
+	for i, host := range hosts {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("server.access_risk_load_balancers[%d] must be an exact IP", i)
+		}
+		hosts[i] = addr.Unmap().String()
+	}
+	cfg.Server.AccessRiskLoadBalancers = hosts
+	if trustedProxiesConfigured && len(hosts) > 0 {
+		slog.Warn("server.trusted_proxies takes priority over server.access_risk_load_balancers")
+	}
 	// Mirror viper's own precedence: an empty environment variable is ignored by
 	// viper, so it must not pin the static default either (e.g. Compose ${VAR:-}).
 	if !viper.InConfig("gateway.request_body_memory_budget_bytes") && os.Getenv("GATEWAY_REQUEST_BODY_MEMORY_BUDGET_BYTES") == "" {
@@ -2799,6 +2814,7 @@ func setEnvReachableDefaults() {
 	// affecting IsSet while the variables are absent. BindEnv only errors when
 	// called without arguments.
 	_ = viper.BindEnv("server.trusted_proxies", "SERVER_TRUSTED_PROXIES")
+	_ = viper.BindEnv("server.access_risk_load_balancers", "SERVER_ACCESS_RISK_LOAD_BALANCERS")
 	_ = viper.BindEnv("security.forwarded_client_ip_headers", "SECURITY_FORWARDED_CLIENT_IP_HEADERS")
 
 	// Third-party login providers. These carry client secrets and are exactly
