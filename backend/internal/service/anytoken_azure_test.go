@@ -159,3 +159,27 @@ func TestAnyTokenAzureUsageSKU(t *testing.T) {
 	require.NotNil(t, repo.lastLog.AccountStatsCost)
 	require.InDelta(t, 0.04, *repo.lastLog.AccountStatsCost, 1e-12)
 }
+
+func TestAnyTokenAzureWSCompatibility(t *testing.T) {
+	cfg := &config.Config{}
+	ws := &cfg.Gateway.OpenAIWS
+	ws.Enabled, ws.APIKeyEnabled, ws.ResponsesWebsocketsV2 = true, true, true
+	svc := &OpenAIGatewayService{cfg: cfg}
+	for _, auth := range []string{"api_key", "entra"} {
+		for _, protocol := range []string{"force_chat_completions", "force_responses", ""} {
+			a := &Account{Name: "AT-CHANNEL-azure", Type: AccountTypeAPIKey, Platform: PlatformOpenAI, Concurrency: 1,
+				Credentials: map[string]any{"anytoken_azure_auth": auth}, Extra: map[string]any{"openai_responses_mode": protocol, "openai_apikey_responses_websockets_v2_enabled": true}}
+			for _, v2 := range []bool{false, true} {
+				ws.ModeRouterV2Enabled = v2
+				for _, mode := range []string{"off", "ctx_pool", "passthrough", "http_bridge"} {
+					a.Extra["openai_apikey_responses_websockets_v2_mode"] = mode
+					require.Equal(t, OpenAIUpstreamTransportHTTPSSE, NewOpenAIWSProtocolResolver(cfg).Resolve(a).Transport)
+					require.False(t, svc.isOpenAIAccountTransportCompatible(a, OpenAIUpstreamTransportResponsesWebsocketV2))
+					require.Equal(t, v2 && protocol == "force_responses" && mode != "off", svc.isOpenAIAccountTransportCompatible(a, OpenAIUpstreamTransportResponsesWebsocketV2Ingress))
+					_, err := svc.buildOpenAIResponsesWSURL(a)
+					require.Error(t, err)
+				}
+			}
+		}
+	}
+}

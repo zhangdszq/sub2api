@@ -2304,14 +2304,25 @@ func normalizeOpenAIWSIngressDefaultMode(mode string) string {
 	return OpenAIWSIngressModeCtxPool
 }
 
-// ResolveOpenAIResponsesWebSocketV2Mode 返回账号在 WSv2 ingress 下的有效模式（off/ctx_pool/passthrough）。
-//
+// ResolveOpenAIResponsesWebSocketV2Mode is shared by scheduling and client ingress.
+// Azure deployment authentication and API version rewriting require HTTP.
+func (a *Account) ResolveOpenAIResponsesWebSocketV2Mode(defaultMode string) string {
+	mode := a.configuredOpenAIWSMode(defaultMode)
+	if mode == OpenAIWSIngressModeOff || !managedAzureAccount(a) {
+		return mode
+	}
+	if a.Extra["openai_responses_mode"] != "force_responses" {
+		return OpenAIWSIngressModeOff
+	}
+	return OpenAIWSIngressModeHTTPBridge
+}
+
 // 优先级：
 // 1. 分类型 mode 新字段（string）
 // 2. 分类型 enabled 旧字段（bool）
 // 3. 兼容 enabled 旧字段（bool）
 // 4. defaultMode（非法时回退 ctx_pool）
-func (a *Account) ResolveOpenAIResponsesWebSocketV2Mode(defaultMode string) string {
+func (a *Account) configuredOpenAIWSMode(defaultMode string) string {
 	resolvedDefault := normalizeOpenAIWSIngressDefaultMode(defaultMode)
 	if a == nil || !a.IsOpenAI() {
 		return OpenAIWSIngressModeOff

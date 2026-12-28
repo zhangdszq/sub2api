@@ -30,6 +30,9 @@ func (s *OpenAIGatewayService) buildOpenAIResponsesWSURL(account *Account) (stri
 	if account == nil {
 		return "", errors.New("account is nil")
 	}
+	if managedAzureAccount(account) {
+		return "", errors.New("managed Azure deployments require HTTP transport")
+	}
 	var targetURL string
 	switch account.Type {
 	case AccountTypeOAuth:

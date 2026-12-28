@@ -173,6 +173,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	wsPath := "-"
 	if forceHTTPBridge {
 		wsHost = "xai-http-bridge"
+		if managedAzureAccount(account) {
+			wsHost = "azure-http-bridge"
+		}
 		wsPath = "/v1/responses"
 	} else {
 		var err error

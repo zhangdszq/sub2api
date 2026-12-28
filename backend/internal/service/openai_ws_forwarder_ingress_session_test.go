@@ -1393,6 +1393,10 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughHeade
 }
 
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_HTTPBridgeModeRelaysHTTPStream(t *testing.T) {
+	t.Run("standard", func(t *testing.T) { testHTTPBridgeModeRelaysHTTPStream(t, false) })
+	t.Run("azure", func(t *testing.T) { testHTTPBridgeModeRelaysHTTPStream(t, true) })
+}
+func testHTTPBridgeModeRelaysHTTPStream(t *testing.T, azure bool) {
 	gin.SetMode(gin.TestMode)
 
 	cfg := &config.Config{}
@@ -1442,6 +1446,14 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_HTTPBridgeModeRe
 		},
 	}
 
+	if azure {
+		account.Name = "AT-CHANNEL-test"
+		account.Credentials["base_url"] = "https://example.openai.azure.com/openai/v1"
+		account.Credentials["anytoken_azure_auth"] = "api_key"
+		account.Credentials["anytoken_azure_api_version"] = "2025-04-01-preview"
+		account.Credentials["model_mapping"] = map[string]any{"gpt-5.1": "demo-deployment"}
+		account.Extra = map[string]any{"openai_responses_mode": "force_responses"}
+	}
 	serverErrCh := make(chan error, 1)
 	resultCh := make(chan *OpenAIForwardResult, 1)
 	hooks := &OpenAIWSIngressHooks{
@@ -1541,6 +1553,14 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_HTTPBridgeModeRe
 	}
 
 	require.NotNil(t, upstream.lastReq, "http_bridge 模式应调用 HTTP 上游")
+	if azure {
+		require.Equal(t, "https://example.openai.azure.com/openai/responses?api-version=2025-04-01-preview", upstream.lastReq.URL.String())
+		require.Equal(t, "sk-test", upstream.lastReq.Header.Get("api-key"))
+		require.Empty(t, upstream.lastReq.Header.Get("Authorization"))
+		require.True(t, HTTPUpstreamRedirectsDisabled(upstream.lastReq.Context()))
+		require.Equal(t, "demo-deployment", gjson.GetBytes(upstream.lastBody, "model").String())
+		return
+	}
 	require.Equal(t, "true", upstream.lastReq.Header.Get(responsesLiteHeader))
 	require.True(t, gjson.GetBytes(upstream.lastBody, "parallel_tool_calls").Exists())
 	require.False(t, gjson.GetBytes(upstream.lastBody, "parallel_tool_calls").Bool())
