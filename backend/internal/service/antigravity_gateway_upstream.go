@@ -51,9 +51,12 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 	// 能力维度 sanitize：Anthropic-compatible 上游透传路径也需要保证 body↔beta header
 	// 对称。客户端 anthropic-beta header 不含 context-management-2025-06-27 但 body 带
 	// context_management 时 strip，与 Anthropic 直连 / Bedrock / Vertex 路径保持一致。
-	clientBeta := anthropicClientBetaHeader(c.Request.Header)
+	headers := c.Request.Header.Clone()
+	PairSafeguardsBeta(headers, body)
+	clientBeta := anthropicClientBetaHeader(headers)
 	if err := checkSafeguardsBeta(body, clientBeta); err != nil {
-		return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		MarkAnthropicValidationFailure(c)
+		return nil, err
 	}
 	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, clientBeta); changed {
 		body = sanitized

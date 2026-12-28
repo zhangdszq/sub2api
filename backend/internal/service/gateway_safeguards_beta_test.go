@@ -37,3 +37,16 @@ func TestAnthropicSafeguardsBedrockForward(t *testing.T) {
 	require.Contains(t, gjson.GetBytes(upstream.lastBody, "anthropic_beta").Raw, safeguardsBeta)
 	require.True(t, gjson.GetBytes(upstream.lastBody, "safeguards.review").Bool())
 }
+
+func TestAnthropicSafeguardsNativePairBeforeOverride(t *testing.T) {
+	body := []byte(`{"model":"k3","safeguards":{"review":true},"messages":[]}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Set("Anthropic-Beta", "compact-2026-01-12")
+	svc := &OpenAIGatewayService{}
+	req, wire, err := svc.buildNativeAnthropicUpstreamRequest(t.Context(), c, nativeAnthropicTestAccount(), body, "test", "https://upstream.example/v1/messages")
+	require.NoError(t, err)
+	require.True(t, gjson.GetBytes(wire, "safeguards.review").Bool())
+	require.True(t, containsBetaToken(anthropicClientBetaHeader(req.Header), safeguardsBeta))
+	require.Equal(t, "compact-2026-01-12", anthropicClientBetaHeader(c.Request.Header))
+}

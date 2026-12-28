@@ -136,7 +136,7 @@ func serveMessagesScenario(t *testing.T, sc preContentFailoverScenario) (*httpte
 	apiKey := &service.APIKey{
 		ID: 9102, GroupID: &groupID,
 		User:  &service.User{ID: 9103, Status: service.StatusActive},
-		Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowMessagesDispatch: true},
+		Group: &service.Group{ID: groupID, Platform: sc.accounts[0].Platform, Status: service.StatusActive, AllowMessagesDispatch: true},
 	}
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
@@ -333,4 +333,27 @@ func TestOpenAIMessagesHTTPStatusFailoverExhaustedIgnoresPassthroughRule(t *test
 	require.Equal(t, 1, upstream.calls(), "body: %q", body)
 	require.NotEqual(t, http.StatusTeapot, rec.Code, "body: %q", body)
 	require.Equal(t, "Upstream service temporarily unavailable", gjson.Get(body, "error.message").String(), "body: %q", body)
+}
+
+func TestAnthropicSafeguardsNativeOverrideIsLocal(t *testing.T) {
+	accounts := preContentAccounts(2)
+	for i := range accounts {
+		accounts[i].Platform = service.PlatformKimi
+		creds := accounts[i].Credentials
+		creds["api_protocol"] = service.APIProtocolAnthropic
+		creds["api_base_urls"] = map[string]any{service.APIProtocolAnthropic: "http://anthropic.example"}
+	}
+	// Only the preferred account has a conflicting override. A retry would hit upstream.
+	accounts[0].Credentials["header_override_enabled"] = true
+	accounts[0].Credentials["header_overrides"] = map[string]any{"anthropic-beta": "compact-2026-01-12"}
+	rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
+		accounts:    accounts,
+		requestBody: `{"model":"gpt-5.4","max_tokens":32,"safeguards":{"review":true},"messages":[{"role":"user","content":"hi"}]}`,
+		respond:     func(int) (*http.Response, error) { return nil, io.ErrUnexpectedEOF },
+	})
+	require.Zero(t, upstream.calls())
+	require.Equal(t, 400, rec.Code, rec.Body.String())
+	require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+	require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+	require.Contains(t, rec.Body.String(), "safeguards")
 }

@@ -1436,6 +1436,15 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsAnthropic(c.Request.Context(), c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
+		// A native Messages beta conflict is a local validation failure.
+		// The account slot has been released. Never retry or score this as a provider error.
+		var betaBlocked *service.BetaBlockedError
+		if result == nil && errors.As(err, &betaBlocked) {
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			service.MarkAnthropicValidationFailure(c)
+			h.anthropicStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", betaBlocked.Message, streamStarted || c.Writer.Written())
+			return
+		}
 		var cyberBlockBodyMsg []byte
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyMsg = body
