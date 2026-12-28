@@ -140,7 +140,7 @@ func TestEnterpriseAliasesConflictHTTP400(t *testing.T) {
 		`"max_output_tokens":64,"stop":"abc","stop_sequences":["def"]`,
 		`"max_output_tokens":64,"tool_choice":"required"`,
 		`"max_output_tokens":64,"shared_space_id":"s","uid":"not-empty"`,
-		`"max_output_tokens":64,"safeguards":{}`,
+		`"max_output_tokens":64,"unsupported_option":{}`,
 		`"max_output_tokens":64,"output_config":{"Effort":"high"},"reasoning_effort":"low"`,
 	} {
 		body := []byte(`{"model":"claude-opus-5-5","stream":true,"messages":[{"role":"user","content":"test"}],` + fields + `}`)

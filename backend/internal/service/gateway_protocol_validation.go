@@ -49,6 +49,7 @@ var anthropicMessagesAllowedTopLevelFields = map[string]struct{}{
 	"stop_sequences":        {},
 	"metadata":              {},
 	"tools":                 {},
+	"safeguards":            {}, // Auto mode review. Preserve the client field and its dangerous-tool-use beta.
 	"tool_choice":           {},
 	"thinking":              {},
 	"service_tier":          {},

@@ -65,7 +65,7 @@ func TestGatewayLocalValidationTrace(t *testing.T) {
 	for _, tc := range []struct{ path, kind, field string }{
 		{"/v1/messages", "messages", "unsupported_field"},
 		{"/v1/messages/count_tokens", "count_tokens", "unsupported_field"},
-		{"/v1/messages", "messages", "safeguards"},
+		{"/v1/messages", "messages", "safeguards_typo"},
 	} {
 		start := time.Now()
 		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(
