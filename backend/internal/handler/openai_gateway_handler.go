@@ -699,7 +699,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// Select account supporting the requested model
 		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
+			service.WithChannelProtocol(c.Request.Context(), service.APIProtocolResponses),
 			apiKey.GroupID,
 			previousResponseID,
 			sessionHash,
@@ -925,6 +925,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			} else {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
+					failoverErr = failoverErr.ForChannel(account)
 					if failoverClientGone(c) {
 						reqLog.Info("openai.failover_aborted_client_disconnected",
 							zap.Int64("account_id", account.ID),
@@ -1352,7 +1353,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		reqLog.Debug("openai_messages.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
+			service.WithChannelProtocol(c.Request.Context(), service.APIProtocolAnthropic),
 			apiKey.GroupID,
 			"", // no previous_response_id
 			sessionHash,
@@ -1521,6 +1522,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			} else {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
+					failoverErr = failoverErr.ForChannel(account)
 					if failoverClientGone(c) {
 						reqLog.Info("openai_messages.failover_aborted_client_disconnected",
 							zap.Int64("account_id", account.ID),
@@ -1679,6 +1681,14 @@ func (h *OpenAIGatewayHandler) anthropicStreamingAwareError(c *gin.Context, stat
 
 // handleAnthropicFailoverExhausted maps upstream failover errors to Anthropic format.
 func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	if failoverErr != nil && failoverErr.ChannelFailure != nil {
+		safe := failoverErr.ChannelFailure
+		if failoverErr.StatusCode == http.StatusUnauthorized {
+			sanitizeExhaustedUpstream401(c, streamStarted)
+		}
+		h.anthropicStreamingAwareError(c, safe.Status, safe.Type, safe.Message, streamStarted)
+		return
+	}
 	if failoverErr != nil && failoverErr.StatusCode == http.StatusUnauthorized {
 		sanitizeExhaustedUpstream401(c, streamStarted)
 	} else if failoverErr != nil {
@@ -2925,7 +2935,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			ctx,
+			service.WithChannelProtocol(ctx, service.APIProtocolResponses),
 			apiKey.GroupID,
 			previousResponseID,
 			sessionHash,
@@ -3174,6 +3184,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return mapping.MappedModel, nil
 			},
 			BeforeTurn: func(turn int) error {
+				if turn > 1 && account.ManagedChannel() {
+					fresh, err := h.apiKeyService.GetByID(ctx, apiKey.ID)
+					if err != nil || fresh == nil || !fresh.IsActive() || fresh.IsExpired() || fresh.IsQuotaExhausted() ||
+						fresh.User == nil || !fresh.User.IsActive() || (fresh.GroupID != nil && (fresh.Group == nil || !fresh.Group.IsActive())) ||
+						fresh.UserID != apiKey.UserID || fresh.Key != apiKey.Key || (fresh.GroupID == nil) != (apiKey.GroupID == nil) ||
+						(fresh.GroupID != nil && *fresh.GroupID != *apiKey.GroupID) {
+						return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "key authorization changed, reconnect", nil)
+					}
+				}
 				// turn==1 的会话屏蔽已由握手层检查覆盖；连接内 flag 只拦截后续 turn。
 				if cyberBlockedThisConn && !h.cyberPolicyLogOnly(c, apiKey) {
 					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, cyberSessionBlockedClientMsg, nil)
@@ -3666,6 +3685,14 @@ func (h *OpenAIGatewayHandler) handleConcurrencyError(c *gin.Context, err error,
 }
 
 func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	if failoverErr != nil && failoverErr.ChannelFailure != nil {
+		safe := failoverErr.ChannelFailure
+		if failoverErr.StatusCode == http.StatusUnauthorized {
+			sanitizeExhaustedUpstream401(c, streamStarted)
+		}
+		h.handleStreamingAwareError(c, safe.Status, safe.Type, safe.Message, streamStarted)
+		return
+	}
 	if failoverErr == nil {
 		h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, streamStarted)
 		return

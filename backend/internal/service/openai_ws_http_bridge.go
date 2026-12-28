@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const (
@@ -383,6 +384,9 @@ func buildOpenAIWSHTTPBridgeFailedEvent(responseID, model string, createdAt int6
 	code := strings.TrimSpace(gjson.GetBytes(source, "error.code").String())
 	if code == "" {
 		code = strings.TrimSpace(gjson.GetBytes(source, "response.error.code").String())
+	}
+	if code == "" {
+		code = strings.TrimSpace(gjson.GetBytes(source, "code").String())
 	}
 	if code == "" {
 		code = "upstream_error"
@@ -756,7 +760,11 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 			clientMessage = rewritten
 		}
-		clientMessage = channelPolicy.streamError(account, "response.failed", clientMessage, originalModel)
+		if channelPolicy != nil {
+			// Classify the original bare frame before synthesis drops its status.
+			detail := channelPolicy.streamDetail(account, bareErrorPayload)
+			clientMessage, _ = sjson.SetBytes(clientMessage, "response.error", detail)
+		}
 		messages := append(pendingClientMessages, clientMessage)
 		pendingClientMessages = nil
 		pendingClientMessageBytes = 0

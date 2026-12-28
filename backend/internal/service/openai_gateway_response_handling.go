@@ -530,6 +530,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		// Extract data from SSE line (supports both "data: " and "data:" formats)
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
+			wireData := dataBytes
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
@@ -730,7 +731,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				line = s.replaceModelInSSELine(line, mappedModel, originalModel)
 			}
 			if policy != nil && (eventType == "response.failed" || eventType == "error") {
-				line = "data: " + string(policy.streamError(account, eventType, dataBytes, originalModel))
+				line = "data: " + string(policy.streamError(account, eventType, wireData, originalModel))
 			} else if passChannelResponse && !forceFlushFailedEvent {
 				line = wireLine
 			}

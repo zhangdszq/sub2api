@@ -1,10 +1,12 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -198,7 +200,7 @@ func (p channelForwarding) streamError(a *Account, event string, body []byte, pu
 			out["code"] = code
 		}
 	}
-	if seq := gjson.GetBytes(body, "sequence_number"); event != "" && seq.Type == gjson.Number {
+	if seq := gjson.GetBytes(body, "sequence_number"); seq.Type == gjson.Number && seq.Int() >= 0 {
 		out["sequence_number"] = seq.Int()
 	}
 	data, _ := json.Marshal(out)
@@ -207,15 +209,9 @@ func (p channelForwarding) streamError(a *Account, event string, body []byte, pu
 
 // Keep error disclosure independent of the upstream transport and global passthrough rules.
 func (p channelForwarding) streamDetail(a *Account, payload []byte) gin.H {
-	status := openAIStreamFailedEventSemanticStatus(payload, extractOpenAISSEErrorMessage(payload))
-	if status == http.StatusBadGateway {
-		status = http.StatusBadRequest // an unclassified error frame has no HTTP status
-		for _, path := range openAIStreamErrorStatusPaths {
-			if gjson.GetBytes(payload, path).Int() >= 500 {
-				status = http.StatusBadGateway
-				break
-			}
-		}
+	status := http.StatusBadGateway
+	if channelInputError(payload) {
+		status = http.StatusBadRequest
 	}
 	_, detail := p.errorDetail(a, status, payload)
 	return detail
@@ -244,4 +240,125 @@ func (p channelForwarding) failureJSON(a *Account, body []byte, publicModel stri
 		return []byte(gjson.GetBytes(frame, "response").Raw)
 	}
 	return p.streamError(a, "", body, publicModel)
+}
+
+// A failed SSE frame does not have an HTTP status. Unknown failures and
+// provider/authentication failures must not disclose their message.
+func channelInputError(body []byte) bool {
+	safe := false
+	for _, prefix := range []string{"", "response.", "error.", "response.error."} {
+		for _, key := range []string{"status", "status_code", "http_status", "http_status_code", "code"} {
+			n := gjson.GetBytes(body, prefix+key).Int()
+			if n == 401 || n == 403 || n >= 500 {
+				return false
+			}
+		}
+		for _, key := range []string{"type", "code"} {
+			value := strings.ToLower(gjson.GetBytes(body, prefix+key).String())
+			if channelPrivateError.MatchString(value) {
+				return false
+			}
+			switch value {
+			case "invalid_request_error", "invalid_request", "bad_request", "invalid_argument", "invalid_parameter", "bad_input", "bad_field", "context_length_exceeded", "context_limit", "unsupported_parameter", "missing_required_parameter":
+				safe = true
+			}
+		}
+	}
+	return safe
+}
+
+var channelPrivateError = regexp.MustCompile("server|internal|auth|forbidden|permission|api_key|access_denied|overload|unavailable")
+
+type channelProtocolKey struct{}
+
+// RequiredCapability can be Chat for a Responses request. Carry the actual
+// incoming wire protocol independently through sticky, legacy and scored routing.
+func WithChannelProtocol(ctx context.Context, protocol string) context.Context {
+	return context.WithValue(ctx, channelProtocolKey{}, protocol)
+}
+func channelAccepts(ctx context.Context, a *Account) bool {
+	p := managedForwarding(a)
+	if p == nil || ctx == nil || p.on("autoConvert") {
+		return true
+	}
+	inbound, _ := ctx.Value(channelProtocolKey{}).(string)
+	if inbound == "" {
+		return true
+	}
+	mode, _ := a.Extra["openai_responses_mode"].(string)
+	switch inbound {
+	case APIProtocolResponses:
+		return mode == "auto" || mode == "force_responses"
+	case APIProtocolChatCompletions:
+		return mode == "auto" || mode == "force_chat_completions"
+	default:
+		return false
+	}
+}
+
+func (s *OpenAIGatewayService) channelBridgeAllowed(a *Account) bool {
+	if s == nil || s.cfg == nil {
+		return false
+	}
+	ws := s.cfg.Gateway.OpenAIWS
+	return ws.Enabled && ws.APIKeyEnabled && !ws.ForceHTTP && a.ResolveOpenAIResponsesWebSocketV2Mode(OpenAIWSIngressModeOff) == OpenAIWSIngressModeHTTPBridge
+}
+
+func (a *Account) ManagedChannel() bool { return managedForwarding(a) != nil }
+
+// A connection owns a snapshot of credentials, model mapping and permissions.
+// When any of them changes, require a new handshake instead of reusing it.
+func (s *OpenAIGatewayService) channelTurnAllowed(ctx context.Context, a *Account, groupID int64, model string) bool {
+	if !a.ManagedChannel() {
+		return true
+	}
+	if s.accountRepo == nil {
+		return false
+	}
+	current, err := s.accountRepo.GetByID(ctx, a.ID)
+	if err != nil || current == nil || !current.ManagedChannel() || !current.IsSchedulable() || !s.channelBridgeAllowed(current) {
+		return false
+	}
+	var group *int64
+	if groupID > 0 {
+		group = &groupID
+	}
+	for _, key := range []string{"api_key", "base_url", "anytoken_azure_auth", "anytoken_azure_api_version"} {
+		if current.GetCredential(key) != a.GetCredential(key) {
+			return false
+		}
+	}
+	return openAIStickyAccountMatchesGroup(current, group) && current.IsModelSupported(model) &&
+		current.Extra["openai_responses_mode"] == a.Extra["openai_responses_mode"] &&
+		reflect.DeepEqual(managedForwarding(current), managedForwarding(a)) &&
+		reflect.DeepEqual(current.GetModelMapping(), a.GetModelMapping()) && current.Concurrency == a.Concurrency
+}
+
+// The original body is retained for internal diagnostics and retry decisions.
+// Only the safe copy below may be rendered after exhausting failover.
+type ChannelFailure struct {
+	Status        int
+	Type, Message string
+}
+
+func (e *UpstreamFailoverError) ForChannel(a *Account) *UpstreamFailoverError {
+	p := managedForwarding(a)
+	if e == nil || p == nil {
+		return e
+	}
+	copyErr := *e
+	status := e.StatusCode
+	if status < 400 || status > 599 {
+		status = http.StatusBadGateway
+	}
+	body := e.ResponseBody
+	if e.StreamFailedFrame != nil {
+		body = e.StreamFailedFrame.Payload
+		if !channelInputError(body) {
+			status = http.StatusBadGateway
+		}
+	}
+	status, detail := p.errorDetail(a, status, body)
+	copyErr.ChannelFailure = &ChannelFailure{Status: status, Type: detail["type"].(string), Message: detail["message"].(string)}
+	return &copyErr
 }
