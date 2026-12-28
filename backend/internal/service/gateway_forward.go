@@ -228,6 +228,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	wireSpeedResolved := false
 	defer func() {
 		if result != nil {
+			if parsed != incoming && parsed.Body != nil {
+				result.ForwardedPayloadHash = HashUsageRequestPayload(parsed.Body.Bytes())
+			}
 			speed := effectiveWireSpeed
 			if !wireSpeedResolved && parsed.Body != nil {
 				speed = strings.ToLower(strings.TrimSpace(gjson.GetBytes(parsed.Body.Bytes(), "speed").String()))

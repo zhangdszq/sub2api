@@ -351,7 +351,7 @@ func preservedAnthropicBeta(account *Account, model string, headers http.Header,
 		}
 	}
 	beta := mergeAnthropicBetaDropping(parseAnthropicBetaHeader(legacyBeta), keptClientBeta, drop)
-	return beta, legacyShouldSet || len(keptClientTokens) != 0, nil
+	return beta, beta != "" && (legacyShouldSet || len(keptClientTokens) != 0), nil
 }
 
 func sameAnthropicBetaTokens(a, b string) bool {

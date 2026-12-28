@@ -209,3 +209,86 @@ func TestClaude55MessagesMetadataAfterAdaptation(t *testing.T) {
 		require.Equal(t, !supplied, gjson.GetBytes(sent, "metadata.user_id").Exists())
 	}
 }
+
+func TestClaude55MessagesAPIKeyNativeContext(t *testing.T) {
+	for _, mode := range []string{ClaudeInjectionModeFull, ClaudeInjectionModeMicro, ClaudeInjectionModeZero} {
+		for _, passthrough := range []bool{false, true} {
+			for _, count := range []bool{false, true} {
+				for _, block := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/passthrough=%v/count=%v/block=%v", mode, passthrough, count, block), func(t *testing.T) {
+						upstream := &protocolFixtureUpstream{respond: func(req *http.Request, body []byte) (*http.Response, error) {
+							require.Empty(t, anthropicProtocolHeaderValues(req.Header, "anthropic-beta"), "no empty header or stale 1M beta")
+							require.Equal(t, "claude-haiku-5-5", gjson.GetBytes(body, "model").String())
+							require.Equal(t, "adaptive", gjson.GetBytes(body, "thinking.type").String())
+							require.False(t, gjson.GetBytes(body, "thinking.budget_tokens").Exists())
+							if count {
+								return protocolFixtureResponse(200, "application/json", `{"input_tokens":12}`), nil
+							}
+							require.Equal(t, int64(64), gjson.GetBytes(body, "max_tokens").Int())
+							return protocolFixtureResponse(200, "application/json", `{"id":"msg_fixture","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":4}}`), nil
+						}}
+						svc, account := newProtocolFixtureService(t, upstream)
+						account.Type = AccountTypeAPIKey
+						account.Credentials = map[string]any{"api_key": "fixture", "model_mapping": map[string]any{"public-model": "claude-haiku-5-5"}}
+						account.Extra = map[string]any{"anthropic_passthrough": passthrough}
+						settings := map[string]string{}
+						if block {
+							settings[SettingKeyBetaPolicySettings] = `{"rules":[{"beta_token":"context-1m-*","action":"block","scope":"all","error_message":"blocked by test policy"}]}`
+						}
+						svc.settingService = NewSettingService(&gatewayTTLSettingRepo{data: settings}, svc.cfg)
+						path := "/v1/messages"
+						raw := `{"model":"public-model","thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hello"}]`
+						if count {
+							path += "/count_tokens"
+						} else {
+							raw += `,"max_tokens":64`
+						}
+						raw += "}"
+						ctx := context.WithValue(t.Context(), trustedClaudeInjectionModeContextKey{}, mode)
+						c, _ := gin.CreateTestContext(httptest.NewRecorder())
+						c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(raw)).WithContext(ctx)
+						c.Request.Header.Set("Anthropic-Beta", claude.BetaContext1M)
+						parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(raw)), PlatformAnthropic)
+						require.NoError(t, err)
+						var result *ForwardResult
+						if count {
+							err = svc.ForwardCountTokens(ctx, c, account, parsed)
+						} else {
+							result, err = svc.Forward(ctx, c, account, parsed)
+						}
+						if block {
+							require.ErrorContains(t, err, "blocked by test policy")
+							require.True(t, IsGatewayRequestValidationError(err))
+							require.Empty(t, upstream.bodies)
+							return
+						}
+						require.NoError(t, err)
+						require.Len(t, upstream.bodies, 1)
+						require.Equal(t, raw, string(parsed.Body.Bytes()))
+						if !count {
+							require.NotNil(t, result)
+							require.Equal(t, HashUsageRequestPayload(upstream.bodies[0]), result.ForwardedPayloadHash)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestClaude55MessagesBudgetAndVertexDates(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-5@20261007", "claude-haiku-5-5@20261007"} {
+		for _, budget := range []string{"1024", "0", "1.5", `"1024"`, "null", `1024,"budget_tokens":4096`} {
+			raw := `{"model":"alias","thinking":{"type":"enabled","budget_tokens":` + budget + `},"messages":[]}`
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(raw)), PlatformAnthropic)
+			require.NoError(t, err)
+			next, err := (anthropicRequestPolicy{}).prepareClaudeMessages(parsed, model)
+			if budget != "1024" {
+				require.Error(t, err, budget)
+				continue
+			}
+			require.NoError(t, err)
+			require.Equal(t, "adaptive", gjson.GetBytes(next.Body.Bytes(), "thinking.type").String())
+		}
+	}
+}

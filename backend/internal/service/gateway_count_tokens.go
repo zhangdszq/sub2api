@@ -74,7 +74,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		s.countTokensError(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
 		return err
 	}
-	if preserveProtocol && c != nil && c.Request != nil {
+	if account != nil && account.Platform == PlatformAnthropic && c != nil && c.Request != nil {
 		policy := s.evaluateBetaPolicy(ctx, anthropicClientBetaHeader(c.Request.Header), account, validationModel)
 		if policy.blockErr != nil {
 			s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", policy.blockErr.Error())
@@ -609,20 +609,23 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 	if c != nil && c.Request != nil {
 		clientHeaders = c.Request.Header
 	}
-	clientBeta := getHeaderRaw(clientHeaders, "anthropic-beta")
-	// 账号覆写了 anthropic-beta 时，覆写值即最终上游值：净化以覆写值为准
-	if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
-		clientBeta = beta
-	}
+	model := gjson.GetBytes(body, "model").String()
+	clientBeta := anthropicClientBetaHeader(clientHeaders)
+	filter := s.getBetaPolicyFilterSet(ctx, c, account, model)
 	if preserveAnthropicClientSemantics(ctx) {
 		var err error
-		model := gjson.GetBytes(body, "model").String()
-		clientBeta, _, err = preservedAnthropicBeta(account, model, clientHeaders, clientBeta, clientBeta != "", s.getBetaPolicyFilterSet(ctx, c, account, model))
+		clientBeta, _, err = preservedAnthropicBeta(account, model, clientHeaders, clientBeta, clientBeta != "", filter)
 		if err != nil {
 			return nil, err
 		}
-	} else if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, clientBeta); changed {
-		body = sanitized
+	} else {
+		clientBeta = stripBetaTokensWithSet(clientBeta, filter)
+		if override, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
+			clientBeta = override
+		}
+		if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, clientBeta); changed {
+			body = sanitized
+		}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
@@ -656,6 +659,12 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 	}
 	if getHeaderRaw(req.Header, "anthropic-version") == "" {
 		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
+	}
+
+	// Do not let the allowlist copy restore the unfiltered client header.
+	deleteHeaderAllForms(req.Header, "anthropic-beta")
+	if clientBeta != "" {
+		setHeaderRaw(req.Header, "anthropic-beta", clientBeta)
 	}
 
 	// 账号级请求头覆写（最终生效，覆盖上面所有来源的同名头）

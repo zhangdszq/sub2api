@@ -733,8 +733,7 @@ func mergeAnthropicBetaDropping(required []string, incoming string, drop map[str
 //   - shouldSet=false 意为“不主动设置 anthropic-beta header”，与原代码“
 //     API-key 账号 + 客户端未传 anthropic-beta + InjectBetaForAPIKey 未开启或
 //     requestNeedsBetaFeatures=false”的行为对齐。
-//   - shouldSet=true 时 value 可能为空字符串（例如客户端透传的 beta 被 dropSet
-//     全部过滤掉），这与原代码中 setHeaderRaw 的结果一致。
+//   - API Key 请求的客户端 beta 全部被通道过滤时，不发送空请求头。
 //
 // clientHeaders 是客户端原始 HTTP header（通常为 c.Request.Header）；nil 时按“客户端
 // 未传”处理。body 是已经 metadata 重写 / billing version sync 之后但未 sanitize 上游
@@ -766,7 +765,8 @@ func (s *GatewayService) computeFinalAnthropicBeta(
 
 	// API-key accounts
 	if clientBeta != "" {
-		return stripBetaTokensWithSet(clientBeta, effectiveDropSet), true
+		filtered := stripBetaTokensWithSet(clientBeta, effectiveDropSet)
+		return filtered, filtered != ""
 	}
 	if s.cfg != nil && s.cfg.Gateway.InjectBetaForAPIKey {
 		if requestNeedsBetaFeatures(body) {
@@ -823,7 +823,8 @@ func (s *GatewayService) computeFinalCountTokensAnthropicBeta(
 
 	// API-key accounts
 	if clientBeta != "" {
-		return stripBetaTokensWithSet(clientBeta, effectiveDropSet), true
+		filtered := stripBetaTokensWithSet(clientBeta, effectiveDropSet)
+		return filtered, filtered != ""
 	}
 	if s.cfg != nil && s.cfg.Gateway.InjectBetaForAPIKey {
 		if requestNeedsBetaFeatures(body) {
