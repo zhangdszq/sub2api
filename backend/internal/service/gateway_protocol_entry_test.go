@@ -143,21 +143,26 @@ func TestNativeAnthropicProtocolKeepsClientCacheAndMetadata(t *testing.T) {
 	require.JSONEq(t, gjson.Get(body, "system.0").Raw, sys[2].Raw)
 }
 
-func TestContext1MRejectionIsLocalAndDoesNotStripBeta(t *testing.T) {
+func TestContext1MNativeWindowAndBetaPolicy(t *testing.T) {
 	for _, model := range []string{"claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-5-5"} {
 		t.Run(model, func(t *testing.T) {
 			upstream := &protocolFixtureUpstream{respond: func(r *http.Request, _ []byte) (*http.Response, error) {
-				require.Contains(t, getHeaderRaw(r.Header, "anthropic-beta"), claude.BetaContext1M)
+				require.Equal(t, model == "claude-sonnet-5-5", containsBetaToken(anthropicClientBetaHeader(r.Header), claude.BetaContext1M))
 				return protocolFixtureResponse(200, "application/json", `{"type":"message","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`), nil
 			}}
 			svc, account := newProtocolFixtureService(t, upstream)
 			account.Type = AccountTypeOAuth
-			body := `{"model":"` + model + `","messages":[{"role":"user","content":"short"}],"max_tokens":64}`
+			content := "short"
+			if model == "claude-haiku-5-5" {
+				content = strings.Repeat("long prompt ", 100000) + "end-marker"
+			}
+			body := `{"model":"` + model + `","messages":[{"role":"user","content":"` + content + `"}],"max_tokens":64}`
 			rec, err := protocolFixtureCall(t, svc, account, body, claude.BetaContext1M)
-			if model == "claude-sonnet-5-5" {
+			if model == "claude-sonnet-5-5" || model == "claude-haiku-5-5" {
 				require.NoError(t, err)
 				require.Equal(t, 200, rec.Code)
 				require.Len(t, upstream.bodies, 1)
+				require.Equal(t, content, gjson.GetBytes(upstream.bodies[0], "messages.0.content").String())
 				return
 			}
 			require.ErrorContains(t, err, "disabled by this channel")

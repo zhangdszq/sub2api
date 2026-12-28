@@ -87,11 +87,13 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		c.Set(betaPolicyFilterSetKey, filterSet)
 	}
 	if account != nil && account.Platform == PlatformAnthropic {
-		if err := requestPolicy.validateClaudeRequestSettings(parsed.Body.Bytes(), validationModel); err != nil {
+		prepared, err := requestPolicy.prepareClaudeMessages(parsed, validationModel)
+		if err != nil {
 			BeginAnyTokenRequestTrace(c)
 			s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return &gatewayRequestValidationError{err}
 		}
+		parsed = prepared
 	}
 
 	// The count endpoint rejects even explicit generation defaults. Only remove
@@ -614,7 +616,8 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 	}
 	if preserveAnthropicClientSemantics(ctx) {
 		var err error
-		clientBeta, _, err = preservedAnthropicBeta(account, clientHeaders, clientBeta, clientBeta != "", s.getBetaPolicyFilterSet(ctx, c, account, gjson.GetBytes(body, "model").String()))
+		model := gjson.GetBytes(body, "model").String()
+		clientBeta, _, err = preservedAnthropicBeta(account, model, clientHeaders, clientBeta, clientBeta != "", s.getBetaPolicyFilterSet(ctx, c, account, model))
 		if err != nil {
 			return nil, err
 		}
@@ -754,7 +757,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 
 	if preserveAnthropicClientSemantics(ctx) {
 		var err error
-		finalBetaHeader, finalBetaShouldSet, err = preservedAnthropicBeta(account, clientHeaders, finalBetaHeader, finalBetaShouldSet, ctEffectiveDropSet)
+		finalBetaHeader, finalBetaShouldSet, err = preservedAnthropicBeta(account, modelID, clientHeaders, finalBetaHeader, finalBetaShouldSet, ctEffectiveDropSet)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -26,6 +27,34 @@ func adaptThinkingToClaude55(body []byte, model string) []byte {
 		}
 	}
 	return body
+}
+
+// Normalize only after model mapping. Messages and count_tokens must see
+// the same settings, even for clients that preserve the native protocol.
+func (policy anthropicRequestPolicy) prepareClaudeMessages(parsed *ParsedRequest, model string) (*ParsedRequest, error) {
+	body := parsed.Body.Bytes()
+	// Only migrate a positive request for thinking. A client that explicitly
+	// disabled it must not be opted in. Adaptive has no exact budget equivalent.
+	if (claude.IsHaiku55(model) || claude.IsOpus55(model)) && gjson.GetBytes(body, "thinking.type").String() == "enabled" {
+		if b := gjson.GetBytes(body, "thinking.budget_tokens"); b.Exists() && (b.Type != gjson.Number || b.Int() <= 0 || float64(b.Int()) != b.Num) {
+			return nil, fmt.Errorf("thinking.budget_tokens must be a positive integer")
+		}
+		body = adaptThinkingToClaude55(body, model)
+		if gjson.GetBytes(body, "thinking.budget_tokens").Exists() {
+			return nil, fmt.Errorf("thinking.budget_tokens is not supported with adaptive thinking")
+		}
+		// Keep the original request intact if a later attempt maps to another model.
+		out, err := parsed.CloneForBody(body)
+		if err != nil {
+			return nil, fmt.Errorf("invalid adaptive thinking request: %w", err)
+		}
+		out.Model, out.OnUpstreamAccepted = parsed.Model, parsed.OnUpstreamAccepted
+		parsed = out
+	}
+	if err := policy.validateClaudeRequestSettings(body, model); err != nil {
+		return nil, err
+	}
+	return parsed, nil
 }
 
 // shouldApplyClaude55DefaultLowEffort checks whether the request's group is configured

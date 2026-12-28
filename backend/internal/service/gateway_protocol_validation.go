@@ -320,13 +320,15 @@ func isBillingSpendBetaToken(token string) bool {
 // An administrator's incompatible filter/override is an explicit rejection for
 // feature betas, while spend-control betas (fast-mode-*, fallback-credit-*)
 // smoothly downgrade by filtering rather than failing the request with 400.
-func preservedAnthropicBeta(account *Account, headers http.Header, legacyBeta string, legacyShouldSet bool, drop map[string]struct{}) (string, bool, error) {
+func preservedAnthropicBeta(account *Account, model string, headers http.Header, legacyBeta string, legacyShouldSet bool, drop map[string]struct{}) (string, bool, error) {
 	clientBeta := anthropicClientBetaHeader(headers)
 	clientTokens := parseAnthropicBetaHeader(clientBeta)
 	keptClientTokens := make([]string, 0, len(clientTokens))
 	for _, token := range clientTokens {
 		if betaTokenInDropSet(token, drop) {
-			if isBillingSpendBetaToken(token) {
+			// Haiku 5.5 natively supports 1M. Filtering the old opt-in does
+			// not change the window. Explicit block rules run before this step.
+			if isBillingSpendBetaToken(token) || (token == claude.BetaContext1M && claude.IsHaiku55(model)) {
 				continue
 			}
 			return "", false, &BetaBlockedError{Message: fmt.Sprintf("anthropic-beta %q is disabled by this channel; the request was not modified", token)}

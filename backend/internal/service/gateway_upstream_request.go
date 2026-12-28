@@ -157,7 +157,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// body 能力净化必须以覆写值为准，否则 header/body 不对称会被上游 400。
 	if preserveProtocol {
 		var err error
-		finalBetaHeader, finalBetaShouldSet, err = preservedAnthropicBeta(account, clientHeaders, finalBetaHeader, finalBetaShouldSet, effectiveDropSet)
+		finalBetaHeader, finalBetaShouldSet, err = preservedAnthropicBeta(account, modelID, clientHeaders, finalBetaHeader, finalBetaShouldSet, effectiveDropSet)
 		if err != nil {
 			return nil, nil, err
 		}

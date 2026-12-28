@@ -193,6 +193,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if privacyErr != nil {
 		return nil, privacyErr
 	}
+	// Track the privacy decision before thinking normalization creates its own copy.
+	clientMetadataRemoved := parsed != incoming
 	if err := s.verifyFinalTierPolicy(ctx, account, validationModel); err != nil {
 		if c != nil && c.Writer != nil && !c.Writer.Written() {
 			writeGatewayErrorResponse(c, http.StatusServiceUnavailable, "api_error", "Account is unavailable for this model")
@@ -200,13 +202,15 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		return nil, err
 	}
 	if account != nil && account.Platform == PlatformAnthropic {
-		if err := requestPolicy.validateClaudeRequestSettings(parsed.Body.Bytes(), validationModel); err != nil {
+		prepared, err := requestPolicy.prepareClaudeMessages(parsed, validationModel)
+		if err != nil {
 			BeginAnyTokenRequestTrace(c)
 			MarkAnthropicValidationFailure(c)
 			MarkResponseCommitted(c)
 			writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return nil, &gatewayRequestValidationError{err}
 		}
+		parsed = prepared
 		if s.shouldApplyClaude55DefaultLowEffort(parsed.GroupID) {
 			if next, changed := applyClaude55DefaultLowEffort(parsed.Body.Bytes(), validationModel); changed {
 				if err := parsed.ReplaceBody(next); err != nil {
@@ -268,7 +272,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// Always overwrite the cache to prevent stale values from a previous retry with a different account.
 	if account.Platform == PlatformAnthropic && c != nil {
 		clientBeta := anthropicClientBetaHeader(c.Request.Header)
-		policy := s.evaluateBetaPolicy(ctx, clientBeta, account, parsed.Model)
+		policy := s.evaluateBetaPolicy(ctx, clientBeta, account, validationModel)
 		if policy.blockErr != nil {
 			return nil, policy.blockErr
 		}
@@ -361,7 +365,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				// metadata 透传开启时跳过 metadata 注入
 				_, mimicMPT, _ := s.settingService.GetGatewayForwardingSettings(ctx)
 				// A removed client ID stays absent, including when its session was also sent in a header.
-				if !mimicMPT && parsed == incoming {
+				if !mimicMPT && !clientMetadataRemoved {
 					if metadataUserID := s.buildOAuthMetadataUserIDWithSessionHeader(parsed, account, fp, clientSessionHeader); metadataUserID != "" {
 						normalizeOpts.injectMetadata = true
 						normalizeOpts.metadataUserID = metadataUserID

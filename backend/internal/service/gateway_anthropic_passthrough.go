@@ -333,12 +333,13 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	setBeta := len(anthropicProtocolHeaderValues(clientHeaders, "anthropic-beta")) > 0
 	passthroughBetaFiltered := false
 	if preserveAnthropicClientSemantics(ctx) {
-		policy := s.evaluateBetaPolicy(ctx, clientBeta, account, gjson.GetBytes(body, "model").String())
+		model := gjson.GetBytes(body, "model").String()
+		policy := s.evaluateBetaPolicy(ctx, clientBeta, account, model)
 		if policy.blockErr != nil {
 			return nil, nil, policy.blockErr
 		}
 		var err error
-		clientBeta, setBeta, err = preservedAnthropicBeta(account, clientHeaders, "", false, policy.filterSet)
+		clientBeta, setBeta, err = preservedAnthropicBeta(account, model, clientHeaders, "", false, policy.filterSet)
 		if err != nil {
 			return nil, nil, err
 		}

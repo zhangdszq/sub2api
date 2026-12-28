@@ -113,7 +113,7 @@ func TestAnthropicProtocolPreservedBuilder(t *testing.T) {
 
 func TestAnthropicProtocolPreservedBetaRejectsPolicyConflict(t *testing.T) {
 	headers := http.Header{"Anthropic-Beta": {"allowed", "blocked"}}
-	_, _, err := preservedAnthropicBeta(nil, headers, "allowed", true, map[string]struct{}{"blocked": {}})
+	_, _, err := preservedAnthropicBeta(nil, "", headers, "allowed", true, map[string]struct{}{"blocked": {}})
 	var blocked *BetaBlockedError
 	require.ErrorAs(t, err, &blocked)
 	require.Contains(t, blocked.Message, "blocked")
@@ -127,7 +127,7 @@ func TestAnthropicProtocolPreservedBetaRejectsHeaderOverrideConflict(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			account := &Account{Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{credKeyHeaderOverrideEnabled: true, credKeyHeaderOverrides: map[string]string{tc.key: tc.value}}}
-			_, _, err := preservedAnthropicBeta(account, http.Header{"Anthropic-Beta": {"client-beta"}, "Anthropic-Version": {"2023-06-01"}}, "client-beta", true, nil)
+			_, _, err := preservedAnthropicBeta(account, "", http.Header{"Anthropic-Beta": {"client-beta"}, "Anthropic-Version": {"2023-06-01"}}, "client-beta", true, nil)
 			var blocked *BetaBlockedError
 			require.ErrorAs(t, err, &blocked)
 		})
