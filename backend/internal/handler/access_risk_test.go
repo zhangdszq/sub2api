@@ -98,6 +98,27 @@ func TestAccessRiskGate(t *testing.T) {
 	require.Equal(t, 3, calls)
 }
 
+func TestAccessRiskLoadBalancer(t *testing.T) {
+	r := gin.New()
+	require.NoError(t, r.SetTrustedProxies(nil))
+	r.GET("/", func(c *gin.Context) { c.String(200, accessClientIP(c, true, []string{"10.0.0.2"})) })
+	for _, tc := range []struct{ peer, real, chain, want string }{
+		{"127.0.0.1:70", "10.0.0.2", "192.0.2.3, 203.0.113.7, 10.0.0.2", "203.0.113.7"},
+		{"127.0.0.1:70", "10.0.0.2", "2001:db8::1, 10.0.0.2", "2001:db8::1"},
+		{"127.0.0.1:70", "10.0.0.2", "203.0.113.7, 10.0.0.3", "10.0.0.2"},
+		{"127.0.0.1:70", "10.0.0.3", "203.0.113.7, 10.0.0.3", "10.0.0.3"},
+		{"203.0.113.2:70", "10.0.0.2", "203.0.113.7, 10.0.0.2", "203.0.113.2"},
+	} {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = tc.peer
+		req.Header.Set("X-Real-IP", tc.real)
+		req.Header.Set("X-Forwarded-For", tc.chain)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, tc.want, w.Body.String())
+	}
+}
+
 func TestAccessRiskCategories(t *testing.T) {
 	require.Equal(t, "extra_usage", accessCategory(502, 400, "Third-party apps now draw from your extra usage, not your plan limits."))
 	require.Equal(t, "overloaded", accessCategory(503, 529, ""))

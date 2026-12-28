@@ -59,8 +59,11 @@ func (s *OpsService) AccessRisk() *AccessRisk {
 	return s.accessRisk
 }
 
-func (s *OpsService) UseLocalAccessProxy() bool {
-	return s.cfg != nil && !s.cfg.Server.TrustedProxiesConfigured
+func (s *OpsService) LocalAccessProxy() (bool, []string) {
+	if s.cfg == nil || s.cfg.Server.TrustedProxiesConfigured {
+		return false, nil
+	}
+	return true, s.cfg.Server.AccessRiskLoadBalancers
 }
 
 func NewAccessRisk(repo AccessRepository) *AccessRisk {

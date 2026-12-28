@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,10 +14,20 @@ import (
 
 // The standalone AnyToken nginx overwrites X-Real-IP on the loopback hop.
 // Explicit trusted proxy configuration always takes priority.
-func accessClientIP(c *gin.Context, localProxy bool) string {
+func accessClientIP(c *gin.Context, localProxy bool, loadBalancers []string) string {
 	raw := ip.GetTrustedClientIP(c)
 	if peer, err := netip.ParseAddr(c.RemoteIP()); localProxy && err == nil && peer.IsLoopback() && c.GetHeader("X-Real-IP") != "" {
 		raw = c.GetHeader("X-Real-IP")
+		// nginx appends its direct peer and overwrites X-Real-IP. The ALB
+		// appends the client immediately before it. Ignore any client-supplied prefix.
+		if slices.Contains(loadBalancers, raw) {
+			chain := strings.Split(c.GetHeader("X-Forwarded-For"), ",")
+			if n := len(chain); n >= 2 && strings.TrimSpace(chain[n-1]) == raw {
+				if client, err := netip.ParseAddr(strings.TrimSpace(chain[n-2])); err == nil && client.Zone() == "" {
+					raw = client.Unmap().String()
+				}
+			}
+		}
 	}
 	addr, err := netip.ParseAddr(raw)
 	if err != nil || addr.Zone() != "" {

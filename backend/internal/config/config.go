@@ -756,6 +756,8 @@ type PricingConfig struct {
 }
 
 type ServerConfig struct {
+	// Exact load balancer IPs immediately before the local nginx, for risk controls only.
+	AccessRiskLoadBalancers  []string  `mapstructure:"access_risk_load_balancers"`
 	Host                     string    `mapstructure:"host"`
 	Port                     int       `mapstructure:"port"`
 	Mode                     string    `mapstructure:"mode"`                  // debug/release

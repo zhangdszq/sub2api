@@ -1115,7 +1115,8 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		risk := ops.AccessRisk()
 		riskIP := ""
 		if risk != nil {
-			riskIP = accessClientIP(c, ops.UseLocalAccessProxy())
+			localProxy, loadBalancers := ops.LocalAccessProxy()
+			riskIP = accessClientIP(c, localProxy, loadBalancers)
 			if risk.Blocked(riskIP) {
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": "Request blocked by access policy"}})
 				recordAccessEvent(c, risk, riskIP, http.StatusBadRequest, nil, true)
