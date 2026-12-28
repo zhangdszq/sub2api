@@ -39,6 +39,9 @@ func (s *OpenAIGatewayService) requireAzurePrice(ctx context.Context, c *gin.Con
 }
 func azureSearchPriced(a *Account, body []byte) bool {
 	if managedAzureAccount(a) && azurePolicy(a).number("bingPerThousand") <= 0 {
+		if gjson.GetBytes(body, "web_search_options").IsObject() {
+			return false
+		}
 		for _, tool := range gjson.GetBytes(body, "tools").Array() {
 			if strings.HasPrefix(tool.Get("type").String(), "web_search") {
 				return false
@@ -71,4 +74,28 @@ func adjustAzureCost(a *Account, u OpenAIUsage, cost *CostBreakdown, multiplier 
 		cost.ActualCost += fee * multiplier
 	}
 	return cost
+}
+
+func preserveAzureUsage(next, prior OpenAIUsage) OpenAIUsage {
+	if next.bingRequests == 0 {
+		next.bingRequests = prior.bingRequests
+	}
+	next.emptyFailure = next.emptyFailure || prior.emptyFailure
+	return next
+}
+
+func AzureSearchLimit(body []byte) int {
+	if gjson.GetBytes(body, "web_search_options").IsObject() {
+		return 1
+	}
+	for _, t := range gjson.GetBytes(body, "tools").Array() {
+		if strings.HasPrefix(t.Get("type").String(), "web_search") {
+			n := gjson.GetBytes(body, "max_tool_calls").Int()
+			if n <= 0 {
+				return 1
+			}
+			return int(n)
+		}
+	}
+	return 0
 }

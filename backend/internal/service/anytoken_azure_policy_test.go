@@ -98,3 +98,66 @@ func TestAnyTokenAzureAccountingAndErrors(t *testing.T) {
 	require.False(t, channelAccepts(WithChannelProtocol(ctx, APIProtocolChatCompletions), a))
 	require.False(t, channelAccepts(WithChannelProtocol(ctx, "azure:audio_speech"), reviewAccount()))
 }
+
+func TestAnyTokenAzureReview(t *testing.T) {
+	a := azureFixture(map[string]any{"perRequest": 0.75, "bingPerThousand": 15.0, "responsesVersion": "v1", "parameters": `{"verbosity":"low","reasoning_effort":"high"}`})
+	req, _ := http.NewRequest("POST", a.GetOpenAIBaseURL()+"/responses", strings.NewReader(`{"model":"deployment","text":{"format":{"type":"text"}}}`))
+	r, err := prepareAzureRequest(req, a, nil)
+	require.NoError(t, err)
+	require.Equal(t, "/openai/v1/responses", r.URL.RequestURI())
+	body, _ := io.ReadAll(r.Body)
+	require.Equal(t, "high", gjson.GetBytes(body, "reasoning.effort").String())
+	require.Equal(t, "low", gjson.GetBytes(body, "text.verbosity").String())
+	require.Equal(t, "text", gjson.GetBytes(body, "text.format.type").String())
+	require.False(t, gjson.GetBytes(body, "reasoning_effort").Exists())
+	require.InDelta(t, 1.59, azureInflightEstimate([]Account{*a}, "public", 0, 3, 2), 1e-8)
+	require.Equal(t, 0.0, azureInflightEstimate([]Account{*a}, "other", 0, 3, 2))
+	require.False(t, azureSearchPriced(azureFixture(nil), []byte(`{"web_search_options":{}}`)))
+	require.Equal(t, 2, AzureSearchLimit([]byte(`{"tools":[{"type":"web_search"}],"max_tool_calls":2}`)))
+	for _, raw := range []string{`{"type":"response.failed","response":{"output":[]}}`, `{"type":"response.failed","response":{"usage":{"input_tokens":0}}}`} {
+		u := OpenAIUsage{InputTokens: 19}
+		parseOpenAIWSResponseUsageFromCompletedEvent([]byte(raw), &u)
+		require.True(t, u.emptyFailure)
+		require.EqualValues(t, 19, u.InputTokens)
+	}
+	u := OpenAIUsage{}
+	parseOpenAIWSResponseUsageFromCompletedEvent([]byte(`{"type":"response.completed","response":{"tool_usage":{"web_search":{"num_requests":3}},"usage":{"input_tokens":10}}}`), &u)
+	require.EqualValues(t, 3, preserveAzureUsage(OpenAIUsage{InputTokens: 10}, u).bingRequests)
+	require.True(t, azureRealtimeUpdateAllowed([]byte(`{"session":{"voice":"fixture","turn_detection":null}}`)))
+	require.False(t, azureRealtimeUpdateAllowed([]byte(`{"session":{"tools":[{}]}}`)))
+	require.True(t, channelInputError([]byte(`{"type":"response.failed","response":{"error":{"code":"content_filter"}}}`)))
+}
+
+func TestAnyTokenAzureCancellationScopedToCurrentTurn(t *testing.T) {
+	reader := &azureReader{started: true}
+	reader.cancel()
+	cancelFirst, unbind := reader.bind()
+	reader.cancel()
+	reader.cancel()
+	select {
+	case <-cancelFirst:
+	default:
+		t.Fatal("first turn did not receive cancellation")
+	}
+	unbind()
+	reader.cancel()
+	next, stop := reader.bind()
+	defer stop()
+	select {
+	case <-next:
+		t.Fatal("old cancellation reached the next request")
+	default:
+	}
+}
+
+func TestAnyTokenAzureRealtimeFailedFrame(t *testing.T) {
+	a := azureFixture(nil)
+	managedForwarding(a)["upstreamErrors"] = false
+	managedForwarding(a)["responseBody"] = false
+	data := azureRealtimeFrame(a, "response.done", []byte(`{"type":"response.done","response":{"status":"failed","model":"secret-deploy","status_details":{"error":{"message":"private detail"}}}}`), "public")
+	require.NotContains(t, string(data), "private detail")
+	require.NotContains(t, string(data), "secret-deploy")
+	require.Equal(t, "error", gjson.GetBytes(data, "type").String())
+	data = azureRealtimeFrame(a, "session.created", []byte(`{"type":"session.created","session":{"model":"secret-deploy"}}`), "public")
+	require.Equal(t, "public", gjson.GetBytes(data, "session.model").String())
+}

@@ -600,43 +600,31 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// is resolved again for each turn below so an in-connection model switch
 		// cannot reuse another model's upstream cache identity.
 		grokCacheSeedPayload := firstPayload.payloadRaw
+		var reader *azureReader
 		if azurePolicy(account)["nativeWebSocket"] == true {
-			type pending struct {
-				body []byte
-				err  error
-			}
-			frames := make(chan pending, 1)
-			stopRead := make(chan struct{})
-			defer close(stopRead)
-			cancelTurn := make(chan struct{}, 1)
-			ctx = context.WithValue(ctx, azureCancelFrames{}, azureCancelFrames{cancelTurn})
-			read := readClientMessage
-			go func() {
-				for {
-					data, err := read()
-					if err == nil && gjson.GetBytes(data, "type").String() == "response.cancel" {
-						select {
-						case cancelTurn <- struct{}{}:
-						default:
-						}
-						continue
-					}
-					select {
-					case frames <- pending{data, err}:
-					case <-stopRead:
-						return
-					}
-					if err != nil {
-						return
-					}
-				}
-			}()
+			done := make(chan struct{})
+			defer close(done)
+			readCtx := ctx
+			reader = &azureReader{done: done, frames: make(chan azureFrame, 1), read: func() ([]byte, error) {
+				_, data, err := clientConn.Read(readCtx)
+				return data, err
+			}}
+			ctx = context.WithValue(ctx, azureCancelFrames{}, reader)
 			readClientMessage = func() ([]byte, error) {
+				timeout := s.openAIWSIngressInterTurnIdleTimeout()
+				var timer <-chan time.Time
+				if timeout > 0 {
+					t := time.NewTimer(timeout)
+					defer t.Stop()
+					timer = t.C
+				}
 				select {
-				case f := <-frames:
-					return f.body, f.err
+				case frame := <-reader.frames:
+					return frame.body, frame.err
 				case <-ctx.Done():
 					return nil, ctx.Err()
+				case <-timer:
+					return nil, NewOpenAIWSClientCloseError(coderws.StatusNormalClosure, "websocket idle timeout", nil)
 				}
 			}
 		}
@@ -770,6 +758,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			if bridgeErr != nil {
 				var failoverErr *UpstreamFailoverError
+				if reader != nil && reader.started && errors.As(bridgeErr, &failoverErr) {
+					// Never replay an accepted WS create or start another reader.
+					return NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "upstream socket closed, reconnect", nil)
+				}
 				if turn > 1 && errors.As(bridgeErr, &failoverErr) && failoverErr != nil {
 					retryPayload, retrySafe, retryPayloadErr := buildOpenAIWSCurrentTurnRetryPayload(
 						currentBridgePayload.accountIdentitySourceRaw,

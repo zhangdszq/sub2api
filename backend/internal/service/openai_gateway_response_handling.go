@@ -1318,8 +1318,25 @@ func (s *OpenAIGatewayService) parseSSEUsageBytes(data []byte, usage *OpenAIUsag
 }
 
 func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType string, usage *OpenAIUsage) {
+	parseOpenAIEventUsage(data, eventType, usage)
+}
+func parseOpenAIEventUsage(data []byte, eventType string, usage *OpenAIUsage) {
 	if usage == nil || len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		return
+	}
+	if bytes.Contains(data, []byte("response.failed")) || eventType == "response.failed" {
+		if effectiveOpenAISSEEventType(data, eventType) == "response.failed" && len(gjson.GetBytes(data, "response.output").Array()) == 0 {
+			usage.emptyFailure = true
+		}
+	}
+	if bytes.Contains(data, []byte(`"tool_usage"`)) {
+		n := gjson.GetBytes(data, "response.tool_usage.web_search.num_requests")
+		if !n.Exists() {
+			n = gjson.GetBytes(data, "tool_usage.web_search.num_requests")
+		}
+		if n.Type == gjson.Number && n.Int() > 0 && float64(n.Int()) == n.Float() {
+			usage.bingRequests = n.Int()
+		}
 	}
 	// Usage is absent from nearly every delta event. Avoid full JSON validation
 	// and four gjson path scans on that hot path while retaining progressive
@@ -1335,7 +1352,7 @@ func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType
 		if !openAIUsageHasTokens(&parsedUsage) && openAIUsageHasTokens(usage) {
 			return
 		}
-		*usage = parsedUsage
+		*usage = preserveAzureUsage(parsedUsage, *usage)
 		return
 	}
 	mergeOpenAIUsageNonZero(usage, parsedUsage)

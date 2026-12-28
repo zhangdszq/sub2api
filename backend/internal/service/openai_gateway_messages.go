@@ -956,13 +956,13 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 						recordPrior(&event)
 						if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
 							if event.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+								usage = preserveAzureUsage(copyOpenAIUsageFromResponsesUsage(event.Usage), usage)
 								if response.Usage == nil {
 									response.Usage = event.Usage
 								}
 							}
 							if response.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
+								usage = preserveAzureUsage(copyOpenAIUsageFromResponsesUsage(response.Usage), usage)
 							}
 							outputSlots.fillTerminalOutput(event.Type, response)
 							return response, usage, acc, prior, nil
@@ -1008,13 +1008,13 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 
 			if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
 				if event.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+					usage = preserveAzureUsage(copyOpenAIUsageFromResponsesUsage(event.Usage), usage)
 					if response.Usage == nil {
 						response.Usage = event.Usage
 					}
 				}
 				if response.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
+					usage = preserveAzureUsage(copyOpenAIUsageFromResponsesUsage(response.Usage), usage)
 				}
 				outputSlots.fillTerminalOutput(event.Type, response)
 				return response, usage, acc, prior, nil
@@ -1166,14 +1166,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if isTerminalEvent {
 			terminalEventType = eventType
 			if event.Usage != nil {
-				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+				usage = preserveAzureUsage(copyOpenAIUsageFromResponsesUsage(event.Usage), usage)
 			}
 			if event.Response != nil {
 				if id := strings.TrimSpace(event.Response.ID); id != "" {
 					responseID = id
 				}
 				if event.Response.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+					usage = preserveAzureUsage(copyOpenAIUsageFromResponsesUsage(event.Response.Usage), usage)
 				}
 			}
 			// cyber_policy 致命不可重试：标记供 handler 事后记录；以 Anthropic SSE error 事件

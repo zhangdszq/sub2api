@@ -369,10 +369,11 @@ const (
 
 // InflightEstimateRequest 单请求估算输入。
 type InflightEstimateRequest struct {
-	Model     string
-	BodyBytes int
-	MaxTokens int
-	Kind      InflightEstimateKind
+	AzureSearchLimit int
+	Model            string
+	BodyBytes        int
+	MaxTokens        int
+	Kind             InflightEstimateKind
 	// Units 按次/按张数量（<=0 视为 1）。
 	Units int
 	// SearchCalls 叠加的搜索次数（按分组 search_price_per_1k 计）。
@@ -397,6 +398,7 @@ type inflightEstimateDeps struct {
 	// 即账号映射后的模型），因此这里取所有候选映射模型的最高估算。
 	// 仅在首选/渠道候选均无法定价（或 composite 分组）时才调用；实现只读调度器快照，
 	// 不在请求路径上直接查库，也不按模型名缓存（内存不随请求模型名增长）。
+	azureCandidates     func(context.Context, *int64) ([]Account, error)
 	accountMappedModels func(ctx context.Context, apiKey *APIKey, model string) []string
 }
 
@@ -488,7 +490,7 @@ func inflightBillingModelCandidates(ctx context.Context, deps inflightEstimateDe
 	return primary, fallbacks, upstreamInput
 }
 
-func (d inflightEstimateDeps) rates(ctx context.Context, apiKey *APIKey) (text, image float64) {
+func (d inflightEstimateDeps) baseRate(ctx context.Context, apiKey *APIKey) float64 {
 	rate := 1.0
 	if d.cfg != nil && d.cfg.Default.RateMultiplier > 0 {
 		rate = d.cfg.Default.RateMultiplier
@@ -499,7 +501,10 @@ func (d inflightEstimateDeps) rates(ctx context.Context, apiKey *APIKey) (text, 
 			rate = d.userGroupRate(ctx, apiKey.User.ID, *apiKey.GroupID, rate)
 		}
 	}
-	return computePeakAwareMultipliers(apiKey, rate, timezone.Now())
+	return rate
+}
+func (d inflightEstimateDeps) rates(ctx context.Context, apiKey *APIKey) (text, image float64) {
+	return computePeakAwareMultipliers(apiKey, d.baseRate(ctx, apiKey), timezone.Now())
 }
 
 func tokenCounts(cfg config.InflightReservationConfig, bodyBytes, maxTokens int) (int, int) {
@@ -643,7 +648,8 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 		// 非计量请求（媒体状态查询、custom-voices 等）：无需预留，也不算「无法定价」。
 		return 0, true
 	}
-	textRate, imageRate := d.rates(ctx, apiKey)
+	baseRate := d.baseRate(ctx, apiKey)
+	textRate, imageRate := computePeakAwareMultipliers(apiKey, baseRate, timezone.Now())
 	if textRate <= 0 && imageRate <= 0 {
 		// 免费分组：不计费，也无需预留。
 		return 0, true
@@ -672,6 +678,12 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 			if c := bestOf(d.accountMappedModels(ctx, apiKey, upstreamInput)); c > best {
 				best = c
 			}
+		}
+	}
+	if d.azureCandidates != nil && req.Kind == InflightEstimateToken {
+		accounts, err := d.azureCandidates(ctx, apiKey.GroupID)
+		if err == nil {
+			best = azureInflightEstimate(accounts, upstreamInput, best, req.AzureSearchLimit, baseRate)
 		}
 	}
 	if best <= 0 {
@@ -742,6 +754,27 @@ func (s *GatewayService) EstimateInflightReservation(ctx context.Context, apiKey
 	return s.inflightEstimateDeps().estimate(ctx, apiKey, req)
 }
 
+func azureInflightEstimate(accounts []Account, model string, base float64, searches int, rate float64) float64 {
+	best := base
+	for i := range accounts {
+		a := &accounts[i]
+		if !managedAzureAccount(a) || !a.IsModelSupported(model) {
+			continue
+		}
+		p := azurePolicy(a)
+		estimate := base
+		if fixed := p.number("perRequest"); fixed > 0 {
+			estimate = fixed * rate
+		}
+		if searches > 0 {
+			estimate += float64(searches) * p.number("bingPerThousand") / 1000 * rate
+		}
+		if estimate > best {
+			best = estimate
+		}
+	}
+	return best
+}
 func (s *OpenAIGatewayService) inflightEstimateDeps() inflightEstimateDeps {
 	d := inflightEstimateDeps{cfg: s.cfg, billing: s.billingService, resolver: s.resolver}
 	if s.channelService != nil {
@@ -750,6 +783,10 @@ func (s *OpenAIGatewayService) inflightEstimateDeps() inflightEstimateDeps {
 	d.userGroupRate = s.ResolveUserGroupRateMultiplier
 	if s.schedulerSnapshot != nil {
 		snap := s.schedulerSnapshot
+		d.azureCandidates = func(ctx context.Context, id *int64) ([]Account, error) {
+			accounts, _, err := snap.ListSchedulableAccounts(ctx, id, PlatformOpenAI, false)
+			return accounts, err
+		}
 		d.accountMappedModels = inflightAccountMappedModelsFromSnapshot(
 			func(ctx context.Context, groupID *int64, platform string, forced bool) ([]Account, error) {
 				accounts, _, err := snap.ListSchedulableAccounts(ctx, groupID, platform, forced)

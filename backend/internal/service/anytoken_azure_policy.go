@@ -96,7 +96,7 @@ func configureAzureRoute(req *http.Request, a *Account) error {
 	}
 	req.URL.RawPath = ""
 	req.URL.RawQuery = ""
-	if v != "" {
+	if v != "" && v != "v1" {
 		req.URL.RawQuery = "api-version=" + v
 	}
 	rules := p.rules("parameters")
@@ -114,6 +114,14 @@ func configureAzureRoute(req *http.Request, a *Account) error {
 				for k, val := range rules {
 					if !azureParameter.MatchString(k) {
 						return errors.New("unsupported Azure parameter")
+					}
+					if path == "responses" {
+						switch k {
+						case "reasoning_effort":
+							k = "reasoning.effort"
+						case "verbosity":
+							k = "text.verbosity"
+						}
 					}
 					data, err = sjson.SetBytes(data, k, val)
 					if err != nil {

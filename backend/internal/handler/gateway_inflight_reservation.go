@@ -26,10 +26,11 @@ func requestMaxOutputTokens(body []byte) int {
 // tokenInflightEstimate 文本类请求的估算输入。
 func tokenInflightEstimate(model string, body []byte) service.InflightEstimateRequest {
 	return service.InflightEstimateRequest{
-		Model:     model,
-		BodyBytes: len(body),
-		MaxTokens: requestMaxOutputTokens(body),
-		Kind:      service.InflightEstimateToken,
+		Model:            model,
+		AzureSearchLimit: service.AzureSearchLimit(body),
+		BodyBytes:        len(body),
+		MaxTokens:        requestMaxOutputTokens(body),
+		Kind:             service.InflightEstimateToken,
 	}
 }
 

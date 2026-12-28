@@ -587,7 +587,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			return nil, buildErr
 		}
 		if azurePolicy(account)["nativeWebSocket"] == true {
-			upstreamReq = upstreamReq.WithContext(context.WithValue(ctx, azureDirectWS{}, true))
+			upstreamReq = upstreamReq.WithContext(context.WithValue(upstreamReq.Context(), azureDirectWS{}, true))
 		}
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		if err != nil {

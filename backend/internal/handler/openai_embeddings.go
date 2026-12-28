@@ -22,6 +22,10 @@ import (
 // Embeddings handles the OpenAI-compatible Embeddings API.
 // POST /v1/embeddings
 func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
+	if c.Request.URL.Path == "/v1/realtime" && (!strings.EqualFold(c.GetHeader("Upgrade"), "websocket") || c.GetHeader("Sec-WebSocket-Version") != "13" || c.GetHeader("Sec-WebSocket-Key") == "") {
+		h.errorResponse(c, http.StatusUpgradeRequired, "invalid_request_error", "WebSocket required")
+		return
+	}
 	streamStarted := false
 	requestStart := time.Now()
 
@@ -288,7 +292,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 		sessionID := service.ExtractClientSessionID(c)
 
 		channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
+		h.submitChannelUsageRecordTask(c.Request.Context(), account, result, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 				Result:             result,
 				APIKey:             apiKey,

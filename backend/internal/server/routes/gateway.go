@@ -611,7 +611,7 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 			c.Next()
 			return
 		}
-		if c.Request == nil || c.Request.Method == http.MethodGet {
+		if c.Request == nil || (c.Request.Method == http.MethodGet && c.Request.URL.Path != "/v1/realtime") {
 			c.Next()
 			return
 		}
@@ -629,6 +629,10 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 		// 解析保持一致），避免顶层 model 别名与 session 模型不一致时改错对象。
 		routePath := c.FullPath()
 		model := requestmodel.FromBodyForRoute(routePath, c.GetHeader("Content-Type"), body)
+		realtime := c.Request.URL.Path == "/v1/realtime" && c.Request.Method == http.MethodGet
+		if realtime {
+			model = c.Query("model")
+		}
 		if model != "" {
 			decision, err := resolver.Resolve(c.Request.Context(), apiKey.Group.ID, model, compositeRouteEndpointForPath(c.Request.URL.Path))
 			if err != nil {
@@ -646,7 +650,11 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 			}
 			if decision.Matched {
 				c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
-				if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
+				if realtime && decision.UpstreamModel != "" {
+					q := c.Request.URL.Query()
+					q.Set("model", decision.UpstreamModel)
+					c.Request.URL.RawQuery = q.Encode()
+				} else if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
 					if _, modelPath := requestmodel.JSONModelPathForRoute(routePath, body); modelPath != "" {
 						body = service.RewriteCompositeRequestModel(body, modelPath, upstreamModel)
 					}

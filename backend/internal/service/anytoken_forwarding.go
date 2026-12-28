@@ -274,7 +274,7 @@ func channelInputError(body []byte) bool {
 				return false
 			}
 			switch value {
-			case "invalid_request_error", "invalid_request", "bad_request", "invalid_argument", "invalid_parameter", "bad_input", "bad_field", "context_length_exceeded", "context_limit", "unsupported_parameter", "missing_required_parameter":
+			case "invalid_request_error", "invalid_request", "bad_request", "invalid_argument", "invalid_parameter", "bad_input", "bad_field", "content_filter", "context_length_exceeded", "context_limit", "unsupported_parameter", "missing_required_parameter":
 				safe = true
 			}
 		}
