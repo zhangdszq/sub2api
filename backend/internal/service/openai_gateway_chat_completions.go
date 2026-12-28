@@ -165,7 +165,13 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
 		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
 	}
-	switch s.resolveUpstreamProtocolFor(ctx, account, inbound, routingModel) {
+	policy := managedForwarding(account)
+	if policy != nil && !policy.on("autoConvert") && isResponsesShape {
+		return nil, channelProtocolError(c)
+	}
+	switch policy.protocol(account, inbound, s.resolveUpstreamProtocolFor(ctx, account, inbound, routingModel)) {
+	case channelProtocolBlocked:
+		return nil, channelProtocolError(c)
 	case APIProtocolAnthropic:
 		if convertResponsesShape {
 			return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, "")

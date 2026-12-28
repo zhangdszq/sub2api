@@ -2307,6 +2307,12 @@ func normalizeOpenAIWSIngressDefaultMode(mode string) string {
 // ResolveOpenAIResponsesWebSocketV2Mode is shared by scheduling and client ingress.
 // Azure deployment authentication and API version rewriting require HTTP.
 func (a *Account) ResolveOpenAIResponsesWebSocketV2Mode(defaultMode string) string {
+	if p := managedForwarding(a); p != nil {
+		if p.on("responsesWebSocket") && a.Extra["openai_responses_mode"] == "force_responses" {
+			return OpenAIWSIngressModeHTTPBridge
+		}
+		return OpenAIWSIngressModeOff
+	}
 	mode := a.configuredOpenAIWSMode(defaultMode)
 	if mode == OpenAIWSIngressModeOff || !managedAzureAccount(a) {
 		return mode

@@ -183,9 +183,10 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 			return nil, fmt.Errorf("sanitize Grok unsupported fields: %w", err)
 		}
 	}
-	upstreamBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamBody)
-	upstreamBody = clampOllamaCloudUpstreamMaxTokens(account, upstreamBody)
-
+	if !managedForwarding(account).on("requestBody") {
+		upstreamBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamBody)
+		upstreamBody = clampOllamaCloudUpstreamMaxTokens(account, upstreamBody)
+	}
 	logger.L().Debug("openai chat_completions raw: forwarding without protocol conversion",
 		zap.Int64("account_id", account.ID),
 		zap.String("original_model", originalModel),
@@ -199,10 +200,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	if err != nil {
 		return nil, err
 	}
-	upstreamBody, err = normalizeStrictChatDeveloperRoles(account, targetURL, upstreamBody)
-	if err != nil {
-		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
+	if !managedForwarding(account).on("requestBody") {
+		upstreamBody, err = normalizeStrictChatDeveloperRoles(account, targetURL, upstreamBody)
+		if err != nil {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
 	}
 	SetActualOpenAIUpstreamEndpoint(c, grokChatRawEndpoint)
 	customUA := account.GetOpenAIUserAgent()
@@ -364,12 +367,17 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	policy := managedForwarding(account)
+	passChannelResponse := policy.on("responseBody")
 	for scanner.Scan() {
 		line := scanner.Text()
 		refusalDetector.ObserveSSELine(line)
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
 			terminal.ObserveDataLine(trimmedPayload)
+			if policy != nil && gjson.Get(payload, "error").IsObject() {
+				line = "data: " + string(policy.streamError(account, "", []byte(payload)))
+			}
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
 				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
@@ -382,10 +390,12 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				}
 			}
 		}
-		line = applyRawChatCompletionsReasoningCompatSSELine(account, line)
-		line = stripEmptyChatToolCallIdentityFromSSELine(line)
+		if !passChannelResponse {
+			line = applyRawChatCompletionsReasoningCompatSSELine(account, line)
+			line = stripEmptyChatToolCallIdentityFromSSELine(line)
 
-		line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+			line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+		}
 		writeLine(line)
 		// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 		flushPending = true
@@ -549,9 +559,10 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		upstreamRequestID := firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))
 		return nil, newGrokMissingUsageFailoverError(c, account, upstreamRequestID)
 	}
-	respBody = applyRawChatCompletionsReasoningCompatResponse(account, respBody)
-	respBody = s.replaceModelInResponseBody(respBody, upstreamModel, originalModel)
-
+	if !managedForwarding(account).on("responseBody") {
+		respBody = applyRawChatCompletionsReasoningCompatResponse(account, respBody)
+		respBody = s.replaceModelInResponseBody(respBody, upstreamModel, originalModel)
+	}
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}

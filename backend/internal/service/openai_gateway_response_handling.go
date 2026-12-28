@@ -385,7 +385,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 		if codexFailureTerminal && sawBareError && !sawResponseFailed && !clientDisconnected {
 			applyAttemptResponseHeaders()
-			if _, err := writePendingString(buildOpenAIResponseFailedSSE(responseID, originalModel, createdAtStamper.Value(), bareErrorPayload, failedMessage)); err != nil {
+			source, message := bareErrorPayload, failedMessage
+			if p := managedForwarding(account); p != nil {
+				source = p.streamError(account, "", source)
+				message = gjson.GetBytes(source, "error.message").String()
+			}
+			if _, err := writePendingString(buildOpenAIResponseFailedSSE(responseID, originalModel, createdAtStamper.Value(), source, message)); err != nil {
 				handlePendingWriteError(err)
 			} else {
 				failureDelivered = true
@@ -504,7 +509,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
 		}
 	}
+	policy := managedForwarding(account)
+	passChannelResponse := policy.on("responseBody")
 	processSSELine := func(line string, queueDrained bool) {
+		wireLine := line
 		if streamEarlyErr != nil {
 			return
 		}
@@ -720,6 +728,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// Replace model in response if needed.
 			if needModelReplace {
 				line = s.replaceModelInSSELine(line, mappedModel, originalModel)
+			}
+			if policy != nil && (eventType == "response.failed" || eventType == "error") {
+				line = "data: " + string(policy.streamError(account, eventType, dataBytes))
+			} else if passChannelResponse && !forceFlushFailedEvent {
+				line = wireLine
 			}
 			startsClientOutput := forceFlushFailedEvent || openAIStreamDataStartsClientOutput(data, eventType)
 			startsVisibleOutput := openAIStreamDataStartsVisibleOutput(data, eventType)
@@ -1762,25 +1775,27 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	usage := &usageValue
 	logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, "json", false)
 
-	// Replace model in response if needed
-	if originalModel != mappedModel {
-		body = s.replaceModelInResponseBody(body, mappedModel, originalModel)
+	if !managedForwarding(account).on("responseBody") {
+		// Replace model in response if needed
+		if originalModel != mappedModel {
+			body = s.replaceModelInResponseBody(body, mappedModel, originalModel)
+		}
+		body, err = restoreGrokResponsesClientToolPayload(c, body)
+		if err != nil {
+			return nil, fmt.Errorf("restore Grok Responses client tool response: %w", err)
+		}
+		body, err = restoreOpenAIResponsesClientToolPayload(c, body)
+		if err != nil {
+			return nil, fmt.Errorf("restore OpenAI Responses client tool response: %w", err)
+		}
+		body, err = restoreOpenAIResponsesNamespacePayload(c, body)
+		if err != nil {
+			return nil, fmt.Errorf("restore OpenAI namespace response: %w", err)
+		}
+		body = restoreCodexToolNamesFromContext(c, body)
+		body = restoreOpenAIResponsesInstructionsEchoInResponse(c, body)
+		body = ensureOpenAIResponseObjectCreatedAt(body)
 	}
-	body, err = restoreGrokResponsesClientToolPayload(c, body)
-	if err != nil {
-		return nil, fmt.Errorf("restore Grok Responses client tool response: %w", err)
-	}
-	body, err = restoreOpenAIResponsesClientToolPayload(c, body)
-	if err != nil {
-		return nil, fmt.Errorf("restore OpenAI Responses client tool response: %w", err)
-	}
-	body, err = restoreOpenAIResponsesNamespacePayload(c, body)
-	if err != nil {
-		return nil, fmt.Errorf("restore OpenAI namespace response: %w", err)
-	}
-	body = restoreCodexToolNamesFromContext(c, body)
-	body = restoreOpenAIResponsesInstructionsEchoInResponse(c, body)
-	body = ensureOpenAIResponseObjectCreatedAt(body)
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	// Codex 协议要求 /responses/compact JSON 响应携带 x-codex-turn-state
 	// （codex-api/src/endpoint/compact.rs 从响应头捕获），显式回传。

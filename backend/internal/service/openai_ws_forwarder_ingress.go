@@ -120,8 +120,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		(s.pluginManager != nil && s.pluginManager.ShouldRouteOpenAIOAuth(account))
 	modeRouterV2Enabled := s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled
 	ingressMode := OpenAIWSIngressModeCtxPool
-	if modeRouterV2Enabled && !forceHTTPBridge {
-		ingressMode = account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault)
+	if (modeRouterV2Enabled || managedForwarding(account) != nil) && !forceHTTPBridge {
+		defaultMode := OpenAIWSIngressModeOff
+		if modeRouterV2Enabled {
+			defaultMode = s.cfg.Gateway.OpenAIWS.IngressModeDefault
+		}
+		ingressMode = account.ResolveOpenAIResponsesWebSocketV2Mode(defaultMode)
 		if ingressMode == OpenAIWSIngressModeOff {
 			return NewOpenAIWSClientCloseError(
 				coderws.StatusPolicyViolation,

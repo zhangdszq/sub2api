@@ -42,7 +42,7 @@ func (r *defaultOpenAIWSProtocolResolver) Resolve(account *Account) OpenAIWSProt
 	if !account.IsOpenAI() {
 		return openAIWSHTTPDecision("platform_not_openai")
 	}
-	if managedAzureAccount(account) || account.IsOpenAIWSForceHTTPEnabled() {
+	if managedForwarding(account) != nil || managedAzureAccount(account) || account.IsOpenAIWSForceHTTPEnabled() {
 		return openAIWSHTTPDecision("account_force_http")
 	}
 	if r == nil || r.cfg == nil {

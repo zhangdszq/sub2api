@@ -609,7 +609,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if retryErr != nil {
 			return nil, fmt.Errorf("normalize websocket http bridge rejected field retry: %w", retryErr)
 		}
-		if changed && rejectedFieldRetryState.Allow(retryBody) {
+		if !managedForwarding(account).on("requestBody") && changed && rejectedFieldRetryState.Allow(retryBody) {
 			logOpenAIWSModeInfo(
 				"ingress_ws_http_bridge_rejected_field_retry account_id=%d turn=%d reason=%s",
 				account.ID,
@@ -638,7 +638,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if account.Platform != PlatformGrok && (shouldFailover || shouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody)) {
 			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, actualModel)
 		}
-		clientError := buildOpenAIWSHTTPBridgeErrorEvent(resp.StatusCode, upstreamMsg)
+		clientStatus := resp.StatusCode
+		if policy := managedForwarding(account); policy != nil {
+			status, detail := policy.errorDetail(account, resp.StatusCode, respBody)
+			clientStatus, upstreamMsg = status, detail["message"].(string)
+		}
+		clientError := buildOpenAIWSHTTPBridgeErrorEvent(clientStatus, upstreamMsg)
 		if writeErr := writeClientMessage(clientError); writeErr == nil {
 			markOpenAIWSClientVisibleFailure(c, "error", clientError)
 		}
@@ -732,6 +737,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
 	defer putSSEScannerBuf64K(scanBuf)
 
+	channelPolicy := managedForwarding(account)
 	pendingSSEEventType := ""
 	finalizeBareError := func() error {
 		if !bareErrorPending {
@@ -748,6 +754,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 			clientMessage = rewritten
 		}
+		clientMessage = channelPolicy.streamError(account, "response.failed", clientMessage)
 		messages := append(pendingClientMessages, clientMessage)
 		pendingClientMessages = nil
 		pendingClientMessageBytes = 0
@@ -910,6 +917,13 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if eventType == "error" || eventType == "response.failed" {
 			if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 				clientMessage = rewritten
+			}
+		}
+		if channelPolicy != nil {
+			if eventType == "error" || eventType == "response.failed" {
+				clientMessage = channelPolicy.streamError(account, eventType, clientMessage)
+			} else if channelPolicy.on("responseBody") {
+				clientMessage = []byte(openAICompatPayloadWithEventType(trimmedData, eventType))
 			}
 		}
 		if !clientDisconnected && !suppressClientMessage {
