@@ -1447,6 +1447,8 @@ func testHTTPBridgeModeRelaysHTTPStream(t *testing.T, azure bool) {
 	}
 
 	if azure {
+		// Exercise the price guard with an authenticated, explicitly priced public SKU.
+		svc.billingService = NewBillingService(cfg, &PricingService{pricingData: map[string]*LiteLLMModelPricing{"gpt-5.1": {InputCostPerToken: 0.001, OutputCostPerToken: 0.002}}})
 		account.Name = "AT-CHANNEL-test"
 		account.Credentials["base_url"] = "https://example.openai.azure.com/openai/v1"
 		account.Credentials["anytoken_azure_auth"] = "api_key"
@@ -1482,6 +1484,9 @@ func testHTTPBridgeModeRelaysHTTPStream(t *testing.T, azure bool) {
 		req.Header = req.Header.Clone()
 		req.Header.Set("User-Agent", "unit-test-agent/1.0")
 		ginCtx.Request = req
+		if azure {
+			ginCtx.Set("api_key", &APIKey{})
+		}
 
 		readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		msgType, firstMessage, readErr := conn.Read(readCtx)
