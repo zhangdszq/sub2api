@@ -387,7 +387,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			applyAttemptResponseHeaders()
 			source, message := bareErrorPayload, failedMessage
 			if p := managedForwarding(account); p != nil {
-				source = p.streamError(account, "", source)
+				source = p.streamError(account, "", source, originalModel)
 				message = gjson.GetBytes(source, "error.message").String()
 			}
 			if _, err := writePendingString(buildOpenAIResponseFailedSSE(responseID, originalModel, createdAtStamper.Value(), source, message)); err != nil {
@@ -638,7 +638,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 						streamEarlyErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp.Header)
 						return
 					}
-					if !cyberHit && !sawBareError {
+					if policy == nil && !cyberHit && !sawBareError {
 						if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(c, account.Platform, dataBytes, failedMessage); matched {
 							sawFailedEvent = true
 							// 命中透传规则也要记录 ops 上游错误事件（对齐 CC/Messages 与
@@ -730,7 +730,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				line = s.replaceModelInSSELine(line, mappedModel, originalModel)
 			}
 			if policy != nil && (eventType == "response.failed" || eventType == "error") {
-				line = "data: " + string(policy.streamError(account, eventType, dataBytes))
+				line = "data: " + string(policy.streamError(account, eventType, dataBytes, originalModel))
 			} else if passChannelResponse && !forceFlushFailedEvent {
 				line = wireLine
 			}
@@ -1856,6 +1856,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		}
 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, false, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
 			return nil, failoverErr
+		}
+		if p := managedForwarding(account); p != nil {
+			msg = p.streamDetail(account, terminalPayload)["message"].(string)
 		}
 		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
 	}

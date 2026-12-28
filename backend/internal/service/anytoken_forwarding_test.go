@@ -158,10 +158,114 @@ func TestManagedChannelErrorFrames(t *testing.T) {
 	a := &Account{Credentials: map[string]any{"api_key": "private-value"}}
 	for _, enabled := range []bool{false, true} {
 		p := channelForwarding{"upstreamErrors": enabled}
-		msg := p.streamError(a, "response.failed", []byte(`{"type":"response.failed","response":{"id":"resp_ok","usage":{"input_tokens":4},"error":{"code":"context_limit","message":"invalid private-value","debug":"private-value"}}}`))
+		msg := p.streamError(a, "response.failed", []byte(`{"type":"response.failed","response":{"id":"resp_ok","usage":{"input_tokens":4},"error":{"code":"context_limit","message":"invalid private-value","debug":"private-value"}}}`), "public")
 		require.NotContains(t, string(msg), "private-value")
 		require.Equal(t, enabled, gjson.GetBytes(msg, "response.error.code").Exists())
 		require.EqualValues(t, 4, gjson.GetBytes(msg, "response.usage.input_tokens").Int())
-		require.NotContains(t, string(p.streamError(a, "", []byte(`{"error":{"message":"token is private"}}`))), "private")
+		require.NotContains(t, string(p.streamError(a, "", []byte(`{"error":{"message":"token is private"}}`), "public")), "private")
 	}
+}
+
+func TestManagedChannelErrorsTakePrecedence(t *testing.T) {
+	a := &Account{ID: 1, Name: "AT-CHANNEL-fixture", Type: AccountTypeAPIKey, Platform: PlatformOpenAI,
+		Credentials: map[string]any{"api_key": "private-value", "base_url": "https://api.openai.com"},
+		Extra:       map[string]any{"openai_responses_mode": "force_responses", "anytoken_forwarding": map[string]any{"autoConvert": true}}}
+	for _, compat := range []bool{false, true} {
+		for _, code := range []string{"cyber_policy", "context_length_exceeded"} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+			bindPassthroughRule(c, PlatformOpenAI, []string{code}, 418)
+			resp := newJSONResponse(400, `{"error":{"code":"`+code+`","message":"private-value","debug":"raw detail"}}`)
+			svc := &OpenAIGatewayService{cfg: &config.Config{}}
+			if compat {
+				_, _ = svc.handleCompatErrorResponse(resp, c, a, writeAnthropicError)
+			} else {
+				_, _ = svc.handleErrorResponse(context.Background(), resp, c, a, nil)
+			}
+			require.NotEqual(t, 418, rec.Code)
+			require.Contains(t, rec.Body.String(), "Upstream request failed")
+			require.NotContains(t, rec.Body.String(), "private-value")
+			require.NotContains(t, rec.Body.String(), "raw detail")
+			require.Equal(t, code == "cyber_policy", GetOpsCyberPolicy(c) != nil)
+		}
+	}
+	for _, stream := range []string{"false", "true"} {
+		for _, endpoint := range []string{"messages", "chat/completions"} {
+			for _, wire := range []string{compatCyberUpstreamSSE(), buildContextLengthFailedSSE()} {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				body := []byte(`{"messages":[{"role":"user","content":"hello"}],"model":"gpt-5.5","max_tokens":256,"stream":` + stream + `}`)
+				c.Request = httptest.NewRequest("POST", "/v1/"+endpoint, bytes.NewReader(body))
+				bindPassthroughRule(c, PlatformOpenAI, []string{"context_length_exceeded"}, 418)
+				up := compatCyberUpstreamRecorder()
+				up.resp.Body = io.NopCloser(strings.NewReader(wire))
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: up}
+				if endpoint == "messages" {
+					_, _ = svc.ForwardAsAnthropic(context.Background(), c, a, body, "cache", "gpt-5.5")
+				} else {
+					_, _ = svc.ForwardAsChatCompletions(context.Background(), c, a, body, "cache", "gpt-5.5")
+				}
+				require.NotNil(t, up.lastReq)
+				require.Empty(t, up.lastReq.Header.Get("session_id"))
+				require.NotEqual(t, 418, rec.Code)
+				require.Contains(t, rec.Body.String(), "Upstream request failed", endpoint+" stream="+stream)
+				require.NotContains(t, rec.Body.String(), "flagged for cyber policy")
+				require.NotContains(t, rec.Body.String(), "exceeds the context")
+			}
+		}
+	}
+}
+
+func TestManagedChannelErrorEnvelope(t *testing.T) {
+	a := &Account{ID: 1, Name: "AT-CHANNEL-x", Type: AccountTypeAPIKey, Platform: PlatformOpenAI,
+		Credentials: map[string]any{"api_key": "private-value", "base_url": "https://fixture.openai.azure.com/openai/v1"},
+		Extra:       map[string]any{"anytoken_forwarding": map[string]any{"requestBody": true, "upstreamErrors": true}}}
+	p := managedForwarding(a)
+	wire, err := prepareOpenAIWSHTTPBridgeBody(a, []byte(`{"type":"response.create","reasoning":{"effort":"none"},"tools":[{"type":"custom","name":"x"}]}`))
+	require.NoError(t, err)
+	require.Equal(t, "none", gjson.GetBytes(wire, "reasoning.effort").String())
+	require.Equal(t, "custom", gjson.GetBytes(wire, "tools.0.type").String())
+	flat := p.streamError(a, "error", []byte(`{"type":"error","code":"bad_input","message":"wrong field","sequence_number":5}`), "public")
+	require.Equal(t, "bad_input", gjson.GetBytes(flat, "code").String())
+	require.Equal(t, "wrong field", gjson.GetBytes(flat, "message").String())
+	failed := p.streamError(a, "response.failed", []byte(`{"type":"response.failed","sequence_number":44,"response":{"model":"secret部署","error":{"message":"wrong field"}}}`), "public")
+	require.Equal(t, "public", gjson.GetBytes(failed, "response.model").String())
+	require.EqualValues(t, 44, gjson.GetBytes(failed, "sequence_number").Int())
+	require.Equal(t, "[]", gjson.GetBytes(failed, "response.output").Raw)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Header("WWW-Authenticate", "Bearer")
+	c.Header("Retry-After", "123")
+	require.Error(t, p.clientError(c, a, 401, nil))
+	require.Equal(t, 502, rec.Code)
+	require.Equal(t, "false", rec.Header().Get("X-Should-Retry"))
+	require.Empty(t, rec.Header().Get("Retry-After"))
+	require.Empty(t, rec.Header().Get("WWW-Authenticate"))
+}
+
+func TestManagedChannelWSDoesNotLowerCustomTools(t *testing.T) {
+	const reply = `{"type":"response.completed","sequence_number":4,"response":{"id":"resp_123","status":"completed","output":[{"type":"custom_tool_call","call_id":"c2","name":"inspect","input":"data"}],"usage":{"input_tokens":11,"output_tokens":3}}}`
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body: io.NopCloser(strings.NewReader("data: " + reply + "\n\n")),
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	a := &Account{ID: 1, Name: "AT-CHANNEL-fixture", Type: AccountTypeAPIKey, Platform: PlatformOpenAI,
+		Credentials: map[string]any{"api_key": "managed-key", "base_url": "https://compatible.example/v1"},
+		Extra:       map[string]any{"openai_responses_mode": "force_responses", "anytoken_forwarding": map[string]any{"requestBody": true, "responseBody": true, "responsesWebSocket": true}}}
+	b := []byte(`{"type":"response.create","model":"gpt-5","reasoning":{"effort":"none"},"tools":[{"type":"custom","name":"inspect"}],"input":[{"type":"custom_tool_call","name":"inspect","call_id":"c1","input":"data"},{"type":"custom_tool_call_output","call_id":"c1","output":"ok"}]}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/v1/responses", nil)
+	var frame []byte
+	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, a, "managed-key", b, len(b), "gpt-5", "", "", "", "", 2, func(message []byte) error {
+		frame = append([]byte(nil), message...)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 11, result.Usage.InputTokens)
+	require.Equal(t, "custom", gjson.GetBytes(upstream.lastBody, "tools.0.type").String())
+	require.Equal(t, "custom_tool_call", gjson.GetBytes(upstream.lastBody, "input.0.type").String())
+	require.Equal(t, "none", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
+	require.JSONEq(t, reply, string(frame))
 }

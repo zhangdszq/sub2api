@@ -394,7 +394,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 
-	if promptCacheKey != "" {
+	if policy == nil && promptCacheKey != "" {
 		apiKeyID := getAPIKeyIDFromContext(c)
 		sessionKey := promptCacheKey
 		if !compatPromptCacheTenantIsolated {
@@ -753,6 +753,11 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 				UpstreamOutTok: usage.OutputTokens,
 			})
 			clientMsg := msg
+			if p := managedForwarding(account); p != nil {
+				detail := p.streamDetail(account, payload)
+				clientMsg = detail["message"].(string)
+
+			}
 			if clientMsg == "" {
 				clientMsg = "Request blocked by upstream cyber-security policy"
 			}
@@ -766,9 +771,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		// response.failed 到达在 HTTP 200 SSE 流上，无真实 HTTP 错误码；统一走语义
 		// 状态推断 + body 归一化（与 /v1/responses 路径一致），使按错误码配置的规则可命中。
-		if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
-			c, account.Platform, payload, message,
-		); matched {
+		if status, errType, errMsg, matched := compatStreamFailureRule(c, account, payload, message); matched {
 			if errMsg == "" {
 				errMsg = message
 			}
@@ -1000,6 +1003,14 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 					// 被 refusal 检测扣留的 pendingSSE 有意丢弃——cyber 拦截优先于部分内容下发。
 					writeStreamHeaders()
 					clientMsg := msg
+					if p := managedForwarding(account); p != nil {
+						detail := p.streamDetail(account, payloadBytes)
+						clientMsg = detail["message"].(string)
+						code = "upstream_error"
+						if safe, ok := detail["code"].(string); ok {
+							code = safe
+						}
+					}
 					if clientMsg == "" {
 						clientMsg = "Request blocked by upstream cyber-security policy"
 					}
@@ -1028,9 +1039,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			defaultStatus, defaultErrType, defaultMsg := http.StatusBadGateway, "upstream_error", message
 			// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 			// 使按错误码配置的透传规则可命中。
-			if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
-				c, account.Platform, payloadBytes, message,
-			); matched {
+			if status, errType, errMsg, matched := compatStreamFailureRule(c, account, payloadBytes, message); matched {
 				if errMsg == "" {
 					errMsg = defaultMsg
 				}

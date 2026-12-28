@@ -253,7 +253,9 @@ func prepareOpenAIWSHTTPBridgeBody(account *Account, payload []byte) ([]byte, er
 	delete(body, "type")
 	delete(body, "generate")
 	delete(body, "previous_response_id")
-	deleteOpenAIResponsesNoneReasoningEffortFromObject(account, body)
+	if !managedForwarding(account).on("requestBody") {
+		deleteOpenAIResponsesNoneReasoningEffortFromObject(account, body)
+	}
 	body["stream"] = true
 	return json.Marshal(body)
 }
@@ -474,7 +476,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	_, grokExplicitToolsField := openAIWSHTTPBridgeRawField(grokIntentSourceBody, "tools")
 	grokExplicitToolIntent := account.Platform == PlatformGrok && hasGrokResponsesToolIntent(grokIntentSourceBody)
 	var clientToolMapping apicompat.ResponsesClientToolMapping
-	functionToolUpstream := (account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey) || account.Platform == PlatformGrok
+	functionToolUpstream := (account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey && !managedForwarding(account).on("requestBody")) || account.Platform == PlatformGrok
 	if functionToolUpstream {
 		if account.Platform == PlatformGrok {
 			body, err = sanitizeGrokResponsesInput(body)
@@ -754,7 +756,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 			clientMessage = rewritten
 		}
-		clientMessage = channelPolicy.streamError(account, "response.failed", clientMessage)
+		clientMessage = channelPolicy.streamError(account, "response.failed", clientMessage, originalModel)
 		messages := append(pendingClientMessages, clientMessage)
 		pendingClientMessages = nil
 		pendingClientMessageBytes = 0
@@ -921,7 +923,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		if channelPolicy != nil {
 			if eventType == "error" || eventType == "response.failed" {
-				clientMessage = channelPolicy.streamError(account, eventType, clientMessage)
+				clientMessage = channelPolicy.streamError(account, eventType, clientMessage, originalModel)
 			} else if channelPolicy.on("responseBody") {
 				clientMessage = []byte(openAICompatPayloadWithEventType(trimmedData, eventType))
 			}

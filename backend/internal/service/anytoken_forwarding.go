@@ -126,8 +126,14 @@ func (p channelForwarding) errorDetail(a *Account, status int, body []byte) (int
 		status = http.StatusBadGateway
 	} else if p.on("upstreamErrors") {
 		secret := a.GetCredential("api_key")
+		prefix := "error."
+		if gjson.GetBytes(body, "response.error").IsObject() {
+			prefix = "response.error."
+		} else if !gjson.GetBytes(body, "error").IsObject() && gjson.GetBytes(body, "type").String() == "error" {
+			prefix = ""
+		}
 		for _, field := range []string{"type", "code", "param", "message"} {
-			v := gjson.GetBytes(body, "error."+field)
+			v := gjson.GetBytes(body, prefix+field)
 			if v.Type != gjson.String {
 				continue
 			}
@@ -147,36 +153,78 @@ func (p channelForwarding) errorDetail(a *Account, status int, body []byte) (int
 }
 
 func (p channelForwarding) clientError(c *gin.Context, a *Account, status int, body []byte) error {
+	return p.writeError(c, a, status, body, nil)
+}
+
+func (p channelForwarding) writeError(c *gin.Context, a *Account, status int, body []byte, writer compatErrorWriter) error {
+	MarkResponseCommitted(c)
+	if status == http.StatusUnauthorized {
+		c.Writer.Header().Del("WWW-Authenticate")
+		c.Writer.Header().Del("Retry-After")
+		c.Header("X-Should-Retry", "false")
+	}
 	status, detail := p.errorDetail(a, status, body)
+	if writer != nil {
+		writer(c, status, detail["type"].(string), detail["message"].(string))
+		return fmt.Errorf("managed channel request failed: %d", status)
+	}
 	c.JSON(status, gin.H{"error": detail})
 	return fmt.Errorf("managed channel request failed: %d", status)
 }
 
 // Keep the original event for accounting and failover. Only the client copy is redacted.
-func (p channelForwarding) streamError(a *Account, event string, body []byte) []byte {
+func (p channelForwarding) streamError(a *Account, event string, body []byte, publicModel string) []byte {
 	if p == nil {
 		return body
 	}
-	if event == "response.failed" {
-		body = []byte(gjson.GetBytes(body, "response").Raw)
-	}
-	_, detail := p.errorDetail(a, 400, body)
+	detail := p.streamDetail(a, body)
 	out := gin.H{"error": detail}
 	switch event {
 	case "response.failed":
-		response := gin.H{"status": "failed", "object": "response", "error": detail}
+		response := gin.H{"status": "failed", "object": "response", "error": detail, "output": []any{}}
+		frame := gjson.GetBytes(body, "response")
 		for _, key := range []string{"id", "model", "created_at", "usage"} {
-			if value := gjson.GetBytes(body, key); value.Exists() && gjson.Valid(value.Raw) {
+			if value := frame.Get(key); value.Exists() && gjson.Valid(value.Raw) {
 				response[key] = json.RawMessage(value.Raw)
 			}
 		}
-		out = gin.H{"type": event, "response": response}
+		if !p.on("responseBody") {
+			response["model"] = publicModel
+		}
+		out = gin.H{"type": event, "response": response, "sequence_number": 0}
 	case "error":
 		out = gin.H{"type": event, "message": detail["message"], "code": "upstream_error"}
 		if code, ok := detail["code"]; ok {
 			out["code"] = code
 		}
 	}
+	if seq := gjson.GetBytes(body, "sequence_number"); event != "" && seq.Type == gjson.Number {
+		out["sequence_number"] = seq.Int()
+	}
 	data, _ := json.Marshal(out)
 	return data
+}
+
+// Keep error disclosure independent of the upstream transport and global passthrough rules.
+func (p channelForwarding) streamDetail(a *Account, payload []byte) gin.H {
+	status := openAIStreamFailedEventSemanticStatus(payload, extractOpenAISSEErrorMessage(payload))
+	if status == http.StatusBadGateway {
+		status = http.StatusBadRequest // an unclassified error frame has no HTTP status
+		for _, path := range openAIStreamErrorStatusPaths {
+			if gjson.GetBytes(payload, path).Int() >= 500 {
+				status = http.StatusBadGateway
+				break
+			}
+		}
+	}
+	_, detail := p.errorDetail(a, status, payload)
+	return detail
+}
+
+func compatStreamFailureRule(c *gin.Context, a *Account, payload []byte, message string) (int, string, string, bool) {
+	if p := managedForwarding(a); p != nil {
+		detail := p.streamDetail(a, payload)
+		return http.StatusBadGateway, detail["type"].(string), detail["message"].(string), true
+	}
+	return applyOpenAIStreamFailedErrorPassthroughRule(c, a.Platform, payload, message)
 }

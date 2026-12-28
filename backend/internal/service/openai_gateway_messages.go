@@ -401,7 +401,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 	// Override session_id with a deterministic UUID derived from the isolated
 	// session key, ensuring different API keys produce different upstream sessions.
-	if account.Platform != PlatformGrok && promptCacheKey != "" {
+	if managedForwarding(account) == nil && account.Platform != PlatformGrok && promptCacheKey != "" {
 		isolatedSessionID := generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey))
 		upstreamReq.Header.Set("session_id", isolatedSessionID)
 		if upstreamReq.Header.Get("conversation_id") != "" {
@@ -664,6 +664,11 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 				UpstreamOutTok: usage.OutputTokens,
 			})
 			clientMsg := msg
+			if p := managedForwarding(account); p != nil {
+				detail := p.streamDetail(account, payload)
+				clientMsg = detail["message"].(string)
+
+			}
 			if clientMsg == "" {
 				clientMsg = "Request blocked by upstream cyber-security policy"
 			}
@@ -677,9 +682,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 		// 使按错误码配置的透传规则可命中。
-		if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
-			c, account.Platform, payload, message,
-		); matched {
+		if status, errType, errMsg, matched := compatStreamFailureRule(c, account, payload, message); matched {
 			if errMsg == "" {
 				errMsg = message
 			}
@@ -1186,6 +1189,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					})
 					if !clientDisconnected {
 						clientMsg := msg
+						if p := managedForwarding(account); p != nil {
+							detail := p.streamDetail(account, payloadBytes)
+							clientMsg = detail["message"].(string)
+
+						}
 						if clientMsg == "" {
 							clientMsg = "Request blocked by upstream cyber-security policy"
 						}
@@ -1213,9 +1221,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				errStatus, errType, errMsg := http.StatusBadGateway, "api_error", message
 				// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 				// 使按错误码配置的透传规则可命中。
-				if status, et, em, matched := applyOpenAIStreamFailedErrorPassthroughRule(
-					c, account.Platform, payloadBytes, message,
-				); matched {
+				if status, et, em, matched := compatStreamFailureRule(c, account, payloadBytes, message); matched {
 					if em == "" {
 						em = errMsg
 					}

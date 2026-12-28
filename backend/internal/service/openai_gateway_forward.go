@@ -22,7 +22,13 @@ import (
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
 	policy := managedForwarding(account)
-	nativeBody := policy.on("requestBody") && !isOpenAIResponsesCompactPath(c)
+	// Resolve managed routing before deciding whether compatibility normalization is needed.
+	selectedProtocol := ""
+	if policy != nil {
+		model := upstreamRoutingModel(account, body, "")
+		selectedProtocol = policy.protocol(account, APIProtocolResponses, s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, model))
+	}
+	nativeBody := selectedProtocol == APIProtocolResponses && policy.on("requestBody") && !isOpenAIResponsesCompactPath(c)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
@@ -122,7 +128,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	wsDecision = resolveOpenAIWSDecisionByClientTransport(wsDecision, GetOpenAIClientTransport(c))
 	passthroughEnabled := account.IsOpenAIPassthroughEnabled()
 	compactPath := isOpenAIResponsesCompactPath(c)
-	if shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
+	if !nativeBody && shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
 		body, err = flattenOpenAIResponsesNamespaces(c, body)
 		if err != nil {
 			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
@@ -192,7 +198,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
 		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
 	}
-	switch policy.protocol(account, APIProtocolResponses, s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, routingModel)) {
+	if policy == nil {
+		selectedProtocol = s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, routingModel)
+	}
+	switch selectedProtocol {
 	case channelProtocolBlocked:
 		return nil, channelProtocolError(c)
 	case APIProtocolAnthropic:

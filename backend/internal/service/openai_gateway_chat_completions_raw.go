@@ -376,7 +376,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			trimmedPayload := strings.TrimSpace(payload)
 			terminal.ObserveDataLine(trimmedPayload)
 			if policy != nil && gjson.Get(payload, "error").IsObject() {
-				line = "data: " + string(policy.streamError(account, "", []byte(payload)))
+				line = "data: " + string(policy.streamError(account, "", []byte(payload), originalModel))
 			}
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))

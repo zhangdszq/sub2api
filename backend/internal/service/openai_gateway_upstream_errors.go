@@ -626,6 +626,9 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 				UpstreamStatus: resp.StatusCode,
 			})
 			setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(body), 2048))
+			if p := managedForwarding(account); p != nil {
+				return nil, p.writeError(c, account, resp.StatusCode, body, nil)
+			}
 			writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 			contentType := resp.Header.Get("Content-Type")
 			if contentType == "" {
@@ -709,36 +712,38 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		)
 	}
 
-	if status, errType, errMsg, matched := applyErrorPassthroughRule(
-		c,
-		PlatformOpenAI,
-		resp.StatusCode,
-		body,
-		http.StatusBadGateway,
-		"upstream_error",
-		"Upstream request failed",
-	); matched {
-		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
-			var modelForCooldown string
-			if len(requestedModel) > 0 {
-				modelForCooldown = strings.TrimSpace(requestedModel[0])
+	if managedForwarding(account) == nil {
+		if status, errType, errMsg, matched := applyErrorPassthroughRule(
+			c,
+			PlatformOpenAI,
+			resp.StatusCode,
+			body,
+			http.StatusBadGateway,
+			"upstream_error",
+			"Upstream request failed",
+		); matched {
+			if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+				var modelForCooldown string
+				if len(requestedModel) > 0 {
+					modelForCooldown = strings.TrimSpace(requestedModel[0])
+				}
+				_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, modelForCooldown)
 			}
-			_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, modelForCooldown)
+			MarkResponseCommitted(c)
+			c.JSON(status, gin.H{
+				"error": gin.H{
+					"type":    errType,
+					"message": errMsg,
+				},
+			})
+			if upstreamMsg == "" {
+				upstreamMsg = errMsg
+			}
+			if upstreamMsg == "" {
+				return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+			}
+			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
 		}
-		MarkResponseCommitted(c)
-		c.JSON(status, gin.H{
-			"error": gin.H{
-				"type":    errType,
-				"message": errMsg,
-			},
-		})
-		if upstreamMsg == "" {
-			upstreamMsg = errMsg
-		}
-		if upstreamMsg == "" {
-			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
-		}
-		return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
 	}
 
 	// Check custom error codes (authoritative managed-relay 401 always takes precedence)
@@ -910,6 +915,9 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 				UpstreamStatus: resp.StatusCode,
 			})
 			setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(body), 2048))
+			if p := managedForwarding(account); p != nil {
+				return nil, p.writeError(c, account, resp.StatusCode, body, writeError)
+			}
 			clientMsg := cyberMsg
 			if clientMsg == "" {
 				clientMsg = "Request blocked by upstream cyber-security policy"
@@ -956,30 +964,32 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
 
 	// Apply error passthrough rules
-	if status, errType, errMsg, matched := applyErrorPassthroughRule(
-		c, account.Platform, resp.StatusCode, body,
-		http.StatusBadGateway, "api_error", "Upstream request failed",
-	); matched {
-		if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
-			var modelForCooldown string
-			if len(requestedModel) > 0 {
-				modelForCooldown = strings.TrimSpace(requestedModel[0])
+	if managedForwarding(account) == nil {
+		if status, errType, errMsg, matched := applyErrorPassthroughRule(
+			c, account.Platform, resp.StatusCode, body,
+			http.StatusBadGateway, "api_error", "Upstream request failed",
+		); matched {
+			if resp.StatusCode == http.StatusUnauthorized && managedRelay(account) {
+				var modelForCooldown string
+				if len(requestedModel) > 0 {
+					modelForCooldown = strings.TrimSpace(requestedModel[0])
+				}
+				reqCtx := context.Background()
+				if c != nil && c.Request != nil {
+					reqCtx = c.Request.Context()
+				}
+				_ = s.handleOpenAIAccountUpstreamError(reqCtx, account, resp.StatusCode, resp.Header, body, modelForCooldown)
 			}
-			reqCtx := context.Background()
-			if c != nil && c.Request != nil {
-				reqCtx = c.Request.Context()
+			MarkResponseCommitted(c)
+			writeError(c, status, errType, errMsg)
+			if upstreamMsg == "" {
+				upstreamMsg = errMsg
 			}
-			_ = s.handleOpenAIAccountUpstreamError(reqCtx, account, resp.StatusCode, resp.Header, body, modelForCooldown)
+			if upstreamMsg == "" {
+				return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
+			}
+			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
 		}
-		MarkResponseCommitted(c)
-		writeError(c, status, errType, errMsg)
-		if upstreamMsg == "" {
-			upstreamMsg = errMsg
-		}
-		if upstreamMsg == "" {
-			return nil, fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
-		}
-		return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
 	}
 
 	// Check custom error codes — if the account does not handle this status,
@@ -1045,7 +1055,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 
 	MarkResponseCommitted(c)
 	if p := managedForwarding(account); p != nil {
-		return nil, p.clientError(c, account, resp.StatusCode, body)
+		return nil, p.writeError(c, account, resp.StatusCode, body, writeError)
 	}
 
 	// Map status code to error type and write response
