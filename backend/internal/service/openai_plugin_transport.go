@@ -19,7 +19,12 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 			return response, err
 		}
 	}
-	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
+	return azureRoundTrip(request, account, func(r *http.Request) (*http.Response, error) {
+		if r.Context().Value(azureDirectWS{}) == true && managedAzureAccount(account) {
+			return azureResponsesSocket(r, proxyURL)
+		}
+		return s.httpUpstream.Do(r, proxyURL, account.ID, account.Concurrency)
+	})
 }
 
 // doOpenAIAccountTestUpstream 让 OpenAI OAuth 账号测试与真实转发使用同一插件路径。
@@ -40,7 +45,7 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 			return response, err
 		}
 	}
-	if useTLSFallback {
+	if useTLSFallback && !managedAzureAccount(account) {
 		return s.httpUpstream.DoWithTLS(
 			request,
 			proxyURL,
@@ -49,5 +54,7 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 			s.tlsFPProfileService.ResolveTLSProfile(account),
 		)
 	}
-	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
+	return azureRoundTrip(request, account, func(r *http.Request) (*http.Response, error) {
+		return s.httpUpstream.Do(r, proxyURL, account.ID, account.Concurrency)
+	})
 }

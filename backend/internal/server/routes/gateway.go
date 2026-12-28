@@ -273,6 +273,15 @@ func RegisterGatewayRoutes(
 			}
 			h.Gateway.ChatCompletions(c)
 		})
+		for _, endpoint := range []string{"/audio/speech", "/audio/transcriptions", "/audio/translations", "/moderations", "/rerank"} {
+			gateway.POST(endpoint, func(c *gin.Context) {
+				if !isOpenAIOnlyEndpointGatewayPlatform(c) {
+					c.AbortWithStatus(http.StatusNotFound)
+					return
+				}
+				h.OpenAIGateway.Embeddings(c)
+			})
+		}
 		gateway.POST("/embeddings", func(c *gin.Context) {
 			if !isOpenAIOnlyEndpointGatewayPlatform(c) {
 				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
@@ -345,6 +354,10 @@ func RegisterGatewayRoutes(
 		gateway.PATCH("/custom-voices/:voice_id", customVoicePathHandler)
 		gateway.DELETE("/custom-voices/:voice_id", customVoicePathHandler)
 		gateway.GET("/realtime", func(c *gin.Context) {
+			if isOpenAIOnlyEndpointGatewayPlatform(c) && getGroupPlatform(c) != service.PlatformGrok {
+				h.OpenAIGateway.Embeddings(c)
+				return
+			}
 			if getGroupPlatform(c) != service.PlatformGrok {
 				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
 				c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "not_found_error", "message": "Realtime API is not supported for this platform"}})

@@ -24,6 +24,9 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 	body []byte,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	if err := s.requireAzurePrice(ctx, c, account, body); err != nil {
+		return nil, err
+	}
 	startTime := time.Now()
 
 	originalModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
@@ -62,6 +65,24 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 		return nil, fmt.Errorf("invalid base_url: %w", err)
 	}
 	targetURL := buildOpenAIEmbeddingsURL(validatedURL)
+	ct := "application/json"
+	endpoint := AzureExtension(c.Request.URL.Path)
+	if strings.HasPrefix(endpoint, "azure:") {
+		if !managedAzureAccount(account) || account.GetCredential("anytoken_azure_endpoint") != strings.TrimPrefix(endpoint, "azure:") {
+			return nil, errors.New("incompatible Azure channel")
+		}
+		if azurePolicy(account).number("perRequest") <= 0 {
+			return nil, azureConfigurationError(c, "Azure extension requires per-request pricing")
+		}
+		targetURL = strings.TrimSuffix(targetURL, "/embeddings") + strings.TrimPrefix(c.Request.URL.Path, "/v1")
+		if endpoint == "azure:audio_transcriptions" || endpoint == "azure:audio_translations" {
+			upstreamBody, ct, err = azureAudioForm(c, upstreamBody)
+			if err != nil {
+				return nil, err
+			}
+			ctx = context.WithValue(ctx, azureDeploymentContext{}, upstreamModel)
+		}
+	}
 
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(upstreamBody))
@@ -70,7 +91,7 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 	upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), HTTPUpstreamProfileOpenAI))
-	upstreamReq.Header.Set("Content-Type", "application/json")
+	upstreamReq.Header.Set("Content-Type", ct)
 	upstreamReq.Header.Set("Authorization", "Bearer "+apiKey)
 	upstreamReq.Header.Set("Accept", "application/json")
 	for key, values := range c.Request.Header {
@@ -87,6 +108,7 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效）
 	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
+	managedForwarding(account).headers(c, upstreamReq)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -149,6 +171,9 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 			}
 			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
 		}
+		if p := managedForwarding(account); p != nil {
+			return nil, p.clientError(c, account, resp.StatusCode, respBody)
+		}
 		writeOpenAIEmbeddingsUpstreamResponse(c, resp, respBody, s.responseHeaderFilter)
 		return nil, fmt.Errorf("upstream returned status %d", resp.StatusCode)
 	}
@@ -161,6 +186,14 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 		return nil, fmt.Errorf("read upstream body: %w", err)
 	}
 
+	if managedAzureAccount(account) && strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		if gjson.GetBytes(respBody, "error").IsObject() {
+			return nil, managedForwarding(account).clientError(c, account, 502, respBody)
+		}
+		if !managedForwarding(account).on("responseBody") && gjson.GetBytes(respBody, "model").Exists() {
+			respBody = ReplaceModelInBody(respBody, originalModel)
+		}
+	}
 	writeOpenAIEmbeddingsUpstreamResponse(c, resp, respBody, s.responseHeaderFilter)
 
 	return &OpenAIForwardResult{

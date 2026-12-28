@@ -21,6 +21,9 @@ import (
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+	if err := s.requireAzurePrice(ctx, c, account, body); err != nil {
+		return nil, err
+	}
 	policy := managedForwarding(account)
 	// Resolve managed routing before deciding whether compatibility normalization is needed.
 	selectedProtocol := ""

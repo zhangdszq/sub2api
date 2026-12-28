@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -47,6 +48,9 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 	}
 
 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+	if c.Request.URL.Path == "/v1/realtime" {
+		body, err = json.Marshal(map[string]string{"model": c.Query("model")})
+	}
 	if err != nil {
 		if handleRequestBodyReadError(c, reqLog, err) {
 			return
@@ -58,6 +62,14 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 	if len(body) == 0 {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
+	}
+	incoming := service.AzureExtension(c.Request.URL.Path)
+	if incoming == "azure:audio_transcriptions" || incoming == "azure:audio_translations" {
+		body, err = service.AzureAudioInput(c, body)
+		if err != nil {
+			h.errorResponse(c, 400, "invalid_request_error", "Invalid multipart audio input")
+			return
+		}
 	}
 	if !gjson.ValidBytes(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
@@ -136,7 +148,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 
 	for {
 		selection, _, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
+			service.WithChannelProtocol(c.Request.Context(), incoming),
 			apiKey.GroupID,
 			"",
 			"",
@@ -210,6 +222,9 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
+			if incoming == "azure:realtime" {
+				return h.gatewayService.ForwardAzureRealtime(c, account, forwardModel)
+			}
 			return h.gatewayService.ForwardEmbeddings(c.Request.Context(), c, account, forwardBody, "")
 		}()
 
@@ -224,6 +239,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 		if err != nil {
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
+				failoverErr = failoverErr.ForChannel(account)
 				if c.Writer.Size() != writerSizeBeforeForward {
 					h.handleFailoverExhausted(c, failoverErr, true)
 					return

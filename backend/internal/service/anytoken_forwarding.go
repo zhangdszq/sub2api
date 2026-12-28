@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -122,7 +123,16 @@ var channelErrorField = regexp.MustCompile("^[a-zA-Z0-9_.\\[\\]-]{1,80}$")
 
 // Called only after existing failover, quota and account state handling.
 func (p channelForwarding) errorDetail(a *Account, status int, body []byte) (int, gin.H) {
+	originalStatus := status
 	msg := "Upstream request failed"
+	if managedAzureAccount(a) && p.on("upstreamErrors") {
+		if status == 429 {
+			msg = "Azure rate limit exceeded. Retry later."
+		}
+		if status == 400 && (gjson.GetBytes(body, "error.code").String() == "content_filter" || gjson.GetBytes(body, "response.error.code").String() == "content_filter") {
+			msg = "Azure content filter rejected the request."
+		}
+	}
 	detail := gin.H{"type": "upstream_error"}
 	if status == 401 || status == 403 || status >= 500 {
 		status = http.StatusBadGateway
@@ -140,7 +150,7 @@ func (p channelForwarding) errorDetail(a *Account, status int, body []byte) (int
 				continue
 			}
 			value := strings.TrimSpace(v.String())
-			if value == "" || len(value) > 512 || channelSensitiveError.MatchString(value) || (secret != "" && strings.Contains(value, secret)) {
+			if value == "" || len(value) > 512 || channelSensitiveError.MatchString(value) || containsChannelSecret(value, secret) {
 				continue
 			}
 			if field == "message" {
@@ -148,6 +158,11 @@ func (p channelForwarding) errorDetail(a *Account, status int, body []byte) (int
 			} else if channelErrorField.MatchString(value) {
 				detail[field] = value
 			}
+		}
+	}
+	if status >= 400 && status <= 599 {
+		if v, ok := azurePolicy(a).rules("statusMap")[strconv.Itoa(originalStatus)].(float64); ok && v >= 400 && v <= 599 {
+			status = int(v)
 		}
 	}
 	detail["message"] = msg
@@ -278,6 +293,22 @@ func WithChannelProtocol(ctx context.Context, protocol string) context.Context {
 }
 func channelAccepts(ctx context.Context, a *Account) bool {
 	p := managedForwarding(a)
+	if a == nil {
+		return false
+	}
+	if ctx != nil {
+		incoming, _ := ctx.Value(channelProtocolKey{}).(string)
+		ep := a.GetCredential("anytoken_azure_endpoint")
+		if strings.HasPrefix(incoming, "azure:") {
+			return managedAzureAccount(a) && ep == strings.TrimPrefix(incoming, "azure:")
+		}
+		if incoming == "embeddings" {
+			return !managedAzureAccount(a) || ep == "embeddings"
+		}
+		if managedAzureAccount(a) && ep != "" && ep != "responses" && ep != "chat_completions" {
+			return false
+		}
+	}
 	if p == nil || ctx == nil || p.on("autoConvert") {
 		return true
 	}
@@ -323,7 +354,7 @@ func (s *OpenAIGatewayService) channelTurnAllowed(ctx context.Context, a *Accoun
 	if groupID > 0 {
 		group = &groupID
 	}
-	for _, key := range []string{"api_key", "base_url", "anytoken_azure_auth", "anytoken_azure_api_version"} {
+	for _, key := range []string{"api_key", "base_url", "anytoken_azure_auth", "anytoken_azure_api_version", "anytoken_azure_endpoint"} {
 		if current.GetCredential(key) != a.GetCredential(key) {
 			return false
 		}
@@ -361,4 +392,13 @@ func (e *UpstreamFailoverError) ForChannel(a *Account) *UpstreamFailoverError {
 	status, detail := p.errorDetail(a, status, body)
 	copyErr.ChannelFailure = &ChannelFailure{Status: status, Type: detail["type"].(string), Message: detail["message"].(string)}
 	return &copyErr
+}
+
+func containsChannelSecret(v, secret string) bool {
+	for _, k := range strings.Split(secret, "\n") {
+		if k != "" && strings.Contains(v, k) {
+			return true
+		}
+	}
+	return false
 }

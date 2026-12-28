@@ -37,10 +37,11 @@ func TestAnyTokenVoyagerGPTAda(t *testing.T) {
 			upstream := &httpUpstreamRecorder{resp: newJSONResponse(200, tc.response)}
 			upstream.resp.Header.Set("Content-Type", "application/json")
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			c.Set("api_key", &APIKey{ID: 1})
 			account := &Account{ID: 7, Name: "AT-CHANNEL-t9", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 				Credentials: map[string]any{"base_url": "https://t9-fixture.openai.azure.com/openai/v1", "api_key": "resource-key", "anytoken_azure_auth": "api_key",
 					"openai_capabilities": []any{"chat_completions"}, "model_mapping": map[string]any{"gpt-ada": "Voyager-T9-prod"}},
-				Extra: map[string]any{"openai_responses_mode": tc.mode}}
+				Extra: map[string]any{"openai_responses_mode": tc.mode, "anytoken_forwarding": map[string]any{"requestBody": true, "responseBody": true, "azure": map[string]any{"perRequest": 0.01}}}}
 			require.True(t, account.IsModelSupported("gpt-ada"))
 			require.False(t, account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityEmbeddings))
 			var result *OpenAIForwardResult

@@ -2127,6 +2127,9 @@ func (a *Account) openAIEndpointCapabilitySet() (map[string]bool, bool) {
 }
 
 func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapability) bool {
+	if managedAzureAccount(a) && capability != "" {
+		return false
+	}
 	if capability == "" {
 		return true
 	}

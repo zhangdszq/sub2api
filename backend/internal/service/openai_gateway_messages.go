@@ -33,6 +33,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	if err := s.requireAzurePrice(ctx, c, account, body); err != nil {
+		return nil, err
+	}
 	if p := managedForwarding(account); p != nil && !p.on("autoConvert") {
 		return nil, channelProtocolError(c)
 	}

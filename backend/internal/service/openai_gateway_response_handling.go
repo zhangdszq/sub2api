@@ -1349,6 +1349,9 @@ func mergeOpenAIUsageNonZero(dst *OpenAIUsage, src OpenAIUsage) {
 	if dst == nil {
 		return
 	}
+	if src.bingRequests > 0 {
+		dst.bingRequests = src.bingRequests
+	}
 	if src.InputTokens > 0 {
 		dst.InputTokens = src.InputTokens
 	}
@@ -1461,6 +1464,12 @@ func extractOpenAIUsageFromJSONBytes(body []byte) (OpenAIUsage, bool) {
 	for _, candidate := range candidates {
 		if usage, ok := openAIUsageFromGJSON(gjson.GetBytes(body, candidate.usagePath)); ok {
 			mergeHostedImageGenToolUsage(gjson.GetBytes(body, candidate.imageUsagePath), &usage)
+			root := strings.TrimSuffix(candidate.usagePath, "usage")
+			n := gjson.GetBytes(body, root+"tool_usage.web_search.num_requests")
+			if n.Type == gjson.Number && n.Int() > 0 && n.Float() == float64(n.Int()) {
+				usage.bingRequests = n.Int()
+			}
+			usage.emptyFailure = gjson.GetBytes(body, root+"status").String() == "failed" && len(gjson.GetBytes(body, root+"output").Array()) == 0
 			return usage, true
 		}
 	}

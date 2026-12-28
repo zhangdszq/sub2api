@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -61,13 +62,8 @@ func prepareAzureRequest(req *http.Request, a *Account, credential func() (azcor
 		return nil, errors.New("invalid Azure OpenAI destination")
 	}
 	req = req.Clone(WithHTTPUpstreamRedirectsDisabled(req.Context()))
-	if version := a.GetCredential("anytoken_azure_api_version"); version != "" {
-		if !azureDateVersion.MatchString(version) || u.Path != "/openai/v1/responses" {
-			return nil, errors.New("invalid Azure Responses API version or endpoint")
-		}
-		req.URL.Path = "/openai/responses"
-		req.URL.RawPath = ""
-		req.URL.RawQuery = "api-version=" + version
+	if err := configureAzureRoute(req, a); err != nil {
+		return nil, err
 	}
 	req.Header.Del("Authorization")
 	req.Header.Del("api-key")
@@ -82,7 +78,7 @@ func prepareAzureRequest(req *http.Request, a *Account, credential func() (azcor
 		if !allowedEntraResource(host) {
 			return nil, errors.New("Azure resource not authorized for gateway identity")
 		}
-		cred, err := credential()
+		cred, err := azureCredentialForResource(host, credential)
 		if err != nil {
 			return nil, errors.New("Azure gateway identity unavailable")
 		}
@@ -100,4 +96,30 @@ func prepareAzureRequest(req *http.Request, a *Account, credential func() (azcor
 		return nil, errors.New("unsupported Azure authentication mode")
 	}
 	return req, nil
+}
+
+// Optional per-resource service principals. Bind credentials to a configured
+// resource host on the server, never accept a client-supplied login endpoint.
+var resourceAzureCredentials sync.Map
+
+func azureCredentialForResource(host string, fallback func() (azcore.TokenCredential, error)) (azcore.TokenCredential, error) {
+	raw := os.Getenv("ANYTOKEN_AZURE_ENTRA_PROFILES")
+	if raw == "" {
+		return fallback()
+	}
+	var profiles map[string]struct{ TenantID, ClientID, ClientSecret string }
+	if json.Unmarshal([]byte(raw), &profiles) != nil {
+		return nil, errors.New("invalid Azure identity profiles")
+	}
+	profile, found := profiles[host]
+	if !found {
+		return fallback()
+	}
+	if profile.TenantID == "" || profile.ClientID == "" || profile.ClientSecret == "" {
+		return nil, errors.New("incomplete Azure identity profile")
+	}
+	result, _ := resourceAzureCredentials.LoadOrStore(host, sync.OnceValues(func() (azcore.TokenCredential, error) {
+		return azidentity.NewClientSecretCredential(profile.TenantID, profile.ClientID, profile.ClientSecret, nil)
+	}))
+	return result.(func() (azcore.TokenCredential, error))()
 }

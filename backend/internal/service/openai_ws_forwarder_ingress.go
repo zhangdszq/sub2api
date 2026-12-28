@@ -600,11 +600,54 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// is resolved again for each turn below so an in-connection model switch
 		// cannot reuse another model's upstream cache identity.
 		grokCacheSeedPayload := firstPayload.payloadRaw
+		if azurePolicy(account)["nativeWebSocket"] == true {
+			type pending struct {
+				body []byte
+				err  error
+			}
+			frames := make(chan pending, 1)
+			stopRead := make(chan struct{})
+			defer close(stopRead)
+			cancelTurn := make(chan struct{}, 1)
+			ctx = context.WithValue(ctx, azureCancelFrames{}, azureCancelFrames{cancelTurn})
+			read := readClientMessage
+			go func() {
+				for {
+					data, err := read()
+					if err == nil && gjson.GetBytes(data, "type").String() == "response.cancel" {
+						select {
+						case cancelTurn <- struct{}{}:
+						default:
+						}
+						continue
+					}
+					select {
+					case frames <- pending{data, err}:
+					case <-stopRead:
+						return
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			readClientMessage = func() ([]byte, error) {
+				select {
+				case f := <-frames:
+					return f.body, f.err
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		}
 		var bridgeReplayInput []json.RawMessage
 		bridgeReplayInputExists := false
 		var bridgeAccountFailoverInput []json.RawMessage
 		bridgeAccountFailoverInputExists := false
 		for turn := 1; ; turn++ {
+			if !s.azurePriceAllowed(ctx, c, account, currentBridgePayload.requestModel) || !azureSearchPriced(account, currentBridgePayload.payloadRaw) {
+				return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "Azure model pricing is required", nil)
+			}
 			if !s.channelTurnAllowed(ctx, account, groupID, currentBridgePayload.requestModel) {
 				return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "channel authorization changed, reconnect", nil)
 			}
