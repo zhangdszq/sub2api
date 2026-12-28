@@ -90,7 +90,10 @@ func prepareAzureRequest(req *http.Request, a *Account, credential func() (azcor
 		defer cancel()
 		token, err := cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{"https://cognitiveservices.azure.com/.default"}})
 		if err != nil || token.Token == "" || !token.ExpiresOn.After(time.Now()) {
-			return nil, errors.New("Azure gateway identity authentication failed")
+			if parentErr := req.Context().Err(); parentErr != nil {
+				return nil, parentErr
+			}
+			return nil, errors.New("Azure identity token unavailable")
 		}
 		req.Header.Set("Authorization", "Bearer "+token.Token)
 	default:

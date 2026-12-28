@@ -24,6 +24,9 @@ func (s *OpenAIGatewayService) FetchOpenAIModelsList(ctx context.Context, accoun
 	if err != nil {
 		return nil, fmt.Errorf("resolve model list credentials: %w", err)
 	}
+	if managedAzureAccount(credentialAccount) {
+		return azureDeploymentCatalog(credentialAccount, false, "")
+	}
 	if credentialAccount.IsOpenAIOAuth() {
 		clientVersion := CodexCanonicalClientVersion()
 		if s.settingService != nil {
@@ -421,4 +424,27 @@ func (s *OpenAIGatewayService) fetchScheduledOpenAIModels(ctx context.Context, g
 		excluded[account.ID] = struct{}{}
 	}
 	return nil, lastErr
+}
+
+// Azure deployment names come from the administrator, not /models. Keep the
+// internal catalog keyed by deployment until the normal group alias projection.
+func azureDeploymentCatalog(account *Account, codex bool, etag string) (*OpenAIModelsResponse, error) {
+	ids := make([]string, 0)
+	for _, target := range account.GetModelMapping() {
+		if target != "" && !strings.Contains(target, "*") {
+			ids = append(ids, target)
+		}
+	}
+	sort.Strings(ids)
+	body, err := BuildCodexModelsManifest(slices.Compact(ids))
+	if err != nil {
+		return nil, err
+	}
+	if !codex {
+		body, err = standardOpenAIModelsBody(body, true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return openAIModelsResponseForClient(&OpenAIModelsResponse{Body: body, ETag: codexModelsManifestBodyETag(body)}, etag), nil
 }

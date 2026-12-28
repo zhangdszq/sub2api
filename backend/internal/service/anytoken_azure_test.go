@@ -104,3 +104,58 @@ func TestAnyTokenAzureEntra(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, 1, cred.calls)
 }
+
+type unavailableAzureCredential struct{}
+
+func (unavailableAzureCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	return azcore.AccessToken{}, context.DeadlineExceeded
+}
+func TestAnyTokenAzureCatalogAndCancellation(t *testing.T) {
+	const base = "https://fixture.openai.azure.com/openai/v1"
+	a := &Account{Name: "AT-CHANNEL-fixture", Type: AccountTypeAPIKey, Platform: PlatformOpenAI, Credentials: map[string]any{"base_url": base, "api_key": "anytoken-entra-managed", "anytoken_azure_auth": "entra", "anytoken_azure_api_version": "2025-04-01-preview", "model_mapping": map[string]any{"gpt-ada": "Voyager-T9-prod"}}}
+	s := &OpenAIGatewayService{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, codex := range []bool{true, false} {
+		var m *OpenAIModelsResponse
+		var err error
+		if codex {
+			m, err = s.FetchCodexModelsManifest(ctx, a, "", "")
+		} else {
+			m, err = s.FetchOpenAIModelsList(ctx, a)
+		}
+		require.NoError(t, err)
+		b, err := projectAccountModelsBody(m.Body, a, nil, codex)
+		require.NoError(t, err)
+		require.Contains(t, string(b), "gpt-ada")
+		require.NotContains(t, string(b), "Voyager-T9-prod")
+	}
+	_, err := buildOpenAIAPIKeyModelsRequest(ctx, a, nil)
+	require.Error(t, err)
+	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/responses", nil)
+	t.Setenv("ANYTOKEN_AZURE_ENTRA_HOSTS", "fixture.openai.azure.com")
+	provider := func() (azcore.TokenCredential, error) { return unavailableAzureCredential{}, nil }
+	_, err = prepareAzureRequest(req, a, provider)
+	require.Error(t, err)
+	require.Equal(t, upstreamTransportTransient, classifyUpstreamTransportError(err))
+	cancel()
+	_, err = prepareAzureRequest(req, a, provider)
+	require.True(t, isClientCanceledTransportError(ctx, err))
+}
+
+func TestAnyTokenAzureUsageSKU(t *testing.T) {
+	a := &Account{ID: 7, Name: "AT-CHANNEL-test", Type: AccountTypeAPIKey, Platform: PlatformOpenAI, Credentials: map[string]any{"anytoken_azure_auth": "api_key"}}
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	s := newOpenAIRecordUsageServiceWithBillingRepoForTest(repo, &openAIRecordUsageBillingRepoStub{}, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	s.billingService = NewBillingService(&config.Config{}, &PricingService{pricingData: map[string]*LiteLLMModelPricing{"gpt-ada": {InputCostPerToken: 0.001, OutputCostPerToken: 0.002}, "gpt-ada-deployment": {InputCostPerToken: 0.5}}})
+	ch := &Channel{ID: 1, Status: StatusActive, AccountStatsPricingRules: []AccountStatsPricingRule{{AccountIDs: []int64{a.ID}, Pricing: []ChannelModelPricing{{Platform: a.Platform, Models: []string{"gpt-ada"}, BillingMode: BillingModeToken, InputPrice: float64Ptr(0.01)}}}}}
+	s.channelService = newTestChannelServiceForStats(t, ch, 10, a.Platform)
+	s.resolver = NewModelPricingResolver(s.channelService, s.billingService)
+	gid := int64(10)
+	r := &OpenAIForwardResult{RequestID: "req-azure", Model: "gpt-ada", UpstreamModel: "gpt-ada-deployment"}
+	r.Usage.InputTokens = 4
+	require.NoError(t, s.RecordUsage(context.Background(), &OpenAIRecordUsageInput{Result: r, Account: a, User: &User{ID: 601}, APIKey: &APIKey{ID: 501, GroupID: &gid, Group: &Group{ID: gid, Platform: a.Platform, RateMultiplier: 1}}}))
+	require.InDelta(t, 0.004, repo.lastLog.TotalCost, 1e-12)
+	require.NotNil(t, repo.lastLog.AccountStatsCost)
+	require.InDelta(t, 0.04, *repo.lastLog.AccountStatsCost, 1e-12)
+}

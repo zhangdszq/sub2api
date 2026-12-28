@@ -1798,6 +1798,9 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 		clientVersion = CodexCanonicalClientVersion()
 	}
 
+	if managedAzureAccount(credAccount) {
+		return azureDeploymentCatalog(credAccount, true, ifNoneMatch)
+	}
 	requestEndpoint := chatgptCodexModelsURL
 	authToken := ""
 	useAPIKeyUpstream := false
