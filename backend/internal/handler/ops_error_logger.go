@@ -1119,7 +1119,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			riskIP = accessClientIP(c, localProxy, loadBalancers)
 			if risk.Blocked(riskIP) {
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": "Request blocked by access policy"}})
-				recordAccessEvent(c, risk, riskIP, http.StatusBadRequest, nil, true)
+				recordAccessEvent(c, risk, riskIP, http.StatusBadRequest, nil)
 				return
 			}
 		}
@@ -1137,8 +1137,8 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		c.Writer = w
 		c.Next()
 		w.finalizeCapture()
-		if risk != nil && (w.Status() != http.StatusOK || hasOpsUpstreamErrorContext(c)) {
-			recordAccessEvent(c, risk, riskIP, w.Status(), w.capturedBytes(), false)
+		if risk != nil {
+			recordAccessEvent(c, risk, riskIP, w.Status(), w)
 		}
 		if w.Status() == http.StatusServiceUnavailable && isOpsRoutingCapacityLimited(c) {
 			reportRouteUnavailable(c)

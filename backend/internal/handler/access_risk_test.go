@@ -104,8 +104,8 @@ func TestAccessRiskLoadBalancer(t *testing.T) {
 	r.GET("/", func(c *gin.Context) { c.String(200, accessClientIP(c, true, []string{"10.0.0.2"})) })
 	for _, tc := range []struct{ peer, real, chain, want string }{
 		{"127.0.0.1:70", "10.0.0.2", "192.0.2.3, 203.0.113.7, 10.0.0.2", "203.0.113.7"},
-		{"127.0.0.1:70", "10.0.0.2", "2001:db8::1, 10.0.0.2", "2001:db8::1"},
-		{"127.0.0.1:70", "10.0.0.2", "203.0.113.7, 10.0.0.3", "10.0.0.2"},
+		{"[::ffff:127.0.0.1]:70", "10.0.0.2", "2001:db8::1, 10.0.0.2", "2001:db8::1"},
+		{"127.0.0.1:70", "10.0.0.2", "203.0.113.7, 10.0.0.3", ""},
 		{"127.0.0.1:70", "10.0.0.3", "203.0.113.7, 10.0.0.3", "10.0.0.3"},
 		{"203.0.113.2:70", "10.0.0.2", "203.0.113.7, 10.0.0.2", "203.0.113.2"},
 	} {
@@ -119,7 +119,50 @@ func TestAccessRiskLoadBalancer(t *testing.T) {
 	}
 }
 
+func TestAccessRiskStreamAndSuccess(t *testing.T) {
+	repo := &accessTestRepo{}
+	ops := service.NewOpsService(repo, &ingressRejectSettingRepo{}, &config.Config{}, nil, nil, nil, nil, nil, nil, nil, nil)
+	ops.StartRuntimeSettingsRefresh(t.Context())
+	r := gin.New()
+	r.Use(OpsErrorLoggerMiddleware(ops))
+	r.GET("/ok", func(c *gin.Context) { c.Status(202) })
+	r.GET("/empty", func(c *gin.Context) { c.Status(204) })
+	r.GET("/stream", func(c *gin.Context) {
+		c.Status(200)
+		service.MarkOpsStreamError(c, "api_error", "stream failed", 502)
+	})
+	for _, path := range []string{"/ok", "/empty", "/stream"} {
+		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil))
+	}
+	ops.StopRuntimeSettingsRefresh()
+	require.Len(t, repo.events, 1)
+	require.Equal(t, "stream_error", repo.events[0].Category)
+	require.Equal(t, 200, repo.events[0].Status)
+}
+
+func TestAccessRiskSampling(t *testing.T) {
+	repo := &accessTestRepo{blocked: map[string]time.Time{}}
+	ops := service.NewOpsService(repo, &ingressRejectSettingRepo{}, &config.Config{}, nil, nil, nil, nil, nil, nil, nil, nil)
+	ops.StartRuntimeSettingsRefresh(t.Context())
+	risk := ops.AccessRisk()
+	event := service.AccessEvent{Time: time.Now(), IP: "203.0.113.5", Category: "blocked"}
+	require.NoError(t, risk.SetBlocked(t.Context(), event.IP, true))
+	for range 10000 {
+		risk.Record(event)
+	}
+	require.NoError(t, risk.SetBlocked(t.Context(), event.IP, true))
+	risk.Record(event)
+	event.Time = event.Time.Add(11 * time.Second)
+	risk.Record(event)
+	risk.Record(service.AccessEvent{Category: "extra_usage"})
+	ops.StopRuntimeSettingsRefresh()
+	require.Len(t, repo.events, 3)
+	require.Equal(t, "extra_usage", repo.events[2].Category)
+}
+
 func TestAccessRiskCategories(t *testing.T) {
+	require.Equal(t, "extra_usage", accessCategory(429, 0, "Extra usage required"))
+	require.Equal(t, "extra_usage", accessCategory(502, 429, "Out of extra usage"))
 	require.Equal(t, "extra_usage", accessCategory(502, 400, "Third-party apps now draw from your extra usage, not your plan limits."))
 	require.Equal(t, "overloaded", accessCategory(503, 529, ""))
 	require.Equal(t, "rate_limit", accessCategory(503, 429, ""))

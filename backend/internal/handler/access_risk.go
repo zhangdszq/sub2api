@@ -16,16 +16,19 @@ import (
 // Explicit trusted proxy configuration always takes priority.
 func accessClientIP(c *gin.Context, localProxy bool, loadBalancers []string) string {
 	raw := ip.GetTrustedClientIP(c)
-	if peer, err := netip.ParseAddr(c.RemoteIP()); localProxy && err == nil && peer.IsLoopback() && c.GetHeader("X-Real-IP") != "" {
+	if peer, err := netip.ParseAddr(c.RemoteIP()); localProxy && err == nil && peer.Unmap().IsLoopback() && c.GetHeader("X-Real-IP") != "" {
 		raw = c.GetHeader("X-Real-IP")
 		// nginx appends its direct peer and overwrites X-Real-IP. The ALB
 		// appends the client immediately before it. Ignore any client-supplied prefix.
 		if slices.Contains(loadBalancers, raw) {
 			chain := strings.Split(c.GetHeader("X-Forwarded-For"), ",")
-			if n := len(chain); n >= 2 && strings.TrimSpace(chain[n-1]) == raw {
-				if client, err := netip.ParseAddr(strings.TrimSpace(chain[n-2])); err == nil && client.Zone() == "" {
-					raw = client.Unmap().String()
-				}
+			n := len(chain)
+			if n < 2 || strings.TrimSpace(chain[n-1]) != raw {
+				return ""
+			}
+			raw = strings.TrimSpace(chain[n-2])
+			if slices.Contains(loadBalancers, raw) {
+				return ""
 			}
 		}
 	}
@@ -36,9 +39,24 @@ func accessClientIP(c *gin.Context, localProxy bool, loadBalancers []string) str
 	return addr.Unmap().String()
 }
 
-func recordAccessEvent(c *gin.Context, risk *service.AccessRisk, ip string, status int, body []byte, blocked bool) {
+func accessFailure(status int) bool { return status >= 300 }
+
+func recordAccessEvent(c *gin.Context, risk *service.AccessRisk, ip string, status int, writer *opsCaptureWriter) {
 	if ip == "" {
 		return
+	}
+	blocked := writer == nil
+	var streamMessage string
+	var streamFailed bool
+	if !blocked && !accessFailure(status) {
+		if terminal, ok := writer.capturedTerminalError(); ok {
+			streamFailed, streamMessage = true, terminal.Message
+		} else if failure, ok := service.GetOpsStreamError(c); ok {
+			streamFailed, streamMessage = true, failure.Message
+		}
+		if !streamFailed && !hasOpsUpstreamErrorContext(c) {
+			return
+		}
 	}
 	requestID, _ := c.Request.Context().Value(ctxkey.RequestID).(string)
 	if requestID == "" {
@@ -71,7 +89,7 @@ func recordAccessEvent(c *gin.Context, risk *service.AccessRisk, ip string, stat
 			}
 			break
 		}
-		if attempt.UpstreamStatusCode <= 0 || attempt.UpstreamStatusCode == 200 {
+		if !accessFailure(attempt.UpstreamStatusCode) {
 			continue
 		}
 		earlier := event
@@ -85,15 +103,29 @@ func recordAccessEvent(c *gin.Context, risk *service.AccessRisk, ip string, stat
 	if upstream.UpstreamStatusCode != nil {
 		event.Upstream = *upstream.UpstreamStatusCode
 	}
-	if status == 200 && (event.Upstream <= 0 || event.Upstream == 200) {
+	if streamFailed && !accessFailure(event.Upstream) {
+		failure := event
+		failure.Upstream = 0
+		failure.Category = "stream_error"
+		if extraUsageMessage(strings.ToLower(streamMessage)) {
+			failure.Category = "extra_usage"
+		}
+		risk.Record(failure)
+	}
+	if !accessFailure(status) && !accessFailure(event.Upstream) {
 		return
 	}
-	message := parseOpsErrorResponse(body).Message
+	message := parseOpsErrorResponse(writer.capturedBytes()).Message
 	if upstream.UpstreamErrorMessage != nil {
 		message = *upstream.UpstreamErrorMessage
 	}
 	event.Category = accessCategory(status, event.Upstream, message)
 	risk.Record(event)
+}
+
+func extraUsageMessage(msg string) bool {
+	return strings.Contains(msg, "third-party apps now draw from your extra usage") ||
+		strings.Contains(msg, "extra usage required") || strings.Contains(msg, "out of extra usage")
 }
 
 // Store only the classification, never provider response bodies or request text.
@@ -103,7 +135,7 @@ func accessCategory(status, upstream int, message string) string {
 		status = upstream
 	}
 	switch {
-	case status == 400 && strings.Contains(msg, "third-party apps now draw from your extra usage"):
+	case (status == 400 || status == 429) && extraUsageMessage(msg):
 		return "extra_usage"
 	case status == 429 || strings.Contains(msg, "rate_limit_error"):
 		return "rate_limit"

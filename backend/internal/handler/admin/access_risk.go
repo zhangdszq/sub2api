@@ -36,7 +36,7 @@ func (h *OpsHandler) AccessRisk(c *gin.Context) {
 	}
 	f := service.AccessFilter{IP: c.Query("ip"), Platform: c.Query("platform"), Category: c.Query("category")}
 	page, err := strconv.Atoi(c.DefaultQuery("page", "1"))
-	if err != nil || page < 1 || page > 1000000 || len(f.Platform) > 64 || len(f.Category) > 64 {
+	if err != nil || page < 1 || page > 500 || len(f.Platform) > 64 || len(f.Category) > 64 {
 		response.BadRequest(c, "Invalid filter")
 		return
 	}

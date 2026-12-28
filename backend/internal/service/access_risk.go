@@ -48,7 +48,7 @@ type AccessRisk struct {
 	repo    AccessRepository
 	queue   chan AccessEvent
 	dropped atomic.Uint64
-	blocked atomic.Pointer[map[string]time.Time]
+	blocked atomic.Pointer[map[string]*atomic.Int64]
 	mu      sync.Mutex
 }
 
@@ -91,6 +91,21 @@ func (r *AccessRisk) Blocked(ip string) bool {
 }
 
 func (r *AccessRisk) Record(event AccessEvent) {
+	// Bound repeated denials per rule, including across snapshot refreshes.
+	if event.Category == "blocked" {
+		snapshot := r.blocked.Load()
+		if snapshot == nil {
+			return
+		}
+		last := (*snapshot)[event.IP]
+		if last == nil {
+			return
+		}
+		previous := last.Load()
+		if event.Time.Unix()-previous < 10 || !last.CompareAndSwap(previous, event.Time.Unix()) {
+			return
+		}
+	}
 	select {
 	case r.queue <- event:
 	default:
@@ -134,7 +149,16 @@ func (r *AccessRisk) SetBlocked(ctx context.Context, ip string, blocked bool) er
 func (r *AccessRisk) load(ctx context.Context) error {
 	ips, err := r.repo.BlockedIPs(ctx)
 	if err == nil {
-		r.blocked.Store(&ips)
+		old := r.blocked.Load()
+		next := make(map[string]*atomic.Int64, len(ips))
+		for address := range ips {
+			if old != nil && (*old)[address] != nil {
+				next[address] = (*old)[address]
+			} else {
+				next[address] = new(atomic.Int64)
+			}
+		}
+		r.blocked.Store(&next)
 	}
 	return err
 }
@@ -151,11 +175,38 @@ func (r *AccessRisk) refresh(ctx context.Context) {
 
 // The request path only reads a snapshot and enqueues bounded metadata.
 func (r *AccessRisk) run(ctx context.Context) {
-	refresh := time.NewTicker(2 * time.Second)
-	prune := time.NewTicker(time.Minute)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	workers.Go(func() {
+		timer := time.NewTicker(2 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				r.refresh(ctx)
+			}
+		}
+	})
+	workers.Go(func() {
+		timer := time.NewTicker(time.Minute)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				timeout, cancel := context.WithTimeout(ctx, 3*time.Second)
+				err := r.repo.PruneAccessEvents(timeout)
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					slog.Warn("access risk: cleanup failed", "error", err)
+				}
+			}
+		}
+	})
 	flush := time.NewTicker(500 * time.Millisecond)
-	defer refresh.Stop()
-	defer prune.Stop()
 	defer flush.Stop()
 	batch := make([]AccessEvent, 0, 256)
 	write := func() {
@@ -185,14 +236,6 @@ func (r *AccessRisk) run(ctx context.Context) {
 			}
 		case <-flush.C:
 			write()
-		case <-refresh.C:
-			r.refresh(ctx)
-		case <-prune.C:
-			timeout, cancel := context.WithTimeout(ctx, 3*time.Second)
-			if err := r.repo.PruneAccessEvents(timeout); err != nil {
-				slog.Warn("access risk: cleanup failed", "error", err)
-			}
-			cancel()
 		}
 	}
 }

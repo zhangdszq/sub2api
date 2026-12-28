@@ -25,8 +25,19 @@ func (r *opsRepository) InsertAccessEvents(ctx context.Context, events []service
 }
 
 func (r *opsRepository) PruneAccessEvents(ctx context.Context) error {
-	_, err := r.db.ExecContext(ctx, `DELETE FROM gateway_access_events WHERE occurred_at < now()-interval '24 hours'`)
-	return err
+	// Commit each batch separately so a timeout cannot roll back earlier work.
+	for {
+		result, err := r.db.ExecContext(ctx, `DELETE FROM gateway_access_events WHERE id IN (
+   SELECT id FROM gateway_access_events WHERE occurred_at < now()-interval '24 hours'
+   ORDER BY occurred_at,id LIMIT 5000 FOR UPDATE SKIP LOCKED)`)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n < 5000 {
+			return err
+		}
+	}
 }
 
 func (r *opsRepository) BlockedIPs(ctx context.Context) (map[string]time.Time, error) {

@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS gateway_access_events (
 );
 CREATE INDEX IF NOT EXISTS idx_gateway_access_events_time ON gateway_access_events (occurred_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_gateway_access_events_ip ON gateway_access_events (client_ip, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_gateway_access_events_category ON gateway_access_events (category, occurred_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS gateway_blocked_ips (
     client_ip INET PRIMARY KEY,
     blocked_at TIMESTAMPTZ NOT NULL DEFAULT now()
