@@ -401,6 +401,24 @@ func TestLoadExplicitTrustedProxiesEnablesConfiguredMode(t *testing.T) {
 	require.True(t, cfg.Server.TrustedProxiesConfigured)
 }
 
+func TestLoadAccessRiskLoadBalancers(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("server:\n  access_risk_load_balancers: ['10.0.0.1', '::ffff:10.0.0.2']\n"), 0o600))
+	t.Setenv("CONFIG_FILE", file)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.False(t, cfg.Server.TrustedProxiesConfigured)
+	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, cfg.Server.AccessRiskLoadBalancers)
+	t.Setenv("SERVER_ACCESS_RISK_LOAD_BALANCERS", " ::ffff:10.0.0.3, 2001:db8::1 ")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.Equal(t, []string{"10.0.0.3", "2001:db8::1"}, cfg.Server.AccessRiskLoadBalancers)
+	t.Setenv("SERVER_ACCESS_RISK_LOAD_BALANCERS", "10.0.0.0/8")
+	_, err = Load()
+	require.ErrorContains(t, err, "exact IP")
+}
+
 func TestLoadTrustedProxiesFromEnvironment(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("SERVER_TRUSTED_PROXIES", "127.0.0.1/32, ::1/128")

@@ -43,6 +43,7 @@ type OpsRuntimeSettingsRefreshHealth struct {
 
 // OpsService provides ingestion and query APIs for the Ops monitoring module.
 type OpsService struct {
+	accessRisk  *AccessRisk
 	opsRepo     OpsRepository
 	settingRepo SettingRepository
 	cfg         *config.Config
@@ -137,6 +138,9 @@ func NewOpsService(
 		geminiCompatService:       geminiCompatService,
 		antigravityGatewayService: antigravityGatewayService,
 		systemLogSink:             systemLogSink,
+	}
+	if repo, ok := opsRepo.(AccessRepository); ok {
+		svc.accessRisk = NewAccessRisk(repo)
 	}
 	svc.initRuntimeSettings(context.Background())
 	svc.applyRuntimeLogConfigOnStartup(context.Background())
@@ -270,9 +274,17 @@ func (s *OpsService) startRuntimeSettingsRefresh(ctx context.Context, interval t
 	s.runtimeRefreshRunning.Store(true)
 	s.runtimeRefreshMu.Unlock()
 
+	if s.accessRisk != nil {
+		s.accessRisk.refresh(refreshCtx)
+	}
 	go func() {
 		defer close(done)
 		defer s.runtimeRefreshRunning.Store(false)
+		if s.accessRisk != nil {
+			riskDone := make(chan struct{})
+			go func() { defer close(riskDone); s.accessRisk.run(refreshCtx) }()
+			defer func() { <-riskDone }()
+		}
 		for {
 			delay := jitterDuration(interval, jitterPercent)
 			timer := time.NewTimer(delay)

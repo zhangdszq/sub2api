@@ -1112,6 +1112,17 @@ func (state *opsCaptureWriterState) shouldCapture() bool {
 // - Streaming errors after the response has started (SSE) may still need explicit logging.
 func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		risk := ops.AccessRisk()
+		riskIP := ""
+		if risk != nil {
+			localProxy, loadBalancers := ops.LocalAccessProxy()
+			riskIP = accessClientIP(c, localProxy, loadBalancers)
+			if risk.Blocked(riskIP) {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": "Request blocked by access policy"}})
+				recordAccessEvent(c, risk, riskIP, http.StatusBadRequest, nil)
+				return
+			}
+		}
 		originalWriter := c.Writer
 		w := acquireOpsCaptureWriter(originalWriter)
 		w.setContext(c)
@@ -1126,6 +1137,9 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		c.Writer = w
 		c.Next()
 		w.finalizeCapture()
+		if risk != nil {
+			recordAccessEvent(c, risk, riskIP, w.Status(), w)
+		}
 		if w.Status() == http.StatusServiceUnavailable && isOpsRoutingCapacityLimited(c) {
 			reportRouteUnavailable(c)
 		}
