@@ -269,3 +269,21 @@ func TestManagedChannelWSDoesNotLowerCustomTools(t *testing.T) {
 	require.Equal(t, "none", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
 	require.JSONEq(t, reply, string(frame))
 }
+
+func TestManagedChannelEmbeddedErrors(t *testing.T) {
+	p := channelForwarding{"responseBody": true}
+	a := &Account{Name: "AT-CHANNEL-api", Type: AccountTypeAPIKey, Platform: PlatformOpenAI}
+	good := []byte(`{"object":"response","error":null,"extension":123}`)
+	require.Equal(t, good, p.failureJSON(a, good, "public"))
+	for _, body := range []string{
+		`{"error":{"message":"private details","debug":"private"}}`,
+		`{"object":"response","status":"failed","error":{"message":"private details"},"usage":{"output_tokens":2}}`,
+	} {
+		safe := p.failureJSON(a, []byte(body), "public")
+		require.NotContains(t, string(safe), "private")
+		require.Equal(t, "Upstream request failed", gjson.GetBytes(safe, "error.message").String())
+		if strings.Contains(body, "usage") {
+			require.EqualValues(t, 2, gjson.GetBytes(safe, "usage.output_tokens").Int())
+		}
+	}
+}

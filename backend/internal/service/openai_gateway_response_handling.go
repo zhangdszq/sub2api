@@ -1808,6 +1808,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		}
 	}
 
+	body = managedForwarding(account).failureJSON(account, body, originalModel)
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, body)
 	}
@@ -1884,26 +1885,29 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		}
 		finalResponse = supplementCompactionItemFromSSE(c, finalResponse, bodyText)
 		body = finalResponse
-		if originalModel != mappedModel {
-			body = s.replaceModelInResponseBody(body, mappedModel, originalModel)
+		if !managedForwarding(account).on("responseBody") {
+			if originalModel != mappedModel {
+				body = s.replaceModelInResponseBody(body, mappedModel, originalModel)
+			}
+			// Correct tool calls in final response
+			body = s.correctToolCallsInResponseBody(body)
+			restoredBody, restoreErr := restoreGrokResponsesClientToolPayload(c, body)
+			if restoreErr != nil {
+				return nil, fmt.Errorf("restore Grok Responses client tool response: %w", restoreErr)
+			}
+			restoredBody, restoreErr = restoreOpenAIResponsesClientToolPayload(c, restoredBody)
+			if restoreErr != nil {
+				return nil, fmt.Errorf("restore OpenAI Responses client tool response: %w", restoreErr)
+			}
+			restoredBody, restoreErr = restoreOpenAIResponsesNamespacePayload(c, restoredBody)
+			if restoreErr != nil {
+				return nil, fmt.Errorf("restore OpenAI namespace response: %w", restoreErr)
+			}
+			restoredBody = restoreCodexToolNamesFromContext(c, restoredBody)
+			restoredBody = restoreOpenAIResponsesInstructionsEchoInResponse(c, restoredBody)
+			body = ensureOpenAIResponseObjectCreatedAt(restoredBody)
 		}
-		// Correct tool calls in final response
-		body = s.correctToolCallsInResponseBody(body)
-		restoredBody, restoreErr := restoreGrokResponsesClientToolPayload(c, body)
-		if restoreErr != nil {
-			return nil, fmt.Errorf("restore Grok Responses client tool response: %w", restoreErr)
-		}
-		restoredBody, restoreErr = restoreOpenAIResponsesClientToolPayload(c, restoredBody)
-		if restoreErr != nil {
-			return nil, fmt.Errorf("restore OpenAI Responses client tool response: %w", restoreErr)
-		}
-		restoredBody, restoreErr = restoreOpenAIResponsesNamespacePayload(c, restoredBody)
-		if restoreErr != nil {
-			return nil, fmt.Errorf("restore OpenAI namespace response: %w", restoreErr)
-		}
-		restoredBody = restoreCodexToolNamesFromContext(c, restoredBody)
-		restoredBody = restoreOpenAIResponsesInstructionsEchoInResponse(c, restoredBody)
-		body = ensureOpenAIResponseObjectCreatedAt(restoredBody)
+		body = managedForwarding(account).failureJSON(account, body, originalModel)
 	} else {
 		if originalModel != mappedModel {
 			bodyText = s.replaceModelInSSEBody(bodyText, mappedModel, originalModel)

@@ -375,7 +375,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
 			terminal.ObserveDataLine(trimmedPayload)
-			if policy != nil && gjson.Get(payload, "error").IsObject() {
+			if policy != nil && (gjson.Get(payload, "error").Type != gjson.Null || gjson.Get(payload, "type").String() == "error") {
 				line = "data: " + string(policy.streamError(account, "", []byte(payload), originalModel))
 			}
 			if trimmedPayload != "[DONE]" {
@@ -572,7 +572,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		c.Writer.Header().Set("Content-Type", "application/json")
 	}
 	c.Writer.WriteHeader(http.StatusOK)
-	_, _ = c.Writer.Write(respBody)
+	_, _ = c.Writer.Write(managedForwarding(account).failureJSON(account, respBody, originalModel))
 
 	return &OpenAIForwardResult{
 		RequestID:                     requestID,

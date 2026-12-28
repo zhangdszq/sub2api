@@ -228,3 +228,20 @@ func compatStreamFailureRule(c *gin.Context, a *Account, payload []byte, message
 	}
 	return applyOpenAIStreamFailedErrorPassthroughRule(c, a.Platform, payload, message)
 }
+
+// Some compatible endpoints send a structured failure with HTTP 200. Keep
+// the original bytes for usage accounting, never pass through the error object.
+func (p channelForwarding) failureJSON(a *Account, body []byte, publicModel string) []byte {
+	if p == nil {
+		return body
+	}
+	root := gjson.ParseBytes(body)
+	if root.Get("error").Type == gjson.Null && root.Get("type").String() != "error" && root.Get("status").String() != "failed" {
+		return body
+	}
+	if root.Get("object").String() == "response" || root.Get("status").String() == "failed" {
+		frame := p.streamError(a, "response.failed", append(append([]byte(`{"response":`), body...), '}'), publicModel)
+		return []byte(gjson.GetBytes(frame, "response").Raw)
+	}
+	return p.streamError(a, "", body, publicModel)
+}

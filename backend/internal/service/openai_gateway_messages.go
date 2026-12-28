@@ -667,7 +667,6 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 			if p := managedForwarding(account); p != nil {
 				detail := p.streamDetail(account, payload)
 				clientMsg = detail["message"].(string)
-
 			}
 			if clientMsg == "" {
 				clientMsg = "Request blocked by upstream cyber-security policy"
@@ -1192,7 +1191,6 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 						if p := managedForwarding(account); p != nil {
 							detail := p.streamDetail(account, payloadBytes)
 							clientMsg = detail["message"].(string)
-
 						}
 						if clientMsg == "" {
 							clientMsg = "Request blocked by upstream cyber-security policy"

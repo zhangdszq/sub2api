@@ -756,7 +756,6 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			if p := managedForwarding(account); p != nil {
 				detail := p.streamDetail(account, payload)
 				clientMsg = detail["message"].(string)
-
 			}
 			if clientMsg == "" {
 				clientMsg = "Request blocked by upstream cyber-security policy"
