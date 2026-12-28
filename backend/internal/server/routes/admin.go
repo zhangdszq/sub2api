@@ -195,6 +195,7 @@ func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	{
 		// Realtime ops signals
 		ops.GET("/access-risk", h.Admin.Ops.AccessRisk)
+		ops.GET("/access-risk/:id", h.Admin.Ops.AccessRiskDetail)
 		ops.PUT("/access-risk", h.Admin.Ops.AccessRisk)
 		ops.GET("/concurrency", h.Admin.Ops.GetConcurrencyStats)
 		ops.GET("/user-concurrency", h.Admin.Ops.GetUserConcurrencyStats)

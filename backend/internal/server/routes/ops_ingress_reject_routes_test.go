@@ -28,6 +28,8 @@ func TestIngressRejectAdminRoutesRequireAdminAuthentication(t *testing.T) {
 	RegisterAdminRoutes(router.Group("/api/v1"), handlers, adminAuth, auditLog, stepUp, nil, nil)
 
 	for _, path := range []string{
+		"/api/v1/admin/ops/access-risk",
+		"/api/v1/admin/ops/access-risk/31",
 		"/api/v1/admin/ops/ingress-rejections",
 		"/api/v1/admin/ops/ingress-rejections/health",
 	} {

@@ -114,3 +114,39 @@ func (r *opsRepository) AccessReport(ctx context.Context, f service.AccessFilter
 	}
 	return report, tx.Commit()
 }
+
+// AccessError correlates an existing event with the ops log on demand. Request
+// IDs are client-controllable, so never pick an arbitrary row on a collision.
+// The two records are timestamped in the same middleware after the response.
+func (r *opsRepository) AccessError(ctx context.Context, id int64) (*service.AccessEvent, *service.OpsErrorLogDetail, error) {
+	rows, err := r.db.QueryContext(ctx, `
+ SELECT e.id::text, e.category, e.status, e.upstream, o.id,
+        COALESCE(o.error_phase,''), COALESCE(o.error_type,''), COALESCE(o.error_message,''),
+        o.account_id, o.upstream_latency_ms, o.upstream_status_code, COALESCE(o.upstream_error_message,''),
+        COALESCE(o.upstream_errors::text,'')
+ FROM gateway_access_events e
+ LEFT JOIN ops_error_logs o ON e.category <> 'blocked' AND e.request_id <> '' AND o.request_id=e.request_id
+   AND o.created_at BETWEEN e.occurred_at AND e.occurred_at + interval '1 second'
+   AND (o.request_path=e.route OR o.inbound_endpoint=e.route)
+   AND (o.status_code=e.status OR (e.status=200 AND o.status_code>=400))
+ WHERE e.id=$1 AND e.occurred_at >= now()-interval '24 hours'
+ LIMIT 2`, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, nil, rows.Err()
+	}
+	var e service.AccessEvent
+	var o service.OpsErrorLogDetail
+	var matched sql.NullInt64
+	if err = rows.Scan(&e.ID, &e.Category, &e.Status, &e.Upstream, &matched, &o.Phase, &o.Type, &o.Message,
+		&o.AccountID, &o.UpstreamLatencyMs, &o.UpstreamStatusCode, &o.UpstreamErrorMessage, &o.UpstreamErrors); err != nil {
+		return nil, nil, err
+	}
+	if rows.Next() || !matched.Valid {
+		return &e, nil, rows.Err()
+	}
+	return &e, &o, rows.Err()
+}

@@ -63,3 +63,27 @@ func (h *OpsHandler) AccessRisk(c *gin.Context) {
 	}
 	response.Success(c, result)
 }
+
+func (h *OpsHandler) AccessRiskDetail(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id < 1 {
+		response.BadRequest(c, "Invalid event ID")
+		return
+	}
+	risk := h.opsService.AccessRisk()
+	if risk == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Access risk unavailable")
+		return
+	}
+	detail, err := risk.Detail(c.Request.Context(), id)
+	if err != nil {
+		response.Error(c, 500, "Failed to query access event")
+		return
+	}
+	if detail == nil {
+		response.Error(c, 404, "Access event expired or not found")
+		return
+	}
+	response.Success(c, detail)
+}

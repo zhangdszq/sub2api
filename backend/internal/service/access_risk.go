@@ -37,6 +37,7 @@ type AccessReport struct {
 }
 
 type AccessRepository interface {
+	AccessError(context.Context, int64) (*AccessEvent, *OpsErrorLogDetail, error)
 	InsertAccessEvents(context.Context, []AccessEvent) error
 	PruneAccessEvents(context.Context) error
 	AccessReport(context.Context, AccessFilter) (*AccessReport, error)
