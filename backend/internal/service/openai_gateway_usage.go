@@ -225,6 +225,11 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if result.BillingModel != "" {
 		billingModel = strings.TrimSpace(result.BillingModel)
 	}
+	// Azure deployments are resource-local names, not model SKUs. Prefer the
+	// mapped public SKU before deployment fallbacks and explicit billing overrides.
+	if managedAzureAccount(account) && strings.TrimSpace(result.Model) != "" {
+		billingModel = strings.TrimSpace(result.Model)
+	}
 	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" && input.ChannelMappedModel != input.OriginalModel {
 		billingModel = input.ChannelMappedModel
 	}

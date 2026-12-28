@@ -82,6 +82,11 @@ func isOpenAIOAuthServableModel(requestedModel string) bool {
 	if model == "" {
 		return true // 空模型交由上层必填校验处理
 	}
+	// Voyager access is provisioned separately; an unconfigured Codex subscription
+	// must not capture the public GPT-Ada name when the deployed name is identical.
+	if model == "gpt-ada" {
+		return false
+	}
 	// Kimi Code 官方 bare model ID：无厂商前缀，prefix 黑名单挡不住。
 	if model == "k3" || model == "k3-256k" || isKimiK31Model(model) {
 		return false

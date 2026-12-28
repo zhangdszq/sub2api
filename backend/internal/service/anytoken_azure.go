@@ -1,0 +1,100 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+)
+
+// A single gateway identity. Reuse the SDK credential for token caching and refresh.
+// Do not fall back to a developer's local CLI identity on a server.
+var gatewayAzureCredential = sync.OnceValues(func() (azcore.TokenCredential, error) {
+	if os.Getenv("AZURE_FEDERATED_TOKEN_FILE") != "" {
+		return azidentity.NewWorkloadIdentityCredential(nil)
+	}
+	if os.Getenv("AZURE_CLIENT_SECRET") != "" || os.Getenv("AZURE_CLIENT_CERTIFICATE_PATH") != "" {
+		return azidentity.NewEnvironmentCredential(nil)
+	}
+	options := &azidentity.ManagedIdentityCredentialOptions{}
+	if id := os.Getenv("AZURE_CLIENT_ID"); id != "" {
+		options.ID = azidentity.ClientID(id)
+	}
+	return azidentity.NewManagedIdentityCredential(options)
+})
+
+func managedAzureAccount(a *Account) bool {
+	return a != nil && a.IsOpenAIApiKey() && strings.HasPrefix(a.Name, "AT-CHANNEL-") && a.GetCredential("anytoken_azure_auth") != ""
+}
+
+var azureDateVersion = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}(-preview)?$`)
+
+func allowedEntraResource(host string) bool {
+	for _, entry := range strings.Split(os.Getenv("ANYTOKEN_AZURE_ENTRA_HOSTS"), ",") {
+		if host != "" && strings.EqualFold(host, strings.TrimSpace(entry)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Check the final destination just before transport. The gateway's independent
+// allowlist prevents a channel edit from borrowing its identity for another resource.
+func prepareAzureRequest(req *http.Request, a *Account, credential func() (azcore.TokenCredential, error)) (*http.Request, error) {
+	if !managedAzureAccount(a) {
+		return req, nil
+	}
+	u := req.URL
+	host := strings.ToLower(u.Hostname())
+	if u.Scheme != "https" || u.User != nil || u.Port() != "" ||
+		!(strings.HasSuffix(host, ".openai.azure.com") || strings.HasSuffix(host, ".services.ai.azure.com") || strings.HasSuffix(host, ".cognitiveservices.azure.com")) ||
+		a.GetOpenAIBaseURL() != "https://"+u.Host+"/openai/v1" ||
+		(req.Host != "" && req.Host != u.Host) || !strings.HasPrefix(u.Path, "/openai/v1/") {
+		return nil, errors.New("invalid Azure OpenAI destination")
+	}
+	req = req.Clone(WithHTTPUpstreamRedirectsDisabled(req.Context()))
+	if version := a.GetCredential("anytoken_azure_api_version"); version != "" {
+		if !azureDateVersion.MatchString(version) || u.Path != "/openai/v1/responses" {
+			return nil, errors.New("invalid Azure Responses API version or endpoint")
+		}
+		req.URL.Path = "/openai/responses"
+		req.URL.RawPath = ""
+		req.URL.RawQuery = "api-version=" + version
+	}
+	req.Header.Del("Authorization")
+	req.Header.Del("api-key")
+	switch a.GetCredential("anytoken_azure_auth") {
+	case "api_key":
+		key := a.GetCredential("api_key")
+		if key == "" || key == "anytoken-entra-managed" {
+			return nil, errors.New("missing Azure resource key")
+		}
+		req.Header.Set("api-key", key)
+	case "entra":
+		if !allowedEntraResource(host) {
+			return nil, errors.New("Azure resource not authorized for gateway identity")
+		}
+		cred, err := credential()
+		if err != nil {
+			return nil, errors.New("Azure gateway identity unavailable")
+		}
+		ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
+		defer cancel()
+		token, err := cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{"https://cognitiveservices.azure.com/.default"}})
+		if err != nil || token.Token == "" || !token.ExpiresOn.After(time.Now()) {
+			return nil, errors.New("Azure gateway identity authentication failed")
+		}
+		req.Header.Set("Authorization", "Bearer "+token.Token)
+	default:
+		return nil, errors.New("unsupported Azure authentication mode")
+	}
+	return req, nil
+}
