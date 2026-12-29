@@ -354,7 +354,7 @@ func (s *OpenAIGatewayService) channelTurnAllowed(ctx context.Context, a *Accoun
 	if groupID > 0 {
 		group = &groupID
 	}
-	for _, key := range []string{"api_key", "base_url", "anytoken_azure_auth", "anytoken_azure_api_version", "anytoken_azure_endpoint"} {
+	for _, key := range []string{"api_key", "base_url", "tenant_id", "client_id", "client_secret", "anytoken_azure_auth", "anytoken_azure_api_version", "anytoken_azure_endpoint"} {
 		if current.GetCredential(key) != a.GetCredential(key) {
 			return false
 		}

@@ -184,3 +184,29 @@ func TestAnyTokenAzureWSCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestAnyTokenSupplierAzureIdentity(t *testing.T) {
+	const base = "https://fixture.openai.azure.com/openai/v1"
+	a := &Account{Name: "AT-CHANNEL-offer", Type: AccountTypeAPIKey, Platform: PlatformOpenAI,
+		Credentials: map[string]any{"base_url": base, "api_key": "anytoken-entra-managed", "anytoken_azure_auth": "supplier_entra"}}
+	req, _ := http.NewRequest("POST", base+"/responses", nil)
+	t.Setenv("ANYTOKEN_AZURE_ENTRA_HOSTS", "fixture.openai.azure.com")
+	_, err := prepareAzureRequest(req, a, func() (azcore.TokenCredential, error) { t.Fatal("platform identity used"); return nil, nil })
+	require.Error(t, err)
+	a.Credentials["tenant_id"] = "00000000-0000-0000-0000-000000000001"
+	a.Credentials["client_id"] = "00000000-0000-0000-0000-000000000002"
+	a.Credentials["client_secret"] = "supplier-fixture-secret"
+	first, err := supplierAzureCredential(a)
+	require.NoError(t, err)
+	next, err := supplierAzureCredential(a)
+	require.NoError(t, err)
+	require.Same(t, first, next)
+	a.Credentials["client_secret"] = "supplier-rotated-secret"
+	rotated, err := supplierAzureCredential(a)
+	require.NoError(t, err)
+	require.NotSame(t, first, rotated)
+	a.Name = "AT-CHANNEL-other"
+	other, err := supplierAzureCredential(a)
+	require.NoError(t, err)
+	require.NotSame(t, rotated, other)
+}

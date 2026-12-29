@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"regexp"
@@ -14,6 +16,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	cache "github.com/patrickmn/go-cache"
 )
 
 // A single gateway identity. Reuse the SDK credential for token caching and refresh.
@@ -74,11 +77,18 @@ func prepareAzureRequest(req *http.Request, a *Account, credential func() (azcor
 			return nil, errors.New("missing Azure resource key")
 		}
 		req.Header.Set("api-key", key)
-	case "entra":
-		if !allowedEntraResource(host) {
-			return nil, errors.New("Azure resource not authorized for gateway identity")
+	case "entra", "supplier_entra":
+		var cred azcore.TokenCredential
+		var err error
+		if a.GetCredential("anytoken_azure_auth") == "supplier_entra" {
+			// A missing supplier credential must never fall back to a gateway identity.
+			cred, err = supplierAzureCredential(a)
+		} else {
+			if !allowedEntraResource(host) {
+				return nil, errors.New("Azure resource not authorized for gateway identity")
+			}
+			cred, err = azureCredentialForResource(host, credential)
 		}
-		cred, err := azureCredentialForResource(host, credential)
 		if err != nil {
 			return nil, errors.New("Azure gateway identity unavailable")
 		}
@@ -122,4 +132,25 @@ func azureCredentialForResource(host string, fallback func() (azcore.TokenCreden
 		return azidentity.NewClientSecretCredential(profile.TenantID, profile.ClientID, profile.ClientSecret, nil)
 	}))
 	return result.(func() (azcore.TokenCredential, error))()
+}
+
+var supplierAzureCredentials = cache.New(time.Hour, 5*time.Minute)
+var supplierAzureGUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
+func supplierAzureCredential(a *Account) (azcore.TokenCredential, error) {
+	tenant, client, secret := a.GetCredential("tenant_id"), a.GetCredential("client_id"), a.GetCredential("client_secret")
+	if !supplierAzureGUID.MatchString(tenant) || !supplierAzureGUID.MatchString(client) || len(secret) < 12 {
+		return nil, errors.New("invalid supplier identity")
+	}
+	binding := strings.Join([]string{a.Name, a.GetOpenAIBaseURL(), tenant, client, secret}, "\x00")
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(binding)))
+	if v, ok := supplierAzureCredentials.Get(key); ok {
+		return v.(azcore.TokenCredential), nil
+	}
+	cred, err := azidentity.NewClientSecretCredential(tenant, client, secret, nil)
+	if err != nil {
+		return nil, err
+	}
+	supplierAzureCredentials.SetDefault(key, cred)
+	return cred, nil
 }
