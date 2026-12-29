@@ -10,7 +10,7 @@ var SensitiveCredentialKeys = []string{
 	// Grok Web SSO / password (must never persist or echo after Build OAuth)
 	"password", "sso_token", "sso", "sso-rw", "clearTextPassword",
 	// 云服务凭据
-	"aws_secret_access_key", "aws_session_token",
+	"aws_secret_access_key", "aws_session_token", "client_secret",
 	"service_account_json", "service_account", "private_key",
 }
 
